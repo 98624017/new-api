@@ -1,0 +1,263 @@
+diff --git a/model/log.go b/model/log.go
+index 83964c289243c6a0ca32b5c875b326f9ed93c3c6..13c0ce2ee4687f2fbc1cd91ce039988cd8051a86 100644
+--- a/model/log.go
++++ b/model/log.go
+@@ -63,6 +63,7 @@ type Log struct {
+ 	Type              int    `json:"type" gorm:"index:idx_created_at_type"`
+ 	Content           string `json:"content"`
+ 	Username          string `json:"username" gorm:"index;index:index_username_model_name,priority:2;default:''"`
++	RecordedUsername  string `json:"recorded_username,omitempty" gorm:"-"`
+ 	TokenName         string `json:"token_name" gorm:"index;default:''"`
+ 	ModelName         string `json:"model_name" gorm:"index;index:index_username_model_name,priority:1;default:''"`
+ 	Quota             int    `json:"quota" gorm:"default:0"`
+@@ -570,6 +571,9 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
+ 		}
+ 	}
+ 
++	if err := applyCurrentRootLogUsernames(logs); err != nil {
++		common.SysError(fmt.Sprintf("failed to resolve current usernames for admin log view: %v", err))
++	}
+ 	return logs, total, err
+ }
+ 
+diff --git a/scripts/verify_patches.sh b/scripts/verify_patches.sh
+index 64522480cf53f030cf027fafc459b26536068968..8b164be888cc0e89031467ff25dc3a8fbbc8a9c0 100644
+--- a/scripts/verify_patches.sh
++++ b/scripts/verify_patches.sh
+@@ -166,8 +166,8 @@ wait_for_checks "双前端构建失败" "${build_pids[@]}"
+ run_replay_check "编译 patch 重放后的 Go 项目" go build ./...
+ 
+ test_pids=()
+-run_replay_check "验证 001/008/020 API Key 自助、任务接口与手动加额日志" \
+-  go test ./controller -run '(TokenRedeem|GetUserTokenTask|GetLogByKey|DeleteUserTokenAsset|ReferenceVideo|Seedance|Asset|Unknown|MissingVideoStatus|MissingStatus|StoredResultURL|ManageUserQuotaAdditionInPersonalLogs)' -count=1 &
++run_replay_check "验证 001/008/020/021 API Key 自助、任务接口与日志" \
++  go test ./controller -run '(TokenRedeem|GetUserTokenTask|GetLogByKey|DeleteUserTokenAsset|ReferenceVideo|Seedance|Asset|Unknown|MissingVideoStatus|MissingStatus|StoredResultURL|ManageUserQuotaAdditionInPersonalLogs|AdminLogsDisplayCurrentRootUsername)' -count=1 &
+ test_pids+=("$!")
+ run_replay_check "验证 002/003/012/016 退款、金额脱敏、备用码、响应头超时与 Ali 轮询" \
+   go test ./common ./service ./types ./relay/channel/ali -run '(RefundTaskQuota|CASGuarded|UpdateVideoTasks_FailureRefund|MaskBillingAmounts|MasksBillingAmounts|GenerateBackupCodes|RelayResponseHeaderTimeout|AsyncImagePolling)' -count=1 &
+diff --git a/model/log_root_username.go b/model/log_root_username.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..13ce11138a6c4c242ca70f59e164b1f439e8c724
+--- /dev/null
++++ b/model/log_root_username.go
+@@ -0,0 +1,104 @@
++package model
++
++import (
++	"encoding/json"
++	"strconv"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/types"
++)
++
++type logOperatorSnapshot struct {
++	userID    int
++	other     map[string]json.RawMessage
++	adminInfo map[string]json.RawMessage
++}
++
++func readLogOperator(log *Log) (logOperatorSnapshot, bool) {
++	var operator logOperatorSnapshot
++	if log.Type != LogTypeManage || log.Other == "" {
++		return operator, false
++	}
++	if err := common.UnmarshalJsonStr(log.Other, &operator.other); err != nil {
++		return operator, false
++	}
++	if err := common.Unmarshal(operator.other["admin_info"], &operator.adminInfo); err != nil {
++		return operator, false
++	}
++	var adminID json.Number
++	if err := common.Unmarshal(operator.adminInfo["admin_id"], &adminID); err != nil {
++		return operator, false
++	}
++	userID, err := strconv.Atoi(adminID.String())
++	operator.userID = userID
++	return operator, err == nil && userID > 0
++}
++
++func (operator logOperatorSnapshot) withUsername(username string) (string, error) {
++	if recorded, ok := operator.adminInfo["admin_username"]; ok {
++		operator.adminInfo["recorded_admin_username"] = recorded
++	}
++	current, err := common.Marshal(username)
++	if err != nil {
++		return "", err
++	}
++	operator.adminInfo["admin_username"] = current
++	adminInfo, err := common.Marshal(operator.adminInfo)
++	if err != nil {
++		return "", err
++	}
++	operator.other["admin_info"] = adminInfo
++	other, err := common.Marshal(operator.other)
++	return string(other), err
++}
++
++func applyCurrentRootLogUsernames(logs []*Log) error {
++	userIDs := types.NewSet[int]()
++	operators := make(map[*Log]logOperatorSnapshot)
++	for _, log := range logs {
++		if log.UserId > 0 {
++			userIDs.Add(log.UserId)
++		}
++		// 旧管理记录的归属者可能是被操作用户，详情按管理员 ID 查找。
++		if operator, ok := readLogOperator(log); ok {
++			operators[log] = operator
++			userIDs.Add(operator.userID)
++		}
++	}
++	if userIDs.Len() == 0 {
++		return nil
++	}
++	var users []struct {
++		Id       int
++		Username string
++	}
++	if err := DB.Model(&User{}).Select("id", "username").Where("id IN ? AND role = ?", userIDs.Items(), common.RoleRootUser).Find(&users).Error; err != nil {
++		return err
++	}
++	usernames := make(map[int]string, len(users))
++	for _, user := range users {
++		usernames[user.Id] = user.Username
++	}
++	for _, log := range logs {
++		if username := usernames[log.UserId]; username != "" && username != log.Username {
++			log.RecordedUsername = log.Username
++			log.Username = username
++		}
++	}
++	for log, operator := range operators {
++		username := usernames[operator.userID]
++		if username == "" {
++			continue
++		}
++		var recorded string
++		if err := common.Unmarshal(operator.adminInfo["admin_username"], &recorded); err == nil && recorded == username {
++			continue
++		}
++		other, err := operator.withUsername(username)
++		if err != nil {
++			return err
++		}
++		log.Other = other
++	}
++	return nil
++}
+diff --git a/controller/root_log_username_test.go b/controller/root_log_username_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..4831367e975f2e36a01159c7c04ba9a5cf112534
+--- /dev/null
++++ b/controller/root_log_username_test.go
+@@ -0,0 +1,110 @@
++package controller
++
++import (
++	"net/http"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestAdminLogsDisplayCurrentRootUsername(t *testing.T) {
++	db := openTokenControllerTestDB(t)
++	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Log{}))
++	root := model.User{Id: 1, Username: "root-before", Role: common.RoleRootUser, AffCode: "ROOT"}
++	recipient := model.User{Id: 2, Username: "recipient", Role: common.RoleCommonUser, AffCode: "RCPT"}
++	admin := model.User{Id: 3, Username: "admin-now", Role: common.RoleAdminUser, AffCode: "ADMN"}
++	require.NoError(t, db.Create(&[]model.User{root, recipient, admin}).Error)
++
++	cases := []struct {
++		name             string
++		log              model.Log
++		username         string
++		recordedUsername string
++		other            string
++	}{
++		{
++			name: "root audit",
++			log: model.Log{UserId: root.Id, CreatedAt: 1, Type: model.LogTypeManage, Username: root.Username,
++				Other: `{"op":{"action":"option.update","params":{"key":"example"}},"admin_info":{"admin_id":1,"admin_username":"root-before","auth_method":"session"}}`},
++			username:         "root-after",
++			recordedUsername: "root-before",
++			other:            `{"op":{"action":"option.update","params":{"key":"example"}},"admin_info":{"admin_id":1,"admin_username":"root-after","recorded_admin_username":"root-before","auth_method":"session"}}`,
++		},
++		{
++			name: "root usage",
++			log: model.Log{UserId: root.Id, CreatedAt: 2, Type: model.LogTypeConsume, Username: root.Username,
++				Other: `{"model_ratio":1}`},
++			username:         "root-after",
++			recordedUsername: "root-before",
++			other:            `{"model_ratio":1}`,
++		},
++		{
++			name: "legacy audit belongs to recipient",
++			log: model.Log{UserId: recipient.Id, CreatedAt: 3, Type: model.LogTypeManage, Username: recipient.Username,
++				Other: `{"admin_info":{"admin_id":"1","admin_username":"root-before"}}`},
++			username: "recipient",
++			other:    `{"admin_info":{"admin_id":"1","admin_username":"root-after","recorded_admin_username":"root-before"}}`,
++		},
++		{
++			name: "ordinary administrator",
++			log: model.Log{UserId: admin.Id, CreatedAt: 4, Type: model.LogTypeManage, Username: "admin-before",
++				Other: `{"admin_info":{"admin_id":3,"admin_username":"admin-before"}}`},
++			username: "admin-before",
++			other:    `{"admin_info":{"admin_id":3,"admin_username":"admin-before"}}`,
++		},
++		{
++			name: "legacy audit has no recorded administrator ID",
++			log: model.Log{UserId: recipient.Id, CreatedAt: 5, Type: model.LogTypeManage, Username: recipient.Username,
++				Other: `{"admin_info":{"admin_username":"root-before"}}`},
++			username: "recipient",
++			other:    `{"admin_info":{"admin_username":"root-before"}}`,
++		},
++	}
++	for i := range cases {
++		require.NoError(t, db.Create(&cases[i].log).Error)
++	}
++	require.NoError(t, db.Model(&root).Update("username", "root-after").Error)
++
++	ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/log/?page_size=10", nil, root.Id)
++	GetAllLogs(ctx)
++	require.Equal(t, http.StatusOK, recorder.Code)
++	response := decodeAPIResponse(t, recorder)
++	require.True(t, response.Success, response.Message)
++
++	type logItem struct {
++		Id               int    `json:"id"`
++		UserId           int    `json:"user_id"`
++		Username         string `json:"username"`
++		RecordedUsername string `json:"recorded_username"`
++		Other            string `json:"other"`
++	}
++	var page struct {
++		Items []logItem `json:"items"`
++		Total int       `json:"total"`
++	}
++	require.NoError(t, common.Unmarshal(response.Data, &page))
++	require.Equal(t, len(cases), page.Total)
++	require.Len(t, page.Items, len(cases))
++	items := make(map[int]logItem, len(page.Items))
++	for _, item := range page.Items {
++		items[item.Id] = item
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			item, ok := items[tc.log.Id]
++			require.True(t, ok)
++			assert.Equal(t, tc.log.UserId, item.UserId)
++			assert.Equal(t, tc.username, item.Username)
++			assert.Equal(t, tc.recordedUsername, item.RecordedUsername)
++			assert.JSONEq(t, tc.other, item.Other)
++
++			var stored model.Log
++			require.NoError(t, db.First(&stored, tc.log.Id).Error)
++			assert.Equal(t, tc.log.Username, stored.Username)
++			assert.Equal(t, tc.log.Other, stored.Other)
++		})
++	}
++}

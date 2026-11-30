@@ -134,6 +134,11 @@
 - 管理员手动增加额度后，被加额的用户可在「使用日志」的「全部」或「管理」里查看时间和金额。支持已记录收款人 ID 的历史审计。
 - 对应补丁：`patches/020-user-quota-addition-logs.patch`
 
+### 021-root-username-in-logs
+
+- 管理员查询日志时，按账号 ID 显示超级管理员的当前用户名，响应附带日志中记录的原用户名。
+- 对应补丁：`patches/021-root-username-in-logs.patch`
+
 ## 上游同步标准流程
 
 1. 拉取并合并上游 `new-api`

@@ -792,6 +792,10 @@ OpenAI 图片生成请求在关闭请求体透传时也支持显式 `aspect_rati
 
 允许用户在个人使用日志里查看管理员给自己增加的额度。按补丁恢复 `model/log.go` 的收款人匹配和展示字段、`controller/audit.go` 与 `controller/user.go` 的加额操作标识，并在补丁门禁运行控制器回归测试。详见 [020 文档](../docs/customizations/020-user-quota-addition-logs.md)。
 
+## 021-root-username-in-logs.patch
+
+超级管理员改名后，后台查询日志时显示当前用户名。按补丁恢复 `model/log.go` 的查询结果处理、`model/log_root_username.go` 的账号 ID 关联，以及补丁门禁中的控制器回归测试。详见 [021 文档](../docs/customizations/021-root-username-in-logs.md)。
+
 ## 补丁维护规范
 
 1. **文件命名**：`NNN-简短描述.patch`，按序号排列
