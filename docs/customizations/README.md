@@ -124,6 +124,11 @@
 - 从 R2 数据库备份排查生产事件，按快照实际保留的字段、令牌认证入口和兑换流水核对结论。
 - 对应补丁：`patches/018-production-analysis-skill.patch`
 
+### 019-docker-build-speedup
+
+- 优化 `Dockerfile`、`.dockerignore` 与手动 GHCR 构建 workflow：使用 GHCR Registry Cache（`zstd`）替代低效 GHA Cache、跳过 Buildx 销毁清理、并行执行回归校验与镜像构建、采用 `$BUILDPLATFORM` 合并双前端依赖并单 Runner 交叉编译多架构、支持按需选择目标架构，并关闭非必需的 SBOM/Provenance/Cosign 步骤。
+- 对应补丁：`patches/019-docker-build-speedup.patch`
+
 ### 020-user-quota-addition-logs
 
 - 管理员手动增加额度后，被加额的用户可在「使用日志」的「全部」或「管理」里查看时间和金额。支持已记录收款人 ID 的历史审计。

@@ -7,6 +7,15 @@ on:
         description: "Optional reason for this manual build"
         required: false
         type: string
+      arch:
+        description: "Target architecture(s) to build"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - both
+          - amd64
+          - arm64
 
 concurrency:
   group: manual-ghcr-main-publish
@@ -22,6 +31,8 @@ jobs:
       main_sha: ${{ steps.prepare.outputs.main_sha }}
       tag: ${{ steps.prepare.outputs.tag }}
       ghcr_repository: ${{ steps.prepare.outputs.ghcr_repository }}
+      platforms: ${{ steps.prepare.outputs.platforms }}
+      cache_scope: ${{ steps.prepare.outputs.cache_scope }}
     steps:
       - name: Enforce main branch context
         env:
@@ -33,32 +44,46 @@ jobs:
           fi
 
       - name: Check out repository main
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           fetch-depth: 1
           repository: ${{ github.repository }}
           ref: refs/heads/main
 
-      - name: Set up Go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Verify API Key self-service customization
-        run: go test ./controller -run '^TestTokenRedeem_' -count=1
-
-      - name: Resolve manual tag
+      - name: Resolve manual tag & target platforms
         id: prepare
+        env:
+          INPUT_ARCH: ${{ inputs.arch || 'both' }}
         run: |
           MAIN_SHA="$(git rev-parse HEAD)"
           SHORT_SHA="$(git rev-parse --short "$MAIN_SHA")"
           TAG="manual-$(date +'%Y%m%d')-${SHORT_SHA}"
           GHCR_REPOSITORY="${GITHUB_REPOSITORY,,}"
 
+          case "$INPUT_ARCH" in
+            both)
+              PLATFORMS="linux/amd64,linux/arm64"
+              CACHE_SCOPE="multiarch"
+              ;;
+            amd64)
+              PLATFORMS="linux/amd64"
+              CACHE_SCOPE="amd64"
+              ;;
+            arm64)
+              PLATFORMS="linux/arm64"
+              CACHE_SCOPE="arm64"
+              ;;
+            *)
+              echo "::error::Unsupported arch input: ${INPUT_ARCH}"
+              exit 1
+              ;;
+          esac
+
           echo "main_sha=${MAIN_SHA}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "ghcr_repository=${GHCR_REPOSITORY}" >> "$GITHUB_OUTPUT"
+          echo "platforms=${PLATFORMS}" >> "$GITHUB_OUTPUT"
+          echo "cache_scope=${CACHE_SCOPE}" >> "$GITHUB_OUTPUT"
 
           {
             echo "### Manual GHCR Docker Build"
@@ -66,33 +91,48 @@ jobs:
             echo "- Source: \`${GITHUB_REPOSITORY}@${MAIN_SHA}\`"
             echo "- Branch: \`main\`"
             echo "- Tag: \`${TAG}\`"
+            echo "- Platforms: \`${PLATFORMS}\`"
             echo "- Push latest: \`true\`"
             if [ -n "${{ inputs.reason }}" ]; then
               echo "- Reason: ${{ inputs.reason }}"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  build_single_arch:
-    name: Build & push (${{ matrix.arch }}) [GHCR]
+  verify:
+    name: Verify API Key self-service customization
     needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            platform: linux/amd64
-            runner: ubuntu-latest
-          - arch: arm64
-            platform: linux/arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out prepared main commit
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 1
+          repository: ${{ github.repository }}
+          ref: ${{ needs.prepare.outputs.main_sha }}
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run API Key self-service regression test
+        run: go test ./controller -run '^TestTokenRedeem_' -count=1
+
+  build:
+    name: Build image (${{ inputs.arch || 'both' }}) [GHCR]
+    needs: prepare
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     permissions:
       packages: write
       contents: read
-      id-token: write
     steps:
       - name: Check out prepared main commit
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           fetch-depth: 1
           repository: ${{ github.repository }}
@@ -101,11 +141,19 @@ jobs:
       - name: Write VERSION for Docker build
         run: echo "${{ needs.prepare.outputs.tag }}" > VERSION
 
+      - name: Set up QEMU (for cross-arch runtime stage)
+        if: inputs.arch == 'both' || inputs.arch == ''
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        with:
+          cleanup: false
 
       - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4 # v4.3.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -113,73 +161,59 @@ jobs:
 
       - name: Extract metadata (labels)
         id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}
 
-      - name: Build & push single-arch image
+      - name: Build & push by digest
         id: build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
-          platforms: ${{ matrix.platform }}
-          push: true
-          tags: |
-            ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}
+          platforms: ${{ needs.prepare.outputs.platforms }}
+          outputs: type=image,name=ghcr.io/${{ needs.prepare.outputs.ghcr_repository }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          provenance: mode=max
-          sbom: true
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
-
-      - name: Sign image with cosign
-        run: cosign sign --yes ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}@${{ steps.build.outputs.digest }}
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:buildcache-${{ needs.prepare.outputs.cache_scope }}
+            type=registry,ref=ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:buildcache-multiarch
+          cache-to: type=registry,ref=ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:buildcache-${{ needs.prepare.outputs.cache_scope }},mode=max,compression=zstd,image-manifest=true,oci-mediatypes=true
+          provenance: false
+          sbom: false
 
       - name: Output digest
         run: |
-          echo "### Docker Image Digest (${{ matrix.arch }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Built Image Digest (${{ needs.prepare.outputs.platforms }})" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}@${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-  create_manifests:
-    name: Create multi-arch manifests (GHCR)
-    needs: [prepare, build_single_arch]
+  publish:
+    name: Publish tags (GHCR)
+    needs: [prepare, verify, build]
     runs-on: ubuntu-latest
     permissions:
       packages: write
       contents: read
     steps:
       - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4 # v4.3.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create & push manifest (version)
+      - name: Tag version & latest manifests
         run: |
           docker buildx imagetools create \
-            -t ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:${{ needs.prepare.outputs.tag }} \
-            ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:${{ needs.prepare.outputs.tag }}-amd64 \
-            ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:${{ needs.prepare.outputs.tag }}-arm64
+            -t "ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:${{ needs.prepare.outputs.tag }}" \
+            -t "ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:latest" \
+            "ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}@${{ needs.build.outputs.digest }}"
 
-      - name: Create & push manifest (latest)
+      - name: Output manifest summary
         run: |
-          docker buildx imagetools create \
-            -t ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:latest \
-            ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:${{ needs.prepare.outputs.tag }}-amd64 \
-            ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:${{ needs.prepare.outputs.tag }}-arm64
-
-      - name: Output manifest digest
-        run: |
-          echo "### Multi-arch Manifest" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Published Manifest" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          docker buildx imagetools inspect ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:${{ needs.prepare.outputs.tag }} >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:${{ needs.prepare.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
           echo "---" >> "$GITHUB_STEP_SUMMARY"
-          docker buildx imagetools inspect ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:latest >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "ghcr.io/${{ needs.prepare.outputs.ghcr_repository }}:latest" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"

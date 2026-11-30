@@ -784,6 +784,10 @@ OpenAI 图片生成请求在关闭请求体透传时也支持显式 `aspect_rati
 
 将生产备份排查手册纳入补丁重放。手动恢复时，将 `SKILL.md`、`references/r2-backups.md` 和 `references/data-analysis.md` 放回 `.agents/skills/newapi-production-analysis/`，核对入口中的两条相对链接，再执行 `make verify-patches`。详见 [018 验证说明](../docs/customizations/018-production-analysis-skill.md)。
 
+## 019-docker-build-speedup.patch
+
+加速手动 GHCR 镜像构建并优化 Docker 多阶段构建缓存。涉及 `Dockerfile`（`$BUILDPLATFORM` 共享 `web-deps` + 交叉编译 + BuildKit cache mount）、`.dockerignore`（过滤维护/补丁目录）与 `.github/workflows/docker-image-manual-ghcr.yml`（GHCR Registry Cache、`cleanup: false`、并行 `verify`/`build` + `publish` 门禁、按需架构选择、关闭 SBOM/Provenance/Cosign）。详见 [019 文档](../docs/customizations/019-docker-build-speedup.md)。
+
 ## 020-user-quota-addition-logs.patch
 
 允许用户在个人使用日志里查看管理员给自己增加的额度。按补丁恢复 `model/log.go` 的收款人匹配和展示字段、`controller/audit.go` 与 `controller/user.go` 的加额操作标识，并在补丁门禁运行控制器回归测试。详见 [020 文档](../docs/customizations/020-user-quota-addition-logs.md)。
