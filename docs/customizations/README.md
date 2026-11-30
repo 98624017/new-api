@@ -124,6 +124,11 @@
 - 从 R2 数据库备份排查生产事件，按快照实际保留的字段、令牌认证入口和兑换流水核对结论。
 - 对应补丁：`patches/018-production-analysis-skill.patch`
 
+### 020-user-quota-addition-logs
+
+- 管理员手动增加额度后，被加额的用户可在「使用日志」的「全部」或「管理」里查看时间和金额。支持已记录收款人 ID 的历史审计。
+- 对应补丁：`patches/020-user-quota-addition-logs.patch`
+
 ## 上游同步标准流程
 
 1. 拉取并合并上游 `new-api`

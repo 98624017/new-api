@@ -92,6 +92,11 @@ const (
 	LogTypeLogin   = 7
 )
 
+const (
+	LogOpUserQuotaAdd            = "user.quota_add"
+	LogContentUserQuotaAddPrefix = "Increased user quota by "
+)
+
 func ensureLogRequestId(log *Log) {
 	if log != nil && log.RequestId == "" {
 		log.RequestId = common.NewRequestId()
@@ -570,12 +575,66 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 
 const logSearchCountLimit = 10000
 
+func projectUserQuotaAddLog(log *Log, userId int) *Log {
+	var other struct {
+		Op struct {
+			Action string `json:"action"`
+			Params struct {
+				Quota        string `json:"quota"`
+				TargetUserId *int   `json:"target_user_id"`
+			} `json:"params"`
+		} `json:"op"`
+	}
+	if err := common.UnmarshalJsonStr(log.Other, &other); err != nil || other.Op.Action != LogOpUserQuotaAdd {
+		return nil
+	}
+	params := other.Op.Params
+	if params.Quota == "" {
+		return nil
+	}
+	if params.TargetUserId == nil {
+		// Older quota audit logs belonged to the recipient.
+		if log.UserId != userId {
+			return nil
+		}
+	} else if *params.TargetUserId != userId {
+		return nil
+	}
+
+	username := ""
+	if log.UserId == userId {
+		username = log.Username
+	}
+	return &Log{
+		UserId:    userId,
+		Username:  username,
+		CreatedAt: log.CreatedAt,
+		Type:      LogTypeManage,
+		Content:   LogContentUserQuotaAddPrefix + params.Quota,
+		RequestId: log.RequestId,
+		Other: common.MapToJsonStr(map[string]interface{}{
+			"op": buildOpField(LogOpUserQuotaAdd, map[string]interface{}{"quota": params.Quota}),
+		}),
+	}
+}
+
 func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, startIdx int, num int, group string, requestId string, upstreamRequestId string) (logs []*Log, total int64, err error) {
-	var tx *gorm.DB
-	if logType == LogTypeUnknown {
-		tx = LOG_DB.Where("logs.user_id = ?", userId)
-	} else {
-		tx = LOG_DB.Where("logs.user_id = ? and logs.type = ?", userId, logType)
+	ownership := LOG_DB.Where("logs.user_id = ?", userId)
+	if logType == LogTypeUnknown || logType == LogTypeManage {
+		// RecordOperationAuditLog stores compact JSON with sorted keys. The
+		// closing braces anchor the full numeric ID in the historical format.
+		pattern := fmt.Sprintf(`%%"op":{"action":"%s","params":{"quota":"%%","target_user_id":%d}}}`, LogOpUserQuotaAdd, userId)
+		condition, pattern, err := buildLogLikeCondition("logs.other", pattern)
+		if err != nil {
+			return nil, 0, err
+		}
+		// Account-level audit rows have no token. Keep the token index
+		// available for this branch without scanning token usage logs.
+		ownership = ownership.Or("logs.token_id = 0 AND logs.type = ? AND "+condition, LogTypeManage, pattern)
+	}
+	tx := LOG_DB.Where(ownership)
+	if logType != LogTypeUnknown {
+		tx = tx.Where("logs.type = ?", logType)
 	}
 
 	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", modelName); err != nil {
@@ -614,8 +673,19 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 		return nil, 0, errors.New("查询日志失败")
 	}
 
-	formatUserLogs(logs, startIdx)
-	return logs, total, err
+	visible := logs[:0]
+	for _, log := range logs {
+		if log.Type == LogTypeManage {
+			if projected := projectUserQuotaAddLog(log, userId); projected != nil {
+				log = projected
+			}
+		}
+		if log.UserId == userId {
+			visible = append(visible, log)
+		}
+	}
+	formatUserLogs(visible, startIdx)
+	return visible, total, err
 }
 
 type Stat struct {

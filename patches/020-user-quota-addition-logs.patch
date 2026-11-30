@@ -1,0 +1,269 @@
+diff --git a/controller/audit.go b/controller/audit.go
+index 36080724f8f4544039d75238c318faf3d3d64b62..4de0c500dc103045aab98607e27a85f34f4939bc 100644
+--- a/controller/audit.go
++++ b/controller/audit.go
+@@ -20,7 +20,7 @@ var auditContentTemplates = map[string]string{
+ 	"user.update":           "Updated user ${username} (ID: ${id})",
+ 	"user.delete":           "Deleted user ${username} (ID: ${id})",
+ 	"user.manage":           "Performed ${action} on user ${username} (ID: ${id})",
+-	"user.quota_add":        "Increased user quota by ${quota}",
++	model.LogOpUserQuotaAdd: model.LogContentUserQuotaAddPrefix + "${quota}",
+ 	"user.quota_subtract":   "Decreased user quota by ${quota}",
+ 	"user.quota_override":   "Overrode user quota from ${from} to ${to}",
+ 	"user.binding_clear":    "Cleared ${bindingType} binding for user ${username}",
+diff --git a/controller/user.go b/controller/user.go
+index 289b757f04e87f520c6241c61a13d632d2561154..95ce438df855c940a4a06a5334a87ba744df62b4 100644
+--- a/controller/user.go
++++ b/controller/user.go
+@@ -1113,7 +1113,7 @@ func ManageUser(c *gin.Context) {
+ 				common.ApiError(c, err)
+ 				return
+ 			}
+-			recordManageAuditFor(c, user.Id, "user.quota_add", map[string]interface{}{
++			recordManageAuditFor(c, user.Id, model.LogOpUserQuotaAdd, map[string]interface{}{
+ 				"quota": logger.LogQuota(req.Value),
+ 			})
+ 		case "subtract":
+diff --git a/model/log.go b/model/log.go
+index 2867c21fb8b0fa57640d31cc79a0f444b975e0fb..83964c289243c6a0ca32b5c875b326f9ed93c3c6 100644
+--- a/model/log.go
++++ b/model/log.go
+@@ -92,6 +92,11 @@ const (
+ 	LogTypeLogin   = 7
+ )
+ 
++const (
++	LogOpUserQuotaAdd            = "user.quota_add"
++	LogContentUserQuotaAddPrefix = "Increased user quota by "
++)
++
+ func ensureLogRequestId(log *Log) {
+ 	if log != nil && log.RequestId == "" {
+ 		log.RequestId = common.NewRequestId()
+@@ -570,12 +575,66 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
+ 
+ const logSearchCountLimit = 10000
+ 
++func projectUserQuotaAddLog(log *Log, userId int) *Log {
++	var other struct {
++		Op struct {
++			Action string `json:"action"`
++			Params struct {
++				Quota        string `json:"quota"`
++				TargetUserId *int   `json:"target_user_id"`
++			} `json:"params"`
++		} `json:"op"`
++	}
++	if err := common.UnmarshalJsonStr(log.Other, &other); err != nil || other.Op.Action != LogOpUserQuotaAdd {
++		return nil
++	}
++	params := other.Op.Params
++	if params.Quota == "" {
++		return nil
++	}
++	if params.TargetUserId == nil {
++		// Older quota audit logs belonged to the recipient.
++		if log.UserId != userId {
++			return nil
++		}
++	} else if *params.TargetUserId != userId {
++		return nil
++	}
++
++	username := ""
++	if log.UserId == userId {
++		username = log.Username
++	}
++	return &Log{
++		UserId:    userId,
++		Username:  username,
++		CreatedAt: log.CreatedAt,
++		Type:      LogTypeManage,
++		Content:   LogContentUserQuotaAddPrefix + params.Quota,
++		RequestId: log.RequestId,
++		Other: common.MapToJsonStr(map[string]interface{}{
++			"op": buildOpField(LogOpUserQuotaAdd, map[string]interface{}{"quota": params.Quota}),
++		}),
++	}
++}
++
+ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, startIdx int, num int, group string, requestId string, upstreamRequestId string) (logs []*Log, total int64, err error) {
+-	var tx *gorm.DB
+-	if logType == LogTypeUnknown {
+-		tx = LOG_DB.Where("logs.user_id = ?", userId)
+-	} else {
+-		tx = LOG_DB.Where("logs.user_id = ? and logs.type = ?", userId, logType)
++	ownership := LOG_DB.Where("logs.user_id = ?", userId)
++	if logType == LogTypeUnknown || logType == LogTypeManage {
++		// RecordOperationAuditLog stores compact JSON with sorted keys. The
++		// closing braces anchor the full numeric ID in the historical format.
++		pattern := fmt.Sprintf(`%%"op":{"action":"%s","params":{"quota":"%%","target_user_id":%d}}}`, LogOpUserQuotaAdd, userId)
++		condition, pattern, err := buildLogLikeCondition("logs.other", pattern)
++		if err != nil {
++			return nil, 0, err
++		}
++		// Account-level audit rows have no token. Keep the token index
++		// available for this branch without scanning token usage logs.
++		ownership = ownership.Or("logs.token_id = 0 AND logs.type = ? AND "+condition, LogTypeManage, pattern)
++	}
++	tx := LOG_DB.Where(ownership)
++	if logType != LogTypeUnknown {
++		tx = tx.Where("logs.type = ?", logType)
+ 	}
+ 
+ 	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", modelName); err != nil {
+@@ -614,8 +673,19 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
+ 		return nil, 0, errors.New("查询日志失败")
+ 	}
+ 
+-	formatUserLogs(logs, startIdx)
+-	return logs, total, err
++	visible := logs[:0]
++	for _, log := range logs {
++		if log.Type == LogTypeManage {
++			if projected := projectUserQuotaAddLog(log, userId); projected != nil {
++				log = projected
++			}
++		}
++		if log.UserId == userId {
++			visible = append(visible, log)
++		}
++	}
++	formatUserLogs(visible, startIdx)
++	return visible, total, err
+ }
+ 
+ type Stat struct {
+diff --git a/scripts/verify_patches.sh b/scripts/verify_patches.sh
+index 464959418e26691fe2463796601844f5e043f356..64522480cf53f030cf027fafc459b26536068968 100644
+--- a/scripts/verify_patches.sh
++++ b/scripts/verify_patches.sh
+@@ -166,8 +166,8 @@ wait_for_checks "双前端构建失败" "${build_pids[@]}"
+ run_replay_check "编译 patch 重放后的 Go 项目" go build ./...
+ 
+ test_pids=()
+-run_replay_check "验证 001/008 API Key 自助与任务接口" \
+-  go test ./controller -run '(TokenRedeem|GetUserTokenTask|GetLogByKey|DeleteUserTokenAsset|ReferenceVideo|Seedance|Asset|Unknown|MissingVideoStatus|MissingStatus|StoredResultURL)' -count=1 &
++run_replay_check "验证 001/008/020 API Key 自助、任务接口与手动加额日志" \
++  go test ./controller -run '(TokenRedeem|GetUserTokenTask|GetLogByKey|DeleteUserTokenAsset|ReferenceVideo|Seedance|Asset|Unknown|MissingVideoStatus|MissingStatus|StoredResultURL|ManageUserQuotaAdditionInPersonalLogs)' -count=1 &
+ test_pids+=("$!")
+ run_replay_check "验证 002/003/012/016 退款、金额脱敏、备用码、响应头超时与 Ali 轮询" \
+   go test ./common ./service ./types ./relay/channel/ali -run '(RefundTaskQuota|CASGuarded|UpdateVideoTasks_FailureRefund|MaskBillingAmounts|MasksBillingAmounts|GenerateBackupCodes|RelayResponseHeaderTimeout|AsyncImagePolling)' -count=1 &
+diff --git a/controller/user_quota_log_test.go b/controller/user_quota_log_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f0a59a7f28987d3030f8cceec81edc4c40bea5d
+--- /dev/null
++++ b/controller/user_quota_log_test.go
+@@ -0,0 +1,112 @@
++package controller
++
++import (
++	"net/http"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/QuantumNous/new-api/setting/operation_setting"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestManageUserQuotaAdditionInPersonalLogs(t *testing.T) {
++	db := openTokenControllerTestDB(t)
++	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Log{}))
++	settings := operation_setting.GetGeneralSetting()
++	previousDisplayType := settings.QuotaDisplayType
++	settings.QuotaDisplayType = operation_setting.QuotaDisplayTypeTokens
++	t.Cleanup(func() { settings.QuotaDisplayType = previousDisplayType })
++
++	admin := model.User{Id: 1, Username: "quota-admin", Role: common.RoleAdminUser, AffCode: "ADMN"}
++	recipient := model.User{Id: 160, Username: "recipient", Role: common.RoleCommonUser, AffCode: "RCPT"}
++	otherUser := model.User{Id: 16, Username: "other", Role: common.RoleCommonUser, AffCode: "OTHR"}
++	require.NoError(t, db.Create(&[]model.User{admin, recipient, otherUser}).Error)
++	require.NoError(t, db.Create(&model.Log{
++		UserId:    recipient.Id,
++		CreatedAt: 1,
++		Type:      model.LogTypeConsume,
++		Content:   "Earlier usage",
++	}).Error)
++
++	const adminIP = "192.0.2.12"
++	ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/user/manage", ManageRequest{
++		Id: recipient.Id, Action: "add_quota", Value: 400, Mode: "add",
++	}, admin.Id)
++	ctx.Set("role", admin.Role)
++	ctx.Set("username", admin.Username)
++	ctx.Request.RemoteAddr = adminIP + ":12345"
++	ManageUser(ctx)
++	require.Equal(t, http.StatusOK, recorder.Code)
++	response := decodeAPIResponse(t, recorder)
++	require.True(t, response.Success, response.Message)
++
++	type logPage struct {
++		Items []model.Log `json:"items"`
++		Total int         `json:"total"`
++	}
++	getLogs := func(path string, userID int, handler gin.HandlerFunc) logPage {
++		t.Helper()
++		ctx, recorder := newAuthenticatedContext(t, http.MethodGet, path, nil, userID)
++		handler(ctx)
++		require.Equal(t, http.StatusOK, recorder.Code)
++		response := decodeAPIResponse(t, recorder)
++		require.True(t, response.Success, response.Message)
++		var page logPage
++		require.NoError(t, common.Unmarshal(response.Data, &page))
++		return page
++	}
++
++	adminPage := getLogs("/api/log/?type=3", admin.Id, GetAllLogs)
++	assert.Equal(t, 1, adminPage.Total)
++	require.Len(t, adminPage.Items, 1)
++	audit := adminPage.Items[0]
++	assert.Equal(t, admin.Id, audit.UserId)
++	assert.Equal(t, admin.Username, audit.Username)
++	assert.Equal(t, adminIP, audit.Ip)
++	assert.Contains(t, audit.Other, `"admin_info"`)
++
++	page := getLogs("/api/log/self?type=3", recipient.Id, GetUserLogs)
++	assert.Equal(t, 1, page.Total)
++	require.Len(t, page.Items, 1)
++	visible := page.Items[0]
++	assert.Equal(t, recipient.Id, visible.UserId)
++	assert.Equal(t, model.LogTypeManage, visible.Type)
++	assert.Equal(t, audit.CreatedAt, visible.CreatedAt)
++	assert.Contains(t, visible.Content, "400 点额度")
++	assert.NotEqual(t, admin.Username, visible.Username)
++	assert.Empty(t, visible.Ip)
++	assert.JSONEq(t, `{"op":{"action":"user.quota_add","params":{"quota":"400 点额度"}}}`, visible.Other)
++
++	page = getLogs("/api/log/self?type=0&page_size=1", recipient.Id, GetUserLogs)
++	assert.Equal(t, 2, page.Total)
++	require.Len(t, page.Items, 1)
++	assert.Equal(t, visible.Content, page.Items[0].Content)
++
++	page = getLogs("/api/log/self?type=0&start_timestamp=2", recipient.Id, GetUserLogs)
++	assert.Equal(t, 1, page.Total)
++	require.Len(t, page.Items, 1)
++	assert.Equal(t, visible.Content, page.Items[0].Content)
++
++	page = getLogs("/api/log/self?type=0&end_timestamp=1", recipient.Id, GetUserLogs)
++	assert.Equal(t, 1, page.Total)
++	require.Len(t, page.Items, 1)
++	assert.Equal(t, "Earlier usage", page.Items[0].Content)
++
++	page = getLogs("/api/log/self?type=0", otherUser.Id, GetUserLogs)
++	assert.Zero(t, page.Total)
++	assert.Empty(t, page.Items)
++
++	recordManageAuditFor(ctx, recipient.Id, "user.quota_subtract", map[string]any{"quota": "200 点额度"})
++	model.RecordOperationAuditLog(recipient.Id, "Increased user quota by 800 点额度", adminIP, "user.quota_add",
++		map[string]any{"quota": "800 点额度"}, map[string]any{"admin_id": admin.Id}, nil)
++
++	page = getLogs("/api/log/self?type=3", recipient.Id, GetUserLogs)
++	assert.Equal(t, 2, page.Total)
++	require.Len(t, page.Items, 2)
++	assert.Contains(t, page.Items[0].Content, "800 点额度")
++	assert.Empty(t, page.Items[0].Ip)
++	assert.Equal(t, visible.RequestId, page.Items[1].RequestId)
++}

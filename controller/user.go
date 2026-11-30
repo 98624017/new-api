@@ -1113,7 +1113,7 @@ func ManageUser(c *gin.Context) {
 				common.ApiError(c, err)
 				return
 			}
-			recordManageAuditFor(c, user.Id, "user.quota_add", map[string]interface{}{
+			recordManageAuditFor(c, user.Id, model.LogOpUserQuotaAdd, map[string]interface{}{
 				"quota": logger.LogQuota(req.Value),
 			})
 		case "subtract":

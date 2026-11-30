@@ -166,8 +166,8 @@ wait_for_checks "双前端构建失败" "${build_pids[@]}"
 run_replay_check "编译 patch 重放后的 Go 项目" go build ./...
 
 test_pids=()
-run_replay_check "验证 001/008 API Key 自助与任务接口" \
-  go test ./controller -run '(TokenRedeem|GetUserTokenTask|GetLogByKey|DeleteUserTokenAsset|ReferenceVideo|Seedance|Asset|Unknown|MissingVideoStatus|MissingStatus|StoredResultURL)' -count=1 &
+run_replay_check "验证 001/008/020 API Key 自助、任务接口与手动加额日志" \
+  go test ./controller -run '(TokenRedeem|GetUserTokenTask|GetLogByKey|DeleteUserTokenAsset|ReferenceVideo|Seedance|Asset|Unknown|MissingVideoStatus|MissingStatus|StoredResultURL|ManageUserQuotaAdditionInPersonalLogs)' -count=1 &
 test_pids+=("$!")
 run_replay_check "验证 002/003/012/016 退款、金额脱敏、备用码、响应头超时与 Ali 轮询" \
   go test ./common ./service ./types ./relay/channel/ali -run '(RefundTaskQuota|CASGuarded|UpdateVideoTasks_FailureRefund|MaskBillingAmounts|MasksBillingAmounts|GenerateBackupCodes|RelayResponseHeaderTimeout|AsyncImagePolling)' -count=1 &

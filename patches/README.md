@@ -784,6 +784,10 @@ OpenAI 图片生成请求在关闭请求体透传时也支持显式 `aspect_rati
 
 将生产备份排查手册纳入补丁重放。手动恢复时，将 `SKILL.md`、`references/r2-backups.md` 和 `references/data-analysis.md` 放回 `.agents/skills/newapi-production-analysis/`，核对入口中的两条相对链接，再执行 `make verify-patches`。详见 [018 验证说明](../docs/customizations/018-production-analysis-skill.md)。
 
+## 020-user-quota-addition-logs.patch
+
+允许用户在个人使用日志里查看管理员给自己增加的额度。按补丁恢复 `model/log.go` 的收款人匹配和展示字段、`controller/audit.go` 与 `controller/user.go` 的加额操作标识，并在补丁门禁运行控制器回归测试。详见 [020 文档](../docs/customizations/020-user-quota-addition-logs.md)。
+
 ## 补丁维护规范
 
 1. **文件命名**：`NNN-简短描述.patch`，按序号排列
