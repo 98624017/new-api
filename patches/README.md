@@ -796,6 +796,10 @@ OpenAI 图片生成请求在关闭请求体透传时也支持显式 `aspect_rati
 
 超级管理员改名后，后台查询日志时显示当前用户名。按补丁恢复 `model/log.go` 的查询结果处理、`model/log_root_username.go` 的账号 ID 关联，以及补丁门禁中的控制器回归测试。详见 [021 文档](../docs/customizations/021-root-username-in-logs.md)。
 
+## 022-classic-dashboard-vrender.patch
+
+修复 Classic 控制台数据看板的图表初始化异常。按补丁恢复 `web/classic/rsbuild.config.ts` 的依赖解析别名，确保图表与主题共用同一份 VChart 和 VRender。详见 [022 文档](../docs/customizations/022-classic-dashboard-vrender.md)。
+
 ## 补丁维护规范
 
 1. **文件命名**：`NNN-简短描述.patch`，按序号排列

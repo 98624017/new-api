@@ -139,6 +139,11 @@
 - 管理员查询日志时，按账号 ID 显示超级管理员的当前用户名，响应附带日志中记录的原用户名。
 - 对应补丁：`patches/021-root-username-in-logs.patch`
 
+### 022-classic-dashboard-vrender
+
+- 修复双前端共用依赖安装时 Classic 数据看板的画布初始化错误。
+- 对应补丁：`patches/022-classic-dashboard-vrender.patch`
+
 ## 上游同步标准流程
 
 1. 拉取并合并上游 `new-api`

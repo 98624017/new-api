@@ -10,6 +10,8 @@ const semiUiDir = path.resolve(
   path.dirname(require.resolve('@douyinfe/semi-ui')),
   '../..',
 );
+const vchartPackage = require.resolve('@visactor/vchart/package.json');
+const requireFromVChart = createRequire(vchartPackage);
 
 export default defineConfig(({ envMode }) => {
   const env = loadEnv({ mode: envMode, prefixes: ['VITE_'] });
@@ -49,6 +51,16 @@ export default defineConfig(({ envMode }) => {
         '@douyinfe/semi-ui/dist/css/semi.css': path.resolve(
           semiUiDir,
           'dist/css/semi.css',
+        ),
+        // Classic charts and themes must share VChart's canvas environment.
+        '@visactor/vchart': path.dirname(vchartPackage),
+        '@visactor/vrender-core': path.resolve(
+          requireFromVChart.resolve('@visactor/vrender-core'),
+          '../..',
+        ),
+        '@visactor/vrender-kits': path.resolve(
+          requireFromVChart.resolve('@visactor/vrender-kits'),
+          '../..',
         ),
       },
     },

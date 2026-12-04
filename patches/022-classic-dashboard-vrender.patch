@@ -1,0 +1,30 @@
+diff --git a/web/classic/rsbuild.config.ts b/web/classic/rsbuild.config.ts
+index cab09df0..1f81a7df 100644
+--- a/web/classic/rsbuild.config.ts
++++ b/web/classic/rsbuild.config.ts
+@@ -10,6 +10,8 @@ const semiUiDir = path.resolve(
+   path.dirname(require.resolve('@douyinfe/semi-ui')),
+   '../..',
+ );
++const vchartPackage = require.resolve('@visactor/vchart/package.json');
++const requireFromVChart = createRequire(vchartPackage);
+ 
+ export default defineConfig(({ envMode }) => {
+   const env = loadEnv({ mode: envMode, prefixes: ['VITE_'] });
+@@ -50,6 +52,16 @@ export default defineConfig(({ envMode }) => {
+           semiUiDir,
+           'dist/css/semi.css',
+         ),
++        // Classic charts and themes must share VChart's canvas environment.
++        '@visactor/vchart': path.dirname(vchartPackage),
++        '@visactor/vrender-core': path.resolve(
++          requireFromVChart.resolve('@visactor/vrender-core'),
++          '../..',
++        ),
++        '@visactor/vrender-kits': path.resolve(
++          requireFromVChart.resolve('@visactor/vrender-kits'),
++          '../..',
++        ),
+       },
+     },
+     html: {
