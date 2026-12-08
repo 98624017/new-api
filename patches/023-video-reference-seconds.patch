@@ -253,6 +253,39 @@ index 01115f6f..f35a0b8f 100644
  	if taskErr.StatusCode/100 == 2 {
  		return false
  	}
+diff --git a/controller/testdata/reference-2s.mp4 b/controller/testdata/reference-2s.mp4
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ccc1055517aa66269d75f961d9581935e7e07e8
+GIT binary patch
+literal 2864
+zcmeHIO^6&t6t2l;;}XIeCBYn`l)BzBv)wb}nyfauSr=D`BBD`5Y-+k|w%hHV?yauf
+zoylnh6|Y_bCNS$o{2}BfIT%eM5kxN@jRe^sh#{cfjEFmaue*1<vjl$*9t4Z&ey`qp
+z-}|cG>#AXl@wV>8eiDU@ZDS<y)WwoxhH=wmZ1~MEik28-LAd0(kfky717o**#VU+`
+z#kgSt^OpG|MdZ!2ZH#UINGmZ9=Zkti<s2#n=Gnlzb!_3eDerE8=wWP3x;lZ}FM~v<
+zmUN|*cYD6(?Tyg&1$;box9+_Tv&){nm?Ep58>l=7Tk>7Gp_4p{c{D3JZXhXU=-bfm
+zw4v--3e%+JWskX;Z@;S~#n2%Cu0<8_Odskex)nhGB+<!6Ln!7nH4TzRIcH|sjcw0D
+zrH4jk?-9gL7`293GmSbA{8qO<(afCbd*5IH*+kTI#brAOSJ)kMkf$!abpBCngQ_&d
+zK7VNT`12LE!@Ks~m-n3i{rYu+?v6zgL((ef+0)W0FY(^9jM2mPB|0rX)HDY5MCTEU
+zT~S+T<oL?lP7zCWhaKdp+?mUbIZer*=7Rj+pVi~vs!y7CKYHe*mEY_c%lpJG!*?wA
+zk)S?*2Dxj?b35jvCEI^tj&Ie8ux1+g)`l-YwiaD2AYTY&D#>?u`Fg;WqC_0i3Emu4
+zKf8nOdtXPC@J?5xU?gP>=d_J;YEIys8kmo?mBa-zyc{A5)jYjpcrf_j^32tbzrQql
+z=J<iH`K5b*{D}@TuW~0+lABOf!!!=^hAGWM?L%<P)(|lM#8WemRhxY3=rkf->A*1^
+z#l1kbHLn{+qgprW4H!MG<H_;y<>loXU2jn!I<-j6jT1}F(_w&^DAs<|NhY}?TEekR
+zjw{S+a96g1$eFjyNn_IBq9cM{A}yoam^8Yk+2EnHJlW;RVhh>>JWhIm;%zI}GHV7v
+zc=6EhO4p{0CJ?p~ojGZl6WsAs6bc(qlWQe|z)zqZ>>hL-4aHdqEdxss?y;yNt-5)@
+zG<jPj+K!WXKc<K*!9r|D?RFxyRjqUFDIh3O5JmIC!^AFZN#HwJ%Z9<=9hGu8eke4p
+z!|!OR0)ZgdTfw3dJ==-GSZK^0lnDQBeg`QKs078dl?Y{mVzunJ2i<qAI&|TRn0C>!
+zTfRt$#8)!i*Ru5IJl%pXie<;1i(+^)V+`oL>>;;Rzu(AJ8~-_&^2CuH=`3oiY0xs2
+zppq(?cz`R%-rO$vm18-o%|l$?lD373Rd3V`zCfF?jM@a$m=dQ_bghX)FeF;WR+IZN
+znuHGmJwz_Cfc{fA*$TekTjd+CvIht2zdU(v+sS7>rQ<R(bz&@-KDWM>>ixsr*9I3}
+zA-&QU`tZ4nE1B-R44v$wQzyK~-<$H@Ix@06Sib_x&Z++EGq)WW-^9H`xID+Zgj>mQ
+zr+^DG+!`#veKE7Qgu7beyH>*eT;MXk)zLC;wOa74ju*I-%>tM4tv-DNZlT~?O-i_K
+zfy?=hXSfxtdZe=YVTtby;b^a;Qzy?BxSa2s8~A=L@%>i9trfV8uYXsWuWuE&{=)_C
+t#8`pL`1*&-e1F<M>O)lOU%3x|)j!~JzJJy~dxP(9_Rq}s_uOFp{2yHJTvh-8
+
+literal 0
+HcmV?d00001
+
 diff --git a/controller/video_pricing_settings_test.go b/controller/video_pricing_settings_test.go
 new file mode 100644
 index 00000000..93ca64c1
@@ -395,18 +428,19 @@ index 00000000..93ca64c1
 +}
 diff --git a/controller/video_seconds_billing_test.go b/controller/video_seconds_billing_test.go
 new file mode 100644
-index 00000000..eda8c8b2
+index 00000000..6a8e660d
 --- /dev/null
 +++ b/controller/video_seconds_billing_test.go
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,318 @@
 +package controller
 +
 +import (
-+	"encoding/binary"
++	"bytes"
 +	"fmt"
 +	"io"
 +	"net/http"
 +	"net/http/httptest"
++	"os"
 +	"strings"
 +	"sync/atomic"
 +	"testing"
@@ -457,18 +491,22 @@ index 00000000..eda8c8b2
 +	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"custom-video":0.1}`))
 +	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{"custom-video":"video_seconds"}`}))
 +
-+	// ISO BMFF movie header, timescale 1000 and duration 2000 ticks.
-+	header := make([]byte, 116)
-+	binary.BigEndian.PutUint32(header, 116)
-+	copy(header[4:], "moov")
-+	binary.BigEndian.PutUint32(header[8:], 108)
-+	copy(header[12:], "mvhd")
-+	binary.BigEndian.PutUint32(header[28:], 1000)
-+	binary.BigEndian.PutUint32(header[32:], 2000)
++	// 独立编码的 2 秒、25 fps H.264 素材，含普通编辑列表和 50 个样本。
++	clip, err := os.ReadFile("testdata/reference-2s.mp4")
++	require.NoError(t, err)
++	// 等长替换分块映射盒的类型，保留时间表、样本大小和媒体数据的原始位置。
++	chunkMapType := []byte("stsc")
++	require.Equal(t, 1, bytes.Count(clip, chunkMapType))
++	clipWithoutChunkMap := bytes.Replace(clip, chunkMapType, []byte("free"), 1)
 +	var creates atomic.Int32
 +	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 +		if r.URL.Path == "/ref.mp4" {
-+			_, _ = w.Write(header)
++			assert.NotEmpty(t, r.Header.Get("Range"))
++			_, _ = w.Write(clip)
++			return
++		}
++		if r.URL.Path == "/no-chunk-map.mp4" {
++			_, _ = w.Write(clipWithoutChunkMap)
 +			return
 +		}
 +		creates.Add(1)
@@ -481,11 +519,11 @@ index 00000000..eda8c8b2
 +	t.Cleanup(upstream.Close)
 +	channel := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "local-video", Key: "test"}
 +	require.NoError(t, db.Create(&channel).Error)
-+	submit := func() *httptest.ResponseRecorder {
++	submit := func(reference string) *httptest.ResponseRecorder {
 +		rec := httptest.NewRecorder()
 +		c, _ := gin.CreateTestContext(rec)
 +		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(fmt.Sprintf(
-+			`{"model":"custom-video","prompt":"p","duration":3,"reference_videos":[%q]}`, upstream.URL+"/ref.mp4")))
++			`{"model":"custom-video","prompt":"p","duration":3,"reference_videos":[%q]}`, upstream.URL+reference)))
 +		c.Request.Header.Set("Content-Type", "application/json")
 +		common.SetContextKey(c, constant.ContextKeyOriginalModel, "custom-video")
 +		common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
@@ -500,7 +538,15 @@ index 00000000..eda8c8b2
 +		RelayTask(c)
 +		return rec
 +	}
-+	rec := submit()
++	rec := submit("/no-chunk-map.mp4")
++	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
++	assert.Contains(t, rec.Body.String(), "reference_video_duration_unavailable")
++	assert.Zero(t, creates.Load())
++	require.NoError(t, db.First(&user, user.Id).Error)
++	assert.Equal(t, initialQuota, user.Quota)
++	require.NoError(t, db.First(&token, token.Id).Error)
++	assert.Equal(t, initialQuota, token.RemainQuota)
++	rec = submit("/ref.mp4")
 +	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 +	var task model.Task
 +	require.NoError(t, db.First(&task).Error)
@@ -533,7 +579,7 @@ index 00000000..eda8c8b2
 +	assert.Equal(t, initialQuota, user.Quota)
 +	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{"custom-video":"video_seconds"}`}))
 +	require.NoError(t, db.Model(&user).Update("quota", want-1).Error)
-+	rec = submit()
++	rec = submit("/ref.mp4")
 +	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 +	assert.EqualValues(t, 1, creates.Load())
 +}
@@ -1294,10 +1340,26 @@ index 0a674c8f..e512604f 100644
  
  	if strings.Contains(contentType, "multipart/form-data") {
 diff --git a/relay/channel/task/sora/adaptor_test.go b/relay/channel/task/sora/adaptor_test.go
-index 5bf2b8a2..bed7eb8e 100644
+index 5bf2b8a2..adf49490 100644
 --- a/relay/channel/task/sora/adaptor_test.go
 +++ b/relay/channel/task/sora/adaptor_test.go
-@@ -16,28 +16,17 @@ import (
+@@ -1,14 +1,13 @@
+ package sora
+ 
+ import (
+-	"bytes"
+-	"encoding/binary"
+ 	"encoding/json"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"strings"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 
+@@ -16,28 +15,17 @@ import (
  	"github.com/QuantumNous/new-api/dto"
  	"github.com/QuantumNous/new-api/model"
  	"github.com/QuantumNous/new-api/relay/common"
@@ -1331,7 +1393,7 @@ index 5bf2b8a2..bed7eb8e 100644
  func TestSeedanceAssetSkipsVideoBillingRatios(t *testing.T) {
  	gin.SetMode(gin.TestMode)
  	ratios := estimateBillingForBody(t, `{
-@@ -396,10 +385,7 @@ func TestParseTaskResultKeepsEmptyStatusForUnrecognizedPayload(t *testing.T) {
+@@ -396,15 +384,12 @@ func TestParseTaskResultKeepsEmptyStatusForUnrecognizedPayload(t *testing.T) {
  
  func TestEstimateBillingAddsAllReferenceVideoDurationsWhenDurationBillingEnabled(t *testing.T) {
  	gin.SetMode(gin.TestMode)
@@ -1342,10 +1404,20 @@ index 5bf2b8a2..bed7eb8e 100644
 +	enableVideoSecondsTestModel(t, "seedance-2.0")
  	allowLocalVideoServers(t)
  
- 	firstVideoServer := newRangeVideoServer(t, minimalMP4(t, 6))
-@@ -418,10 +404,7 @@ func TestEstimateBillingAddsAllReferenceVideoDurationsWhenDurationBillingEnabled
+-	firstVideoServer := newRangeVideoServer(t, minimalMP4(t, 6))
++	firstVideoServer := newRangeVideoServer(t, referenceMovieMetadata(t, 6000))
+ 	defer firstVideoServer.Close()
+-	secondVideoServer := newRangeVideoServer(t, minimalMP4(t, 3))
++	secondVideoServer := newRangeVideoServer(t, referenceMovieMetadata(t, 3000))
+ 	defer secondVideoServer.Close()
  
- func TestEstimateBillingFallsBackToFullDownloadWhenRangeProbeCannotReadDuration(t *testing.T) {
+ 	ratios := estimateBillingForBody(t, referenceVideoRequestBody("seedance-2.0", firstVideoServer.URL, secondVideoServer.URL))
+@@ -416,17 +401,14 @@ func TestEstimateBillingAddsAllReferenceVideoDurationsWhenDurationBillingEnabled
+ 	}
+ }
+ 
+-func TestEstimateBillingFallsBackToFullDownloadWhenRangeProbeCannotReadDuration(t *testing.T) {
++func TestReferenceVideoFallsBackToFullDownloadWhenRangeProbeCannotReadDuration(t *testing.T) {
  	gin.SetMode(gin.TestMode)
 -	t.Setenv("SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS", "seedance-2.0")
 -	t.Setenv("SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED", "true")
@@ -1355,18 +1427,25 @@ index 5bf2b8a2..bed7eb8e 100644
  	allowLocalVideoServers(t)
  
  	var rangeRequests int
-@@ -440,21 +423,26 @@ func TestEstimateBillingFallsBackToFullDownloadWhenRangeProbeCannotReadDuration(
+ 	var fullRequests int
+-	videoBytes := appendMinimalMP4AfterPayload(t, 4, bytes.Repeat([]byte{0}, testReferenceVideoRangeProbeBytes+64))
++	videoBytes := append(mp4Box("mdat", make([]byte, testReferenceVideoRangeProbeBytes+64)), referenceMovieMetadata(t, 4000)...)
+ 	videoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		if r.Header.Get("Range") != "" {
+ 			rangeRequests++
+@@ -436,25 +418,119 @@ func TestEstimateBillingFallsBackToFullDownloadWhenRangeProbeCannotReadDuration(
+ 			return
+ 		}
+ 		fullRequests++
++		w.WriteHeader(http.StatusNonAuthoritativeInfo)
+ 		_, _ = w.Write(videoBytes)
  	}))
  	defer videoServer.Close()
  
 -	ratios := estimateBillingForBody(t, referenceVideoRequestBody("seedance-2.0", videoServer.URL))
 -	if ratios["seconds"] != 14 {
 -		t.Fatalf("expected seconds ratio to include 4s reference video, got %#v", ratios)
--	}
--	if rangeRequests == 0 || fullRequests == 0 {
--		t.Fatalf("expected range probe then full fallback, got range=%d full=%d", rangeRequests, fullRequests)
--	}
-+	first := newRangeVideoServer(t, minimalMP4(t, 2))
++	first := newRangeVideoServer(t, referenceMovieMetadata(t, 2000))
 +	t.Cleanup(first.Close)
 +	c := newTaskContext(t, referenceVideoRequestBody("seedance-2.0", first.URL, videoServer.URL, videoServer.URL))
 +	info := &common.RelayInfo{TaskRelayInfo: &common.TaskRelayInfo{}}
@@ -1381,6 +1460,96 @@ index 5bf2b8a2..bed7eb8e 100644
 +	}, info.VideoSeconds.ReferenceProbes)
 +	assert.Equal(t, 1, rangeRequests)
 +	assert.Equal(t, 1, fullRequests)
++}
++
++func TestReferenceVideoProbeHandlesProxyAndPaddedRangeResponses(t *testing.T) {
++	allowLocalVideoServers(t)
++	file := append(referenceMovieMetadata(t, 2000), mp4Box("mdat", make([]byte, 64))...)
++	limit := len(file) - 1
++	for _, tc := range []struct {
++		name       string
++		status     int
++		rangeStart string
++		body       []byte
++		wantError  bool
++	}{
++		{"203 with known full length", http.StatusNonAuthoritativeInfo, "", file, false},
++		{"206 with padded zero start", http.StatusPartialContent, "000", file[:limit], false},
++		{"206 with nonzero start", http.StatusPartialContent, "001", file[:limit], true},
++		{"206 with malformed start", http.StatusPartialContent, "x", file[:limit], true},
++		{"203 with Content-Range", http.StatusNonAuthoritativeInfo, "0", file, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++				w.Header().Set("Content-Length", fmt.Sprint(len(tc.body)))
++				if tc.rangeStart != "" {
++					w.Header().Set("Content-Range", fmt.Sprintf("bytes %s-%d/%d", tc.rangeStart, limit-1, len(file)))
++				}
++				w.WriteHeader(tc.status)
++				_, _ = w.Write(tc.body)
++			}))
++			t.Cleanup(srv.Close)
++			seconds, err := fetchReferenceVideoDuration(t.Context(), srv.URL, fmt.Sprintf("bytes=0-%d", limit-1), int64(limit))
++			if tc.wantError {
++				require.Error(t, err)
++				return
++			}
++			require.NoError(t, err)
++			assert.Equal(t, 2.0, seconds)
++		})
+ 	}
+-	if rangeRequests == 0 || fullRequests == 0 {
+-		t.Fatalf("expected range probe then full fallback, got range=%d full=%d", rangeRequests, fullRequests)
++}
++
++func TestReferenceVideoVerifiesResponseExtent(t *testing.T) {
++	allowLocalVideoServers(t)
++	movie := referenceMovieMetadata(t, 2000)
++	file := append(movie, mp4Box("mdat", make([]byte, testReferenceVideoRangeProbeBytes))...)
++	file = append(file, mp4Box("free")...)
++	prefix := file[:testReferenceVideoRangeProbeBytes]
++	for _, tc := range []struct {
++		name           string
++		prefix         []byte
++		contentRange   string
++		incompleteFull bool
++	}{
++		{"next box beyond prefix", prefix, fmt.Sprintf("bytes 0-%d/%d", len(prefix)-1, len(file)), false},
++		{"missing Content-Range", movie, "", false},
++		{"range end disagrees with body", movie, fmt.Sprintf("bytes 0-%d/%d", len(movie), len(file)), false},
++		{"incomplete response to full GET", movie, "", true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var requests atomic.Int32
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				requests.Add(1)
++				if r.Header.Get("Range") != "" {
++					if tc.contentRange != "" {
++						w.Header().Set("Content-Range", tc.contentRange)
++					}
++					w.WriteHeader(http.StatusPartialContent)
++					_, _ = w.Write(tc.prefix)
++					return
++				}
++				if tc.incompleteFull {
++					w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(movie)-1, len(file)))
++					w.WriteHeader(http.StatusPartialContent)
++					_, _ = w.Write(movie)
++					return
++				}
++				_, _ = w.Write(file)
++			}))
++			t.Cleanup(srv.Close)
++			probe, err := detectReferenceVideoDuration(t.Context(), srv.URL)
++			assert.EqualValues(t, 2, requests.Load())
++			if tc.incompleteFull {
++				require.Error(t, err)
++				return
++			}
++			require.NoError(t, err)
++			assert.Equal(t, common.ReferenceVideoProbe{Method: common.ReferenceVideoFullDownload, DurationSeconds: 2}, probe)
++		})
+ 	}
  }
  
  func TestValidateRejectsWhenReferenceVideoDurationCannotBeDetected(t *testing.T) {
@@ -1393,7 +1562,7 @@ index 5bf2b8a2..bed7eb8e 100644
  	allowLocalVideoServers(t)
  
  	videoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-@@ -473,10 +461,7 @@ func TestValidateRejectsWhenReferenceVideoDurationCannotBeDetected(t *testing.T)
+@@ -473,14 +549,11 @@ func TestValidateRejectsWhenReferenceVideoDurationCannotBeDetected(t *testing.T)
  
  func TestValidateRejectsWhenReferenceVideoDurationTimesOut(t *testing.T) {
  	gin.SetMode(gin.TestMode)
@@ -1405,7 +1574,12 @@ index 5bf2b8a2..bed7eb8e 100644
  	allowLocalVideoServers(t)
  	setReferenceVideoDurationProbeTimeoutForTest(t, 20*time.Millisecond)
  
-@@ -503,12 +488,8 @@ func TestValidateRejectsWhenReferenceVideoDurationTimesOut(t *testing.T) {
+-	videoBytes := minimalMP4(t, 1)
++	videoBytes := referenceMovieMetadata(t, 1000)
+ 	videoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		select {
+ 		case <-r.Context().Done():
+@@ -503,12 +576,8 @@ func TestValidateRejectsWhenReferenceVideoDurationTimesOut(t *testing.T) {
  	}
  }
  
@@ -1419,7 +1593,7 @@ index 5bf2b8a2..bed7eb8e 100644
  
  	ratios := estimateBillingForBody(t, referenceVideoRequestBody("seedance-2.0"))
  	if _, ok := ratios["video_input"]; ok {
-@@ -516,97 +497,6 @@ func TestEstimateBillingDoesNotProbeReferenceVideoWhenEnvDoesNotListModel(t *tes
+@@ -516,97 +585,6 @@ func TestEstimateBillingDoesNotProbeReferenceVideoWhenEnvDoesNotListModel(t *tes
  	}
  }
  
@@ -1517,7 +1691,7 @@ index 5bf2b8a2..bed7eb8e 100644
  func TestBuildRequestBodyKeepsSeedanceOpenAIVideosFields(t *testing.T) {
  	gin.SetMode(gin.TestMode)
  	body := `{
-@@ -653,15 +543,96 @@ func TestBuildRequestBodyKeepsSeedanceOpenAIVideosFields(t *testing.T) {
+@@ -653,15 +631,96 @@ func TestBuildRequestBodyKeepsSeedanceOpenAIVideosFields(t *testing.T) {
  	}
  }
  
@@ -1533,9 +1707,9 @@ index 5bf2b8a2..bed7eb8e 100644
 +func TestReferenceVideoSecondsAcrossRequestFormats(t *testing.T) {
 +	enableVideoSecondsTestModel(t, "custom-public-name")
 +	allowLocalVideoServers(t)
-+	video := newRangeVideoServer(t, mp4Box("moov", minimalMvhd(t, 1000, 1200)))
++	video := newRangeVideoServer(t, referenceMovieMetadata(t, 1200))
 +	t.Cleanup(video.Close)
-+	second := newRangeVideoServer(t, mp4Box("moov", minimalMvhd(t, 1000, 2200)))
++	second := newRangeVideoServer(t, referenceMovieMetadata(t, 2200))
 +	t.Cleanup(second.Close)
 +	for _, fields := range []string{
 +		fmt.Sprintf(`"prompt":"p","reference_videos":[%q,%q]`, video.URL, second.URL),
@@ -1618,7 +1792,7 @@ index 5bf2b8a2..bed7eb8e 100644
  	return adaptor.EstimateBilling(c, info)
  }
  
-@@ -670,7 +641,18 @@ func validateBody(t *testing.T, body string) *dto.TaskError {
+@@ -670,7 +729,18 @@ func validateBody(t *testing.T, body string) *dto.TaskError {
  	c := newTaskContext(t, body)
  	info := &common.RelayInfo{TaskRelayInfo: &common.TaskRelayInfo{}}
  	adaptor := &TaskAdaptor{}
@@ -1638,7 +1812,7 @@ index 5bf2b8a2..bed7eb8e 100644
  }
  
  func newTaskContext(t *testing.T, body string) *gin.Context {
-@@ -687,6 +669,7 @@ func allowLocalVideoServers(t *testing.T) {
+@@ -687,6 +757,7 @@ func allowLocalVideoServers(t *testing.T) {
  	fetchSetting := system_setting.GetFetchSetting()
  	original := *fetchSetting
  	fetchSetting.EnableSSRFProtection = false
@@ -1646,6 +1820,72 @@ index 5bf2b8a2..bed7eb8e 100644
  	t.Cleanup(func() {
  		*fetchSetting = original
  	})
+@@ -736,65 +807,3 @@ func newRangeVideoServer(t *testing.T, videoBytes []byte) *httptest.Server {
+ 		_, _ = w.Write(videoBytes)
+ 	}))
+ }
+-
+-func minimalMP4(t *testing.T, durationSeconds uint32) []byte {
+-	t.Helper()
+-	var out []byte
+-	out = append(out, mp4Box("ftyp", []byte("isom\x00\x00\x00\x00isom"))...)
+-	out = append(out, mp4Box("moov", minimalMvhd(t, 1000, durationSeconds*1000))...)
+-	return out
+-}
+-
+-func appendMinimalMP4AfterPayload(t *testing.T, durationSeconds uint32, payload []byte) []byte {
+-	t.Helper()
+-	var out []byte
+-	out = append(out, mp4Box("ftyp", []byte("isom\x00\x00\x00\x00isom"))...)
+-	out = append(out, mp4Box("mdat", payload)...)
+-	out = append(out, mp4Box("moov", minimalMvhd(t, 1000, durationSeconds*1000))...)
+-	return out
+-}
+-
+-func minimalMvhd(t *testing.T, timescale uint32, duration uint32) []byte {
+-	t.Helper()
+-	buf := &bytes.Buffer{}
+-	writeU32(t, buf, 0)
+-	writeU32(t, buf, 0)
+-	writeU32(t, buf, 0)
+-	writeU32(t, buf, timescale)
+-	writeU32(t, buf, duration)
+-	writeU32(t, buf, 0x00010000)
+-	writeU16(t, buf, 0x0100)
+-	writeU16(t, buf, 0)
+-	writeU32(t, buf, 0)
+-	writeU32(t, buf, 0)
+-	for _, v := range []uint32{0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000} {
+-		writeU32(t, buf, v)
+-	}
+-	for i := 0; i < 6; i++ {
+-		writeU32(t, buf, 0)
+-	}
+-	writeU32(t, buf, 2)
+-	return mp4Box("mvhd", buf.Bytes())
+-}
+-
+-func mp4Box(name string, payload []byte) []byte {
+-	buf := &bytes.Buffer{}
+-	_ = binary.Write(buf, binary.BigEndian, uint32(len(payload)+8))
+-	_, _ = io.WriteString(buf, name)
+-	_, _ = buf.Write(payload)
+-	return buf.Bytes()
+-}
+-
+-func writeU32(t *testing.T, buf *bytes.Buffer, v uint32) {
+-	t.Helper()
+-	if err := binary.Write(buf, binary.BigEndian, v); err != nil {
+-		t.Fatal(err)
+-	}
+-}
+-
+-func writeU16(t *testing.T, buf *bytes.Buffer, v uint16) {
+-	t.Helper()
+-	if err := binary.Write(buf, binary.BigEndian, v); err != nil {
+-		t.Fatal(err)
+-	}
+-}
 diff --git a/relay/channel/task/sora/constants.go b/relay/channel/task/sora/constants.go
 index b6a0a456..e2f6536e 100644
 --- a/relay/channel/task/sora/constants.go
@@ -1713,6 +1953,712 @@ index b6a0a456..e2f6536e 100644
 -		return false
 -	}
 -}
+diff --git a/relay/channel/task/sora/mp4_samples.go b/relay/channel/task/sora/mp4_samples.go
+new file mode 100644
+index 00000000..4da6d617
+--- /dev/null
++++ b/relay/channel/task/sora/mp4_samples.go
+@@ -0,0 +1,177 @@
++package sora
++
++import (
++	"encoding/binary"
++	"sort"
++
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++)
++
++// 顶层 mdat 有效载荷在文件中的半开区间，按出现顺序排列。
++type mp4MediaRange struct {
++	start, end uint64
++}
++
++type mp4ChunkIndex struct {
++	mapping, offsets []byte
++	offsetWidth      int
++}
++
++type mp4SampleSizes struct {
++	count     uint64
++	fixedSize uint32
++	bits      uint8
++	entries   []byte
++}
++
++func sampleTableSeconds(table mp4Boxes, scale uint32, media []mp4MediaRange) (float64, error) {
++	var timing []byte
++	var sizes mp4SampleSizes
++	var chunks mp4ChunkIndex
++	for len(table) > 0 {
++		box, payload, err := table.next()
++		if err != nil {
++			return 0, err
++		}
++		kind := string(box.kind[:])
++		switch kind {
++		case "stts":
++			if timing != nil {
++				return 0, errUnverifiedVideoTiming
++			}
++			timing, err = mp4TableEntries(payload, 8)
++		case "stsz", "stz2":
++			if sizes.count != 0 {
++				return 0, errUnverifiedVideoTiming
++			}
++			sizes, err = readSampleSizes(kind, payload)
++		case "stsc":
++			if chunks.mapping != nil {
++				return 0, errUnverifiedVideoTiming
++			}
++			chunks.mapping, err = mp4TableEntries(payload, 12)
++		case "stco", "co64":
++			if chunks.offsets != nil {
++				return 0, errUnverifiedVideoTiming
++			}
++			chunks.offsetWidth = 4
++			if kind == "co64" {
++				chunks.offsetWidth = 8
++			}
++			chunks.offsets, err = mp4TableEntries(payload, chunks.offsetWidth)
++		}
++		if err != nil {
++			return 0, err
++		}
++	}
++	// 按连续的相同采样间隔累计，恒定帧率视频只需处理一项。
++	var ticks uint64
++	remaining := sizes.count
++	limit := uint64(scale) * relaycommon.MaxTaskDurationSeconds
++	for len(timing) > 0 {
++		count := uint64(binary.BigEndian.Uint32(timing[:4]))
++		delta := uint64(binary.BigEndian.Uint32(timing[4:8]))
++		run := count * delta
++		if count == 0 || delta == 0 || count > remaining || run > limit-ticks {
++			return 0, errUnverifiedVideoTiming
++		}
++		remaining -= count
++		ticks += run
++		timing = timing[8:]
++	}
++	if ticks == 0 || remaining != 0 || !chunks.coversSamples(sizes, media) {
++		return 0, errUnverifiedVideoTiming
++	}
++	return float64(ticks) / float64(scale), nil
++}
++
++// stts、stsc、stco 和 co64 都按固定宽度存放条目。
++func mp4TableEntries(payload []byte, width int) ([]byte, error) {
++	if len(payload) <= 8 || payload[0] != 0 || uint64(binary.BigEndian.Uint32(payload[4:8]))*uint64(width) != uint64(len(payload)-8) {
++		return nil, errUnverifiedVideoTiming
++	}
++	return payload[8:], nil
++}
++
++func readSampleSizes(kind string, payload []byte) (mp4SampleSizes, error) {
++	if len(payload) < 12 || payload[0] != 0 {
++		return mp4SampleSizes{}, errUnverifiedVideoTiming
++	}
++	sizes := mp4SampleSizes{count: uint64(binary.BigEndian.Uint32(payload[8:12])), entries: payload[12:]}
++	if kind == "stz2" {
++		sizes.bits = payload[7]
++		if sizes.bits != 4 && sizes.bits != 8 && sizes.bits != 16 {
++			return mp4SampleSizes{}, errUnverifiedVideoTiming
++		}
++	} else {
++		sizes.fixedSize = binary.BigEndian.Uint32(payload[4:8])
++		if sizes.fixedSize == 0 {
++			sizes.bits = 32
++		}
++	}
++	if sizes.count == 0 || (sizes.count*uint64(sizes.bits)+7)/8 != uint64(len(sizes.entries)) {
++		return mp4SampleSizes{}, errUnverifiedVideoTiming
++	}
++	return sizes, nil
++}
++
++func (sizes mp4SampleSizes) chunkBytes(first, count uint64) uint64 {
++	if sizes.fixedSize != 0 {
++		return count * uint64(sizes.fixedSize)
++	}
++	var length uint64
++	for i := first; i < first+count; i++ {
++		switch sizes.bits {
++		case 4:
++			pair := sizes.entries[i/2]
++			if i%2 == 0 {
++				length += uint64(pair >> 4)
++			} else {
++				length += uint64(pair & 0xf)
++			}
++		case 8:
++			length += uint64(sizes.entries[i])
++		case 16:
++			length += uint64(binary.BigEndian.Uint16(sizes.entries[i*2:]))
++		case 32:
++			length += uint64(binary.BigEndian.Uint32(sizes.entries[i*4:]))
++		}
++	}
++	return length
++}
++
++func (chunks mp4ChunkIndex) coversSamples(sizes mp4SampleSizes, media []mp4MediaRange) bool {
++	if len(chunks.mapping) == 0 || len(chunks.offsets) == 0 || len(media) == 0 || binary.BigEndian.Uint32(chunks.mapping) != 1 {
++		return false
++	}
++	// stsc 从第 1 块开始。每条映射一直沿用到下一条的 first_chunk。
++	var sample, samplesPerChunk uint64
++	var hasData bool
++	for chunk := uint64(1); len(chunks.offsets) > 0; chunk++ {
++		if len(chunks.mapping) > 0 && uint64(binary.BigEndian.Uint32(chunks.mapping)) == chunk {
++			samplesPerChunk = uint64(binary.BigEndian.Uint32(chunks.mapping[4:8]))
++			if samplesPerChunk == 0 || binary.BigEndian.Uint32(chunks.mapping[8:12]) == 0 {
++				return false
++			}
++			chunks.mapping = chunks.mapping[12:]
++		}
++		if samplesPerChunk > sizes.count-sample {
++			return false
++		}
++		var offset uint64
++		if chunks.offsetWidth == 8 {
++			offset = binary.BigEndian.Uint64(chunks.offsets)
++		} else {
++			offset = uint64(binary.BigEndian.Uint32(chunks.offsets))
++		}
++		length := sizes.chunkBytes(sample, samplesPerChunk)
++		i := sort.Search(len(media), func(i int) bool { return media[i].end >= offset })
++		if i == len(media) || offset < media[i].start || length > media[i].end-offset {
++			return false
++		}
++		hasData = hasData || length > 0
++		sample += samplesPerChunk
++		chunks.offsets = chunks.offsets[chunks.offsetWidth:]
++	}
++	return hasData && sample == sizes.count && len(chunks.mapping) == 0
++}
+diff --git a/relay/channel/task/sora/mp4_timing.go b/relay/channel/task/sora/mp4_timing.go
+new file mode 100644
+index 00000000..38148e7d
+--- /dev/null
++++ b/relay/channel/task/sora/mp4_timing.go
+@@ -0,0 +1,238 @@
++package sora
++
++import (
++	"encoding/binary"
++	"errors"
++	"io"
++	"math"
++
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++)
++
++var errUnverifiedVideoTiming = errors.New("cannot verify video duration. Supply a non-fragmented MP4/MOV with complete video sample timing within the duration limit")
++
++// mp4Boxes 只遍历已读入的字节。按父盒边界切片，避免按媒体声明的样本数分配内存。
++type mp4Boxes []byte
++
++type mp4BoxHeader struct {
++	kind       [4]byte
++	size       uint64
++	headerSize uint64
++}
++
++// remaining 是到父盒或文件末尾的字节数。Range 首段可以只包含盒头。
++func (data mp4Boxes) header(remaining uint64) (mp4BoxHeader, error) {
++	if len(data) < 8 {
++		return mp4BoxHeader{}, io.ErrUnexpectedEOF
++	}
++	header := mp4BoxHeader{kind: [4]byte(data[4:8]), size: uint64(binary.BigEndian.Uint32(data)), headerSize: 8}
++	switch header.size {
++	case 0:
++		header.size = remaining
++	case 1:
++		header.headerSize = 16
++		if len(data) < 16 {
++			return mp4BoxHeader{}, io.ErrUnexpectedEOF
++		}
++		header.size = binary.BigEndian.Uint64(data[8:16])
++	}
++	if header.size < header.headerSize || header.size > remaining {
++		return mp4BoxHeader{}, errUnverifiedVideoTiming
++	}
++	return header, nil
++}
++
++func (boxes *mp4Boxes) next() (mp4BoxHeader, mp4Boxes, error) {
++	data := *boxes
++	header, err := data.header(uint64(len(data)))
++	if err != nil {
++		return mp4BoxHeader{}, nil, err
++	}
++	*boxes = data[header.size:]
++	return header, data[header.headerSize:header.size], nil
++}
++
++// 可选盒缺省时返回 nil，结构损坏或同一路径重复时返回错误。
++func (boxes mp4Boxes) child(path ...string) (mp4Boxes, error) {
++	for _, kind := range path {
++		var match mp4Boxes
++		for len(boxes) > 0 {
++			box, payload, err := boxes.next()
++			if err != nil {
++				return nil, err
++			}
++			if string(box.kind[:]) == kind {
++				if match != nil {
++					return nil, errUnverifiedVideoTiming
++				}
++				match = payload
++			}
++		}
++		if match == nil {
++			return nil, nil
++		}
++		boxes = match
++	}
++	return boxes, nil
++}
++
++func parseMP4DurationSeconds(data []byte, fileSize int64) (float64, error) {
++	if fileSize < int64(len(data)) {
++		return 0, errUnverifiedVideoTiming
++	}
++	var movie mp4Boxes
++	var media []mp4MediaRange
++	for offset := int64(0); offset < fileSize; {
++		boxes := mp4Boxes(data[offset:])
++		remaining := uint64(fileSize - offset)
++		box, err := boxes.header(remaining)
++		if err != nil {
++			return 0, err
++		}
++		kind := string(box.kind[:])
++		if kind == "moof" || (kind == "moov" && movie != nil) {
++			return 0, errUnverifiedVideoTiming
++		}
++		if kind == "mdat" && box.size > box.headerSize {
++			media = append(media, mp4MediaRange{start: uint64(offset) + box.headerSize, end: uint64(offset) + box.size})
++		}
++		if box.size > uint64(len(boxes)) {
++			// 最后一个媒体数据盒从首段延伸至已知文件末尾，后面不可能再有顶层盒。
++			if kind == "mdat" && box.size == remaining && movie != nil {
++				break
++			}
++			return 0, io.ErrUnexpectedEOF
++		}
++		if kind == "moov" {
++			movie = boxes[box.headerSize:box.size]
++		}
++		offset += int64(box.size)
++	}
++	if movie == nil {
++		return 0, errUnverifiedVideoTiming
++	}
++	return movieVideoSeconds(movie, media)
++}
++
++func movieVideoSeconds(movie mp4Boxes, media []mp4MediaRange) (float64, error) {
++	movieHeader, err := movie.child("mvhd")
++	if err != nil {
++		return 0, errUnverifiedVideoTiming
++	}
++	var movieScale uint32
++	var declared float64
++	if movieHeader != nil {
++		movieScale, declared, err = mp4Clock(movieHeader)
++		if err != nil {
++			return 0, errUnverifiedVideoTiming
++		}
++	}
++	var longest float64
++	for len(movie) > 0 {
++		box, payload, err := movie.next()
++		if err != nil {
++			return 0, errUnverifiedVideoTiming
++		}
++		switch string(box.kind[:]) {
++		case "mvex":
++			return 0, errUnverifiedVideoTiming
++		case "trak":
++			seconds, err := trackVideoSeconds(payload, movieScale, media)
++			if err != nil {
++				return 0, errUnverifiedVideoTiming
++			}
++			longest = max(longest, seconds)
++		}
++	}
++	if longest == 0 || max(longest, declared) > relaycommon.MaxTaskDurationSeconds {
++		return 0, errUnverifiedVideoTiming
++	}
++	return max(longest, declared), nil
++}
++
++func trackVideoSeconds(track mp4Boxes, movieScale uint32, mediaRanges []mp4MediaRange) (float64, error) {
++	media, err := track.child("mdia")
++	if err != nil {
++		return 0, err
++	}
++	handler, err := media.child("hdlr")
++	if err != nil || len(handler) < 12 {
++		return 0, errUnverifiedVideoTiming
++	}
++	if string(handler[8:12]) != "vide" {
++		return 0, nil
++	}
++	header, err := media.child("mdhd")
++	if err != nil {
++		return 0, err
++	}
++	scale, declared, err := mp4Clock(header)
++	if err != nil {
++		return 0, err
++	}
++	table, err := media.child("minf", "stbl")
++	if err != nil {
++		return 0, err
++	}
++	sampled, err := sampleTableSeconds(table, scale, mediaRanges)
++	if err != nil {
++		return 0, err
++	}
++	presentation, err := track.child("tkhd")
++	if err != nil {
++		return 0, err
++	}
++	if presentation != nil && movieScale != 0 {
++		// tkhd 在时长前存放 track_ID 和保留字段，时长使用电影时钟。
++		const trackIDAndReservedBytes = 8
++		_, ticks, err := mp4HeaderTiming(presentation, trackIDAndReservedBytes)
++		if err != nil {
++			return 0, err
++		}
++		declared = max(declared, float64(ticks)/float64(movieScale))
++	}
++	return max(sampled, declared), nil
++}
++
++func mp4Clock(header []byte) (uint32, float64, error) {
++	// mvhd 和 mdhd 在时长前存放 timescale。
++	const timescaleBytes = 4
++	timescale, ticks, err := mp4HeaderTiming(header, timescaleBytes)
++	if err != nil {
++		return 0, 0, err
++	}
++	scale := binary.BigEndian.Uint32(timescale)
++	if scale == 0 {
++		return 0, 0, errUnverifiedVideoTiming
++	}
++	return scale, float64(ticks) / float64(scale), nil
++}
++
++// 创建和修改时间之后才是各盒特有的字段和时长。时长全 1 表示未声明。
++func mp4HeaderTiming(header []byte, fieldsBeforeDuration int) ([]byte, uint64, error) {
++	if len(header) == 0 || header[0] > 1 {
++		return nil, 0, errUnverifiedVideoTiming
++	}
++	timeBytes := 4
++	if header[0] == 1 {
++		timeBytes = 8
++	}
++	const versionAndFlagsBytes = 4
++	start := versionAndFlagsBytes + 2*timeBytes
++	end := start + fieldsBeforeDuration
++	if len(header) < end+timeBytes {
++		return nil, 0, errUnverifiedVideoTiming
++	}
++	if timeBytes == 4 {
++		ticks := binary.BigEndian.Uint32(header[end:])
++		if ticks == math.MaxUint32 {
++			ticks = 0
++		}
++		return header[start:end], uint64(ticks), nil
++	}
++	ticks := binary.BigEndian.Uint64(header[end:])
++	if ticks == math.MaxUint64 {
++		ticks = 0
++	}
++	return header[start:end], ticks, nil
++}
+diff --git a/relay/channel/task/sora/mp4_timing_test.go b/relay/channel/task/sora/mp4_timing_test.go
+new file mode 100644
+index 00000000..96f2c62e
+--- /dev/null
++++ b/relay/channel/task/sora/mp4_timing_test.go
+@@ -0,0 +1,273 @@
++package sora
++
++import (
++	"bytes"
++	"encoding/binary"
++	"fmt"
++	"math"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/abema/go-mp4"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func mp4Box(name string, contents ...[]byte) []byte {
++	payload := bytes.Join(contents, nil)
++	header := binary.BigEndian.AppendUint32(nil, uint32(len(payload)+8))
++	return append(append(header, name...), payload...)
++}
++
++func fixtureBox(t *testing.T, box mp4.IImmutableBox) []byte {
++	t.Helper()
++	var payload bytes.Buffer
++	_, err := mp4.Marshal(&payload, box, mp4.Context{})
++	require.NoError(t, err)
++	return mp4Box(box.GetType().String(), payload.Bytes())
++}
++
++func fixtureTrack(t *testing.T, kind string, clock mp4.Mdhd, table ...[]byte) []byte {
++	t.Helper()
++	return mp4Box("trak", fixtureMedia(t, kind, clock, table...))
++}
++
++func fixtureMedia(t *testing.T, kind string, clock mp4.Mdhd, table ...[]byte) []byte {
++	t.Helper()
++	return mp4Box("mdia",
++		fixtureBox(t, &mp4.Hdlr{HandlerType: [4]byte([]byte(kind))}),
++		fixtureBox(t, &clock), mp4Box("minf", mp4Box("stbl", table...)))
++}
++
++func fixtureChunkMapping(t *testing.T, samples uint32) []byte {
++	t.Helper()
++	return fixtureBox(t, &mp4.Stsc{EntryCount: 1, Entries: []mp4.StscEntry{
++		{FirstChunk: 1, SamplesPerChunk: samples, SampleDescriptionIndex: 1},
++	}})
++}
++
++func fixtureChunkOffsets(t *testing.T, offsets ...uint32) []byte {
++	t.Helper()
++	return fixtureBox(t, &mp4.Stco{EntryCount: uint32(len(offsets)), ChunkOffset: offsets})
++}
++
++// 首个 mdat 的负载从字节 8 开始，每个样本占用一个字节。
++func referenceMovieMetadata(t *testing.T, millis uint32) []byte {
++	t.Helper()
++	frames := millis / 40
++	movie := mp4Box("moov", fixtureBox(t, &mp4.Mvhd{Timescale: 1000, DurationV0: millis}),
++		fixtureTrack(t, "vide", mp4.Mdhd{Timescale: 1000, DurationV0: millis},
++			fixtureBox(t, &mp4.Stts{EntryCount: 1, Entries: []mp4.SttsEntry{{SampleCount: frames, SampleDelta: 40}}}),
++			fixtureBox(t, &mp4.Stsz{SampleSize: 1, SampleCount: frames}),
++			fixtureChunkMapping(t, frames), fixtureChunkOffsets(t, 8)))
++	return append(mp4Box("mdat", make([]byte, frames)), movie...)
++}
++
++func TestReferenceVideoValidatesCompleteTimingInOneRange(t *testing.T) {
++	allowLocalVideoServers(t)
++	clock := mp4.Mdhd{Timescale: 1000, DurationV0: 2000}
++	movie := fixtureBox(t, &mp4.Mvhd{Timescale: 1000, DurationV0: 2000})
++	timing := fixtureBox(t, &mp4.Stts{EntryCount: 1, Entries: []mp4.SttsEntry{{SampleCount: 100, SampleDelta: 40}}})
++	sizes := fixtureBox(t, &mp4.Stsz{SampleSize: 1, SampleCount: 100})
++	mapping := fixtureChunkMapping(t, 100)
++	// 样本位于末个 mdat 内，从 Range 结束后的第一个字节开始。
++	offsets := fixtureChunkOffsets(t, testReferenceVideoRangeProbeBytes)
++	track := fixtureTrack(t, "vide", clock, timing, sizes, mapping, offsets)
++	presentation := mp4.Tkhd{DurationV1: 51}
++	presentation.SetVersion(1)
++	for _, tc := range []struct {
++		name        string
++		meta        []byte
++		wantSeconds float64
++		wantErr     error
++	}{
++		{name: "complete video timeline", meta: referenceMovieMetadata(t, 4000), wantSeconds: 4},
++		{name: "four sampled seconds outweigh two declared", meta: mp4Box("moov", movie, track), wantSeconds: 4},
++		{name: "longer media duration", meta: mp4Box("moov", movie, fixtureTrack(t, "vide", mp4.Mdhd{Timescale: 1000, DurationV0: 4800}, timing, sizes, mapping, offsets)), wantSeconds: 4.8},
++		{name: "longer movie duration", meta: mp4Box("moov", fixtureBox(t, &mp4.Mvhd{Timescale: 1000, DurationV0: 5000}), track), wantSeconds: 5},
++		{name: "track presentation uses the movie clock", meta: mp4Box("moov",
++			mp4Box("trak", fixtureBox(t, &presentation), fixtureMedia(t, "vide", clock, timing, sizes, mapping, offsets)),
++			fixtureBox(t, &mp4.Mvhd{Timescale: 10, DurationV0: 20})), wantSeconds: 5.1},
++		{name: "declared duration exceeds the billing limit", meta: mp4Box("moov", fixtureBox(t, &mp4.Mvhd{Timescale: 1, DurationV0: relaycommon.MaxTaskDurationSeconds + 1}), track), wantErr: errUnverifiedVideoTiming},
++		{name: "movie declaration alone", meta: mp4Box("moov", movie), wantErr: errUnverifiedVideoTiming},
++		{name: "missing size table", meta: mp4Box("moov", fixtureTrack(t, "vide", clock, timing, mapping, offsets)), wantErr: errUnverifiedVideoTiming},
++		{name: "audio only", meta: mp4Box("moov", movie, fixtureTrack(t, "soun", clock)), wantErr: errUnverifiedVideoTiming},
++		{name: "fragmented initialization", meta: mp4Box("moov", movie, track, mp4Box("mvex")), wantErr: errUnverifiedVideoTiming},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var requests atomic.Int32
++			file := append(tc.meta, mp4Box("mdat", make([]byte, testReferenceVideoRangeProbeBytes))...)
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				requests.Add(1)
++				assert.Equal(t, fmt.Sprintf("bytes=0-%d", testReferenceVideoRangeProbeBytes-1), r.Header.Get("Range"))
++				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", testReferenceVideoRangeProbeBytes-1, len(file)))
++				w.WriteHeader(http.StatusPartialContent)
++				_, _ = w.Write(file[:testReferenceVideoRangeProbeBytes])
++			}))
++			t.Cleanup(server.Close)
++			probe, err := detectReferenceVideoDuration(t.Context(), server.URL)
++			assert.EqualValues(t, 1, requests.Load())
++			require.ErrorIs(t, err, tc.wantErr)
++			if tc.wantErr == nil {
++				assert.Equal(t, relaycommon.ReferenceVideoHeaderProbe, probe.Method)
++				assert.Equal(t, tc.wantSeconds, probe.DurationSeconds)
++			}
++		})
++	}
++}
++
++func TestReferenceVideoRejectsTrailingMovieOrFragment(t *testing.T) {
++	fileWithIndex := referenceMovieMetadata(t, 2000)
++	movie := fileWithIndex[binary.BigEndian.Uint32(fileWithIndex):] // 越过首个 mdat，取完整 moov。
++	prefix := append(fileWithIndex, mp4Box("mdat")...)
++	for _, tc := range []struct {
++		name string
++		box  []byte
++	}{
++		{"second movie", movie},
++		{"movie fragment", mp4Box("moof", mp4Box("mfhd", make([]byte, 8)))},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			file := bytes.Join([][]byte{prefix, tc.box}, nil)
++			_, err := parseMP4DurationSeconds(file, int64(len(file)))
++			require.ErrorIs(t, err, errUnverifiedVideoTiming)
++			_, err = parseMP4DurationSeconds(file[:len(prefix)+8], int64(len(file)))
++			require.ErrorIs(t, err, errUnverifiedVideoTiming)
++		})
++	}
++}
++
++func TestReferenceVideoEditListKeepsUntrimmedSampleDuration(t *testing.T) {
++	edit := fixtureBox(t, &mp4.Elst{EntryCount: 1, Entries: []mp4.ElstEntry{
++		{SegmentDurationV0: 2, MediaTimeV0: 25, MediaRateInteger: 1},
++	}})
++	// 媒体头未声明时长。轨道只播放其中 2 秒，样本表保留全部 250 帧（25 fps）。
++	media := fixtureMedia(t, "vide", mp4.Mdhd{Timescale: 25, DurationV0: math.MaxUint32},
++		fixtureBox(t, &mp4.Stts{EntryCount: 1, Entries: []mp4.SttsEntry{{SampleCount: 250, SampleDelta: 1}}}),
++		fixtureBox(t, &mp4.Stsz{SampleSize: 1, SampleCount: 250}),
++		fixtureChunkMapping(t, 250), fixtureChunkOffsets(t, 8))
++	track := mp4Box("trak", fixtureBox(t, &mp4.Tkhd{DurationV0: 2}), mp4Box("edts", edit), media)
++	file := append(mp4Box("mdat", make([]byte, 250)), mp4Box("moov", fixtureBox(t, &mp4.Mvhd{Timescale: 1, DurationV0: 2}), track)...)
++	seconds, err := parseMP4DurationSeconds(file, int64(len(file)))
++	require.NoError(t, err)
++	assert.Equal(t, 10.0, seconds)
++}
++
++func TestReferenceVideoIncompleteMovieRequiresCheckedFullDownload(t *testing.T) {
++	allowLocalVideoServers(t)
++	header := fixtureBox(t, &mp4.Mvhd{Timescale: 1000, DurationV0: 2000})
++	file := mp4Box("moov", header, mp4Box("free", make([]byte, testReferenceVideoRangeProbeBytes)))
++	var ranges, full atomic.Int32
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Header.Get("Range") != "" {
++			ranges.Add(1)
++		} else {
++			full.Add(1)
++		}
++		http.ServeContent(w, r, "clip.mp4", time.Time{}, bytes.NewReader(file))
++	}))
++	t.Cleanup(server.Close)
++	_, err := detectReferenceVideoDuration(t.Context(), server.URL)
++	require.ErrorIs(t, err, errUnverifiedVideoTiming)
++	assert.EqualValues(t, 1, ranges.Load())
++	assert.EqualValues(t, 1, full.Load())
++}
++
++func TestReferenceVideoVariableTimingAndTrackSelection(t *testing.T) {
++	clock := mp4.Mdhd{Timescale: 1000, DurationV1: 1520}
++	clock.SetVersion(1)
++	timing := fixtureBox(t, &mp4.Stts{EntryCount: 2, Entries: []mp4.SttsEntry{
++		{SampleCount: 10, SampleDelta: 40}, {SampleCount: 14, SampleDelta: 80},
++	}})
++	compactSizes := mp4Box("stz2", []byte{0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 24}, bytes.Repeat([]byte{0x12}, 12))
++	mapping := fixtureBox(t, &mp4.Stsc{EntryCount: 2, Entries: []mp4.StscEntry{
++		{FirstChunk: 1, SamplesPerChunk: 5, SampleDescriptionIndex: 1},
++		{FirstChunk: 3, SamplesPerChunk: 14, SampleDescriptionIndex: 1},
++	}})
++	// 4 位样本大小交替为 1 和 2。三个分块分别占 7、8、21 字节。
++	offsets := fixtureBox(t, &mp4.Co64{EntryCount: 3, ChunkOffset: []uint64{8, 15, 23}})
++	track := fixtureTrack(t, "vide", clock, timing, compactSizes, mapping, offsets)
++	otherVideo := fixtureTrack(t, "vide", mp4.Mdhd{Timescale: 25},
++		fixtureBox(t, &mp4.Stts{EntryCount: 1, Entries: []mp4.SttsEntry{{SampleCount: 25, SampleDelta: 1}}}),
++		fixtureBox(t, &mp4.Stsz{SampleSize: 1, SampleCount: 25}),
++		fixtureChunkMapping(t, 25), fixtureChunkOffsets(t, 52))
++	audio := fixtureTrack(t, "soun", mp4.Mdhd{Timescale: 48000, DurationV0: 96000})
++	// 电影时钟以十分之一秒计，视频采样时长保留至取整计费前。
++	movie := fixtureBox(t, &mp4.Mvhd{Timescale: 10, DurationV0: 15})
++	file := bytes.Join([][]byte{
++		mp4Box("mdat", make([]byte, 36)), mp4Box("mdat", make([]byte, 25)),
++		mp4Box("moov", movie, track, audio, otherVideo),
++	}, nil)
++	seconds, err := parseMP4DurationSeconds(file, int64(len(file)))
++	require.NoError(t, err)
++	assert.Equal(t, 1.52, seconds)
++}
++
++func TestReferenceVideoRequiresUsableChunkIndex(t *testing.T) {
++	timing := fixtureBox(t, &mp4.Stts{EntryCount: 1, Entries: []mp4.SttsEntry{{SampleCount: 3, SampleDelta: 1}}})
++	sizes := fixtureBox(t, &mp4.Stsz{SampleCount: 3, EntrySize: []uint32{1, 2, 4}})
++	mapping := fixtureChunkMapping(t, 3)
++	offsets := fixtureChunkOffsets(t, 8)
++	wideOffsets := fixtureBox(t, &mp4.Co64{EntryCount: 1, ChunkOffset: []uint64{8}})
++	mediaData := mp4Box("mdat", make([]byte, 7))
++	for _, tc := range []struct {
++		name    string
++		indexes [][]byte
++		wantErr error
++	}{
++		{"chunk exactly fills media payload", [][]byte{mapping, offsets}, nil},
++		{"missing sample-to-chunk mapping", [][]byte{offsets}, errUnverifiedVideoTiming},
++		{"missing chunk offsets", [][]byte{mapping}, errUnverifiedVideoTiming},
++		{"duplicate sample-to-chunk mapping", [][]byte{mapping, mapping, offsets}, errUnverifiedVideoTiming},
++		{"conflicting chunk offset tables", [][]byte{mapping, offsets, wideOffsets}, errUnverifiedVideoTiming},
++		{"offset entry missing from table", [][]byte{mapping, mp4Box("stco", []byte{0, 0, 0, 0, 0, 0, 0, 1})}, errUnverifiedVideoTiming},
++		{"sample count not covered by chunks", [][]byte{fixtureChunkMapping(t, 2), offsets}, errUnverifiedVideoTiming},
++		{"chunk starts in box header", [][]byte{mapping, fixtureChunkOffsets(t, 7)}, errUnverifiedVideoTiming},
++		{"64-bit offset beyond file", [][]byte{mapping, fixtureBox(t, &mp4.Co64{EntryCount: 1, ChunkOffset: []uint64{1<<32 + 8}})}, errUnverifiedVideoTiming},
++		{"last sample extends past media payload", [][]byte{mapping, fixtureChunkOffsets(t, 9)}, errUnverifiedVideoTiming},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			table := append([][]byte{timing, sizes}, tc.indexes...)
++			track := fixtureTrack(t, "vide", mp4.Mdhd{Timescale: 1}, table...)
++			file := append(mediaData, mp4Box("moov", track)...)
++			seconds, err := parseMP4DurationSeconds(file, int64(len(file)))
++			require.ErrorIs(t, err, tc.wantErr)
++			if tc.wantErr == nil {
++				assert.Equal(t, 3.0, seconds)
++			}
++		})
++	}
++}
++
++func TestReferenceVideoRejectsUnverifiableSampleRuns(t *testing.T) {
++	const timescale = 1000
++	for _, tc := range []struct {
++		name  string
++		count uint32
++		runs  []mp4.SttsEntry
++	}{
++		{"frame counts disagree", 21, []mp4.SttsEntry{{SampleCount: 20, SampleDelta: 40}}},
++		{"zero sample delta", 21, []mp4.SttsEntry{{SampleCount: 20, SampleDelta: 40}, {SampleCount: 1}}},
++		{"duration exceeds limit across runs", 2, []mp4.SttsEntry{{SampleCount: 1, SampleDelta: relaycommon.MaxTaskDurationSeconds * timescale}, {SampleCount: 1, SampleDelta: 1}}},
++		{"oversized count and delta", math.MaxUint32, []mp4.SttsEntry{{SampleCount: math.MaxUint32, SampleDelta: math.MaxUint32}}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			const sampleOffset = testReferenceVideoRangeProbeBytes
++			track := fixtureTrack(t, "vide", mp4.Mdhd{Timescale: timescale},
++				fixtureBox(t, &mp4.Stts{EntryCount: uint32(len(tc.runs)), Entries: tc.runs}),
++				fixtureBox(t, &mp4.Stsz{SampleSize: 1, SampleCount: tc.count}),
++				fixtureChunkMapping(t, tc.count), fixtureChunkOffsets(t, sampleOffset))
++			movie := mp4Box("moov", track)
++			// 只需提供末个 mdat 的 64 位盒头就能校验包括超大样本数的时间表。
++			fileSize := int64(sampleOffset) + int64(tc.count)
++			prefix := append(binary.BigEndian.AppendUint32(movie, 1), "mdat"...)
++			prefix = binary.BigEndian.AppendUint64(prefix, uint64(fileSize)-uint64(len(movie)))
++			_, err := parseMP4DurationSeconds(prefix, fileSize)
++			require.ErrorIs(t, err, errUnverifiedVideoTiming)
++		})
++	}
++}
 diff --git a/relay/channel/task/sora/video_billing.go b/relay/channel/task/sora/video_billing.go
 new file mode 100644
 index 00000000..2ba37b39
@@ -1824,16 +2770,22 @@ index 00000000..2ba37b39
 +	return urls, nil
 +}
 diff --git a/relay/channel/task/sora/video_duration.go b/relay/channel/task/sora/video_duration.go
-index b136eda2..93d1e381 100644
+index b136eda2..07ecf88c 100644
 --- a/relay/channel/task/sora/video_duration.go
 +++ b/relay/channel/task/sora/video_duration.go
-@@ -5,56 +5,25 @@ import (
+@@ -1,60 +1,29 @@
+ package sora
+ 
+ import (
+-	"bytes"
  	"context"
++	"errors"
  	"fmt"
  	"io"
 +	"math"
  	"net/http"
 +	"net/url"
++	"strconv"
  	"strings"
  	"time"
  
@@ -1842,7 +2794,7 @@ index b136eda2..93d1e381 100644
 +	relaycommon "github.com/QuantumNous/new-api/relay/common"
  	"github.com/QuantumNous/new-api/service"
  	"github.com/QuantumNous/new-api/setting/system_setting"
- 	"github.com/abema/go-mp4"
+-	"github.com/abema/go-mp4"
 -	"github.com/gin-gonic/gin"
  )
  
@@ -1889,7 +2841,7 @@ index b136eda2..93d1e381 100644
  
  func referenceVideoURLFromItem(item map[string]any) (string, error) {
  	raw, ok := item["video_url"]
-@@ -78,45 +47,50 @@ func referenceVideoURLFromItem(item map[string]any) (string, error) {
+@@ -78,80 +47,120 @@ func referenceVideoURLFromItem(item map[string]any) (string, error) {
  	}
  }
  
@@ -1936,6 +2888,9 @@ index b136eda2..93d1e381 100644
 +			if ctx.Err() != nil {
 +				return nil, fmt.Errorf("reference video %d duration detection timed out or was canceled", i+1)
 +			}
++			if errors.Is(err, errUnverifiedVideoTiming) {
++				return nil, fmt.Errorf("reference video %d: %w", i+1, errUnverifiedVideoTiming)
++			}
 +			if err != nil || !(probe.DurationSeconds > 0 && probe.DurationSeconds <= relaycommon.MaxTaskDurationSeconds) {
 +				return nil, fmt.Errorf("cannot measure reference video %d: supply an accessible MP4/MOV with a valid duration", i+1)
 +			}
@@ -1950,13 +2905,19 @@ index b136eda2..93d1e381 100644
  }
  
 -func detectReferenceVideoDuration(ctx context.Context, videoURL string) (float64, error) {
+-	seconds, rangeErr := detectReferenceVideoDurationByRange(ctx, videoURL)
 +func detectReferenceVideoDuration(ctx context.Context, videoURL string) (relaycommon.ReferenceVideoProbe, error) {
- 	seconds, rangeErr := detectReferenceVideoDurationByRange(ctx, videoURL)
++	rangeHeader := fmt.Sprintf("bytes=0-%d", defaultReferenceVideoRangeProbeBytes-1)
++	seconds, rangeErr := fetchReferenceVideoDuration(ctx, videoURL, rangeHeader, defaultReferenceVideoRangeProbeBytes)
  	if rangeErr == nil {
 -		return seconds, nil
 +		return relaycommon.ReferenceVideoProbe{Method: relaycommon.ReferenceVideoHeaderProbe, DurationSeconds: seconds}, nil
  	}
- 	seconds, fullErr := detectReferenceVideoDurationByFullDownload(ctx, videoURL)
+-	seconds, fullErr := detectReferenceVideoDurationByFullDownload(ctx, videoURL)
++	if errors.Is(rangeErr, errUnverifiedVideoTiming) || ctx.Err() != nil {
++		return relaycommon.ReferenceVideoProbe{}, rangeErr
++	}
++	seconds, fullErr := fetchReferenceVideoDuration(ctx, videoURL, "", maxReferenceVideoDownloadBytes())
  	if fullErr == nil {
 -		return seconds, nil
 +		return relaycommon.ReferenceVideoProbe{Method: relaycommon.ReferenceVideoFullDownload, DurationSeconds: seconds}, nil
@@ -1965,8 +2926,79 @@ index b136eda2..93d1e381 100644
 +	return relaycommon.ReferenceVideoProbe{}, fmt.Errorf("range probe failed: %v; full download failed: %w", rangeErr, fullErr)
  }
  
- func detectReferenceVideoDurationByRange(ctx context.Context, videoURL string) (float64, error) {
-@@ -152,6 +126,9 @@ func detectReferenceVideoDurationByFullDownload(ctx context.Context, videoURL st
+-func detectReferenceVideoDurationByRange(ctx context.Context, videoURL string) (float64, error) {
+-	resp, err := doReferenceVideoRequest(ctx, videoURL, fmt.Sprintf("bytes=0-%d", defaultReferenceVideoRangeProbeBytes-1))
++func fetchReferenceVideoDuration(ctx context.Context, videoURL, rangeHeader string, limit int64) (float64, error) {
++	resp, err := doReferenceVideoRequest(ctx, videoURL, rangeHeader)
+ 	if err != nil {
+ 		return 0, err
+ 	}
+ 	defer resp.Body.Close()
+-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
++	fullResponse := resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNonAuthoritativeInfo
++	if !fullResponse && resp.StatusCode != http.StatusPartialContent {
+ 		return 0, fmt.Errorf("unexpected status code %d", resp.StatusCode)
+ 	}
+-	data, err := readBodyLimit(resp.Body, defaultReferenceVideoRangeProbeBytes, false)
+-	if err != nil {
+-		return 0, err
++	readLimit := limit + 1
++	if rangeHeader != "" && fullResponse && resp.ContentLength > limit {
++		// 服务端忽略了 Range，但完整响应的长度已知，只读首段。
++		readLimit = limit
+ 	}
+-	return parseMP4DurationSeconds(data)
+-}
+-
+-func detectReferenceVideoDurationByFullDownload(ctx context.Context, videoURL string) (float64, error) {
+-	resp, err := doReferenceVideoRequest(ctx, videoURL, "")
++	data, err := io.ReadAll(io.LimitReader(resp.Body, readLimit))
+ 	if err != nil {
+ 		return 0, err
+ 	}
+-	defer resp.Body.Close()
+-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+-		return 0, fmt.Errorf("unexpected status code %d", resp.StatusCode)
++	received := int64(len(data))
++	if received > limit {
++		return 0, fmt.Errorf("reference video response exceeds %d bytes", limit)
+ 	}
+-	data, err := readBodyLimit(resp.Body, maxReferenceVideoDownloadBytes(), true)
+-	if err != nil {
+-		return 0, err
++	fileSize := received
++	if resp.StatusCode == http.StatusPartialContent {
++		fileSize, err = referenceVideoRangeSize(resp.Header.Values("Content-Range"), received)
++		if err != nil {
++			return 0, err
++		}
++	} else if len(resp.Header.Values("Content-Range")) != 0 {
++		return 0, errors.New("unexpected Content-Range on a full reference video response")
++	} else if resp.ContentLength >= 0 {
++		fileSize = resp.ContentLength
+ 	}
+-	return parseMP4DurationSeconds(data)
++	if rangeHeader == "" && fileSize != received {
++		return 0, errors.New("incomplete reference video download")
++	}
++	return parseMP4DurationSeconds(data, fileSize)
++}
++
++func referenceVideoRangeSize(contentRange []string, received int64) (int64, error) {
++	if len(contentRange) != 1 {
++		return 0, errors.New("partial reference video response requires a single Content-Range")
++	}
++	unit, bounds, _ := strings.Cut(contentRange[0], " ")
++	interval, rawSize, _ := strings.Cut(bounds, "/")
++	rawFirst, rawLast, _ := strings.Cut(interval, "-")
++	first, firstErr := strconv.ParseUint(rawFirst, 10, 63)
++	last, lastErr := strconv.ParseUint(rawLast, 10, 63)
++	size, sizeErr := strconv.ParseUint(rawSize, 10, 63)
++	if !strings.EqualFold(unit, "bytes") || firstErr != nil || lastErr != nil || sizeErr != nil ||
++		first != 0 || int64(last) != received-1 || int64(size) < received {
++		return 0, errors.New("Content-Range does not describe the reference video prefix")
++	}
++	return int64(size), nil
  }
  
  func doReferenceVideoRequest(ctx context.Context, videoURL string, rangeHeader string) (*http.Response, error) {
@@ -1976,7 +3008,7 @@ index b136eda2..93d1e381 100644
  	if system_setting.EnableWorker() {
  		headers := map[string]string{}
  		if rangeHeader != "" {
-@@ -164,11 +141,6 @@ func doReferenceVideoRequest(ctx context.Context, videoURL string, rangeHeader s
+@@ -164,11 +173,6 @@ func doReferenceVideoRequest(ctx context.Context, videoURL string, rangeHeader s
  		})
  	}
  
@@ -1988,7 +3020,7 @@ index b136eda2..93d1e381 100644
  	req, err := http.NewRequestWithContext(ctx, http.MethodGet, videoURL, nil)
  	if err != nil {
  		return nil, err
-@@ -176,9 +148,9 @@ func doReferenceVideoRequest(ctx context.Context, videoURL string, rangeHeader s
+@@ -176,27 +180,13 @@ func doReferenceVideoRequest(ctx context.Context, videoURL string, rangeHeader s
  	if rangeHeader != "" {
  		req.Header.Set("Range", rangeHeader)
  	}
@@ -2000,6 +3032,52 @@ index b136eda2..93d1e381 100644
  	}
  	return client.Do(req)
  }
+ 
+-func readBodyLimit(r io.Reader, maxBytes int64, failOnOverflow bool) ([]byte, error) {
+-	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+-	if err != nil {
+-		return nil, err
+-	}
+-	if int64(len(data)) > maxBytes {
+-		if failOnOverflow {
+-			return nil, fmt.Errorf("reference video exceeds %d bytes", maxBytes)
+-		}
+-		data = data[:maxBytes]
+-	}
+-	return data, nil
+-}
+-
+ func maxReferenceVideoDownloadBytes() int64 {
+ 	maxMB := constant.MaxFileDownloadMB
+ 	if maxMB <= 0 {
+@@ -204,27 +194,3 @@ func maxReferenceVideoDownloadBytes() int64 {
+ 	}
+ 	return int64(maxMB) << 20
+ }
+-
+-func parseMP4DurationSeconds(data []byte) (float64, error) {
+-	info, err := mp4.Probe(bytes.NewReader(data))
+-	if err != nil {
+-		return 0, err
+-	}
+-	if info.Timescale > 0 && info.Duration > 0 {
+-		return float64(info.Duration) / float64(info.Timescale), nil
+-	}
+-	var maxSeconds float64
+-	for _, track := range info.Tracks {
+-		if track.Timescale == 0 || track.Duration == 0 {
+-			continue
+-		}
+-		seconds := float64(track.Duration) / float64(track.Timescale)
+-		if seconds > maxSeconds {
+-			maxSeconds = seconds
+-		}
+-	}
+-	if maxSeconds > 0 {
+-		return maxSeconds, nil
+-	}
+-	return 0, fmt.Errorf("mp4 duration not found")
+-}
 diff --git a/relay/common/billing.go b/relay/common/billing.go
 index 3971426b..34cd56ff 100644
 --- a/relay/common/billing.go

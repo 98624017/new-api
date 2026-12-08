@@ -1,11 +1,12 @@
 package controller
 
 import (
-	"encoding/binary"
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -56,18 +57,22 @@ func TestReferenceVideoBillingUsesPublicPriceAndRefundsRecordedCharge(t *testing
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"custom-video":0.1}`))
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{"custom-video":"video_seconds"}`}))
 
-	// ISO BMFF movie header, timescale 1000 and duration 2000 ticks.
-	header := make([]byte, 116)
-	binary.BigEndian.PutUint32(header, 116)
-	copy(header[4:], "moov")
-	binary.BigEndian.PutUint32(header[8:], 108)
-	copy(header[12:], "mvhd")
-	binary.BigEndian.PutUint32(header[28:], 1000)
-	binary.BigEndian.PutUint32(header[32:], 2000)
+	// 独立编码的 2 秒、25 fps H.264 素材，含普通编辑列表和 50 个样本。
+	clip, err := os.ReadFile("testdata/reference-2s.mp4")
+	require.NoError(t, err)
+	// 等长替换分块映射盒的类型，保留时间表、样本大小和媒体数据的原始位置。
+	chunkMapType := []byte("stsc")
+	require.Equal(t, 1, bytes.Count(clip, chunkMapType))
+	clipWithoutChunkMap := bytes.Replace(clip, chunkMapType, []byte("free"), 1)
 	var creates atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/ref.mp4" {
-			_, _ = w.Write(header)
+			assert.NotEmpty(t, r.Header.Get("Range"))
+			_, _ = w.Write(clip)
+			return
+		}
+		if r.URL.Path == "/no-chunk-map.mp4" {
+			_, _ = w.Write(clipWithoutChunkMap)
 			return
 		}
 		creates.Add(1)
@@ -80,11 +85,11 @@ func TestReferenceVideoBillingUsesPublicPriceAndRefundsRecordedCharge(t *testing
 	t.Cleanup(upstream.Close)
 	channel := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "local-video", Key: "test"}
 	require.NoError(t, db.Create(&channel).Error)
-	submit := func() *httptest.ResponseRecorder {
+	submit := func(reference string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(fmt.Sprintf(
-			`{"model":"custom-video","prompt":"p","duration":3,"reference_videos":[%q]}`, upstream.URL+"/ref.mp4")))
+			`{"model":"custom-video","prompt":"p","duration":3,"reference_videos":[%q]}`, upstream.URL+reference)))
 		c.Request.Header.Set("Content-Type", "application/json")
 		common.SetContextKey(c, constant.ContextKeyOriginalModel, "custom-video")
 		common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
@@ -99,7 +104,15 @@ func TestReferenceVideoBillingUsesPublicPriceAndRefundsRecordedCharge(t *testing
 		RelayTask(c)
 		return rec
 	}
-	rec := submit()
+	rec := submit("/no-chunk-map.mp4")
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "reference_video_duration_unavailable")
+	assert.Zero(t, creates.Load())
+	require.NoError(t, db.First(&user, user.Id).Error)
+	assert.Equal(t, initialQuota, user.Quota)
+	require.NoError(t, db.First(&token, token.Id).Error)
+	assert.Equal(t, initialQuota, token.RemainQuota)
+	rec = submit("/ref.mp4")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var task model.Task
 	require.NoError(t, db.First(&task).Error)
@@ -132,7 +145,7 @@ func TestReferenceVideoBillingUsesPublicPriceAndRefundsRecordedCharge(t *testing
 	assert.Equal(t, initialQuota, user.Quota)
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{"custom-video":"video_seconds"}`}))
 	require.NoError(t, db.Model(&user).Update("quota", want-1).Error)
-	rec = submit()
+	rec = submit("/ref.mp4")
 	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	assert.EqualValues(t, 1, creates.Load())
 }

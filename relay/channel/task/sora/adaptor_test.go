@@ -1,14 +1,13 @@
 package sora
 
 import (
-	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -388,9 +387,9 @@ func TestEstimateBillingAddsAllReferenceVideoDurationsWhenDurationBillingEnabled
 	enableVideoSecondsTestModel(t, "seedance-2.0")
 	allowLocalVideoServers(t)
 
-	firstVideoServer := newRangeVideoServer(t, minimalMP4(t, 6))
+	firstVideoServer := newRangeVideoServer(t, referenceMovieMetadata(t, 6000))
 	defer firstVideoServer.Close()
-	secondVideoServer := newRangeVideoServer(t, minimalMP4(t, 3))
+	secondVideoServer := newRangeVideoServer(t, referenceMovieMetadata(t, 3000))
 	defer secondVideoServer.Close()
 
 	ratios := estimateBillingForBody(t, referenceVideoRequestBody("seedance-2.0", firstVideoServer.URL, secondVideoServer.URL))
@@ -402,14 +401,14 @@ func TestEstimateBillingAddsAllReferenceVideoDurationsWhenDurationBillingEnabled
 	}
 }
 
-func TestEstimateBillingFallsBackToFullDownloadWhenRangeProbeCannotReadDuration(t *testing.T) {
+func TestReferenceVideoFallsBackToFullDownloadWhenRangeProbeCannotReadDuration(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	enableVideoSecondsTestModel(t, "seedance-2.0")
 	allowLocalVideoServers(t)
 
 	var rangeRequests int
 	var fullRequests int
-	videoBytes := appendMinimalMP4AfterPayload(t, 4, bytes.Repeat([]byte{0}, testReferenceVideoRangeProbeBytes+64))
+	videoBytes := append(mp4Box("mdat", make([]byte, testReferenceVideoRangeProbeBytes+64)), referenceMovieMetadata(t, 4000)...)
 	videoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Range") != "" {
 			rangeRequests++
@@ -419,11 +418,12 @@ func TestEstimateBillingFallsBackToFullDownloadWhenRangeProbeCannotReadDuration(
 			return
 		}
 		fullRequests++
+		w.WriteHeader(http.StatusNonAuthoritativeInfo)
 		_, _ = w.Write(videoBytes)
 	}))
 	defer videoServer.Close()
 
-	first := newRangeVideoServer(t, minimalMP4(t, 2))
+	first := newRangeVideoServer(t, referenceMovieMetadata(t, 2000))
 	t.Cleanup(first.Close)
 	c := newTaskContext(t, referenceVideoRequestBody("seedance-2.0", first.URL, videoServer.URL, videoServer.URL))
 	info := &common.RelayInfo{TaskRelayInfo: &common.TaskRelayInfo{}}
@@ -438,6 +438,94 @@ func TestEstimateBillingFallsBackToFullDownloadWhenRangeProbeCannotReadDuration(
 	}, info.VideoSeconds.ReferenceProbes)
 	assert.Equal(t, 1, rangeRequests)
 	assert.Equal(t, 1, fullRequests)
+}
+
+func TestReferenceVideoProbeHandlesProxyAndPaddedRangeResponses(t *testing.T) {
+	allowLocalVideoServers(t)
+	file := append(referenceMovieMetadata(t, 2000), mp4Box("mdat", make([]byte, 64))...)
+	limit := len(file) - 1
+	for _, tc := range []struct {
+		name       string
+		status     int
+		rangeStart string
+		body       []byte
+		wantError  bool
+	}{
+		{"203 with known full length", http.StatusNonAuthoritativeInfo, "", file, false},
+		{"206 with padded zero start", http.StatusPartialContent, "000", file[:limit], false},
+		{"206 with nonzero start", http.StatusPartialContent, "001", file[:limit], true},
+		{"206 with malformed start", http.StatusPartialContent, "x", file[:limit], true},
+		{"203 with Content-Range", http.StatusNonAuthoritativeInfo, "0", file, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", fmt.Sprint(len(tc.body)))
+				if tc.rangeStart != "" {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %s-%d/%d", tc.rangeStart, limit-1, len(file)))
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write(tc.body)
+			}))
+			t.Cleanup(srv.Close)
+			seconds, err := fetchReferenceVideoDuration(t.Context(), srv.URL, fmt.Sprintf("bytes=0-%d", limit-1), int64(limit))
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, 2.0, seconds)
+		})
+	}
+}
+
+func TestReferenceVideoVerifiesResponseExtent(t *testing.T) {
+	allowLocalVideoServers(t)
+	movie := referenceMovieMetadata(t, 2000)
+	file := append(movie, mp4Box("mdat", make([]byte, testReferenceVideoRangeProbeBytes))...)
+	file = append(file, mp4Box("free")...)
+	prefix := file[:testReferenceVideoRangeProbeBytes]
+	for _, tc := range []struct {
+		name           string
+		prefix         []byte
+		contentRange   string
+		incompleteFull bool
+	}{
+		{"next box beyond prefix", prefix, fmt.Sprintf("bytes 0-%d/%d", len(prefix)-1, len(file)), false},
+		{"missing Content-Range", movie, "", false},
+		{"range end disagrees with body", movie, fmt.Sprintf("bytes 0-%d/%d", len(movie), len(file)), false},
+		{"incomplete response to full GET", movie, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Header.Get("Range") != "" {
+					if tc.contentRange != "" {
+						w.Header().Set("Content-Range", tc.contentRange)
+					}
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(tc.prefix)
+					return
+				}
+				if tc.incompleteFull {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(movie)-1, len(file)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(movie)
+					return
+				}
+				_, _ = w.Write(file)
+			}))
+			t.Cleanup(srv.Close)
+			probe, err := detectReferenceVideoDuration(t.Context(), srv.URL)
+			assert.EqualValues(t, 2, requests.Load())
+			if tc.incompleteFull {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, common.ReferenceVideoProbe{Method: common.ReferenceVideoFullDownload, DurationSeconds: 2}, probe)
+		})
+	}
 }
 
 func TestValidateRejectsWhenReferenceVideoDurationCannotBeDetected(t *testing.T) {
@@ -465,7 +553,7 @@ func TestValidateRejectsWhenReferenceVideoDurationTimesOut(t *testing.T) {
 	allowLocalVideoServers(t)
 	setReferenceVideoDurationProbeTimeoutForTest(t, 20*time.Millisecond)
 
-	videoBytes := minimalMP4(t, 1)
+	videoBytes := referenceMovieMetadata(t, 1000)
 	videoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
@@ -555,9 +643,9 @@ func enableVideoSecondsTestModel(t *testing.T, name string) {
 func TestReferenceVideoSecondsAcrossRequestFormats(t *testing.T) {
 	enableVideoSecondsTestModel(t, "custom-public-name")
 	allowLocalVideoServers(t)
-	video := newRangeVideoServer(t, mp4Box("moov", minimalMvhd(t, 1000, 1200)))
+	video := newRangeVideoServer(t, referenceMovieMetadata(t, 1200))
 	t.Cleanup(video.Close)
-	second := newRangeVideoServer(t, mp4Box("moov", minimalMvhd(t, 1000, 2200)))
+	second := newRangeVideoServer(t, referenceMovieMetadata(t, 2200))
 	t.Cleanup(second.Close)
 	for _, fields := range []string{
 		fmt.Sprintf(`"prompt":"p","reference_videos":[%q,%q]`, video.URL, second.URL),
@@ -718,66 +806,4 @@ func newRangeVideoServer(t *testing.T, videoBytes []byte) *httptest.Server {
 		}
 		_, _ = w.Write(videoBytes)
 	}))
-}
-
-func minimalMP4(t *testing.T, durationSeconds uint32) []byte {
-	t.Helper()
-	var out []byte
-	out = append(out, mp4Box("ftyp", []byte("isom\x00\x00\x00\x00isom"))...)
-	out = append(out, mp4Box("moov", minimalMvhd(t, 1000, durationSeconds*1000))...)
-	return out
-}
-
-func appendMinimalMP4AfterPayload(t *testing.T, durationSeconds uint32, payload []byte) []byte {
-	t.Helper()
-	var out []byte
-	out = append(out, mp4Box("ftyp", []byte("isom\x00\x00\x00\x00isom"))...)
-	out = append(out, mp4Box("mdat", payload)...)
-	out = append(out, mp4Box("moov", minimalMvhd(t, 1000, durationSeconds*1000))...)
-	return out
-}
-
-func minimalMvhd(t *testing.T, timescale uint32, duration uint32) []byte {
-	t.Helper()
-	buf := &bytes.Buffer{}
-	writeU32(t, buf, 0)
-	writeU32(t, buf, 0)
-	writeU32(t, buf, 0)
-	writeU32(t, buf, timescale)
-	writeU32(t, buf, duration)
-	writeU32(t, buf, 0x00010000)
-	writeU16(t, buf, 0x0100)
-	writeU16(t, buf, 0)
-	writeU32(t, buf, 0)
-	writeU32(t, buf, 0)
-	for _, v := range []uint32{0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000} {
-		writeU32(t, buf, v)
-	}
-	for i := 0; i < 6; i++ {
-		writeU32(t, buf, 0)
-	}
-	writeU32(t, buf, 2)
-	return mp4Box("mvhd", buf.Bytes())
-}
-
-func mp4Box(name string, payload []byte) []byte {
-	buf := &bytes.Buffer{}
-	_ = binary.Write(buf, binary.BigEndian, uint32(len(payload)+8))
-	_, _ = io.WriteString(buf, name)
-	_, _ = buf.Write(payload)
-	return buf.Bytes()
-}
-
-func writeU32(t *testing.T, buf *bytes.Buffer, v uint32) {
-	t.Helper()
-	if err := binary.Write(buf, binary.BigEndian, v); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func writeU16(t *testing.T, buf *bytes.Buffer, v uint16) {
-	t.Helper()
-	if err := binary.Write(buf, binary.BigEndian, v); err != nil {
-		t.Fatal(err)
-	}
 }
