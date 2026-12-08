@@ -40,6 +40,7 @@ import {
   formatPriceInfo,
   formatDynamicPriceSummary,
   getLobeHubIcon,
+  getModelBillingLabel,
 } from '../../../../../helpers';
 import PricingCardSkeleton from './PricingCardSkeleton';
 import { useMinimumLoadingTime } from '../../../../../hooks/common/useMinimumLoadingTime';
@@ -163,13 +164,13 @@ const PricingCardView = ({
     if (record.quota_type === 1) {
       billingTag = (
         <Tag key='billing' shape='circle' color='teal' size='small'>
-          {t('按次计费')}
+          {getModelBillingLabel(record, t)}
         </Tag>
       );
     } else if (record.quota_type === 0) {
       billingTag = (
         <Tag key='billing' shape='circle' color='violet' size='small'>
-          {t('按量计费')}
+          {getModelBillingLabel(record, t)}
         </Tag>
       );
     }

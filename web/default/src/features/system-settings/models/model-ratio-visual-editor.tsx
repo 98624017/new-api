@@ -272,6 +272,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       models.reduce(
         (acc, model) => {
           const mode =
+            model.billingMode === 'video_seconds' ||
             model.billingMode === 'per-request' ||
             model.billingMode === 'tiered_expr'
               ? model.billingMode
@@ -283,7 +284,8 @@ const ModelRatioVisualEditorComponent = forwardRef<
           'per-token': 0,
           'per-request': 0,
           tiered_expr: 0,
-        } as Record<'per-token' | 'per-request' | 'tiered_expr', number>
+          video_seconds: 0,
+        } as Record<PricingMode, number>
       ),
     [models]
   )
@@ -292,8 +294,11 @@ const ModelRatioVisualEditorComponent = forwardRef<
     (model: ModelRow) => {
       const editableModel = model.draft ?? model.saved ?? model
       let editBillingMode: PricingMode = 'per-token'
-      if (editableModel.billingMode === 'tiered_expr') {
-        editBillingMode = 'tiered_expr'
+      if (
+        editableModel.billingMode === 'tiered_expr' ||
+        editableModel.billingMode === 'video_seconds'
+      ) {
+        editBillingMode = editableModel.billingMode
       } else if (editableModel.price && editableModel.price !== '') {
         editBillingMode = 'per-request'
       }
@@ -527,7 +532,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
         value: string | undefined
       ) => {
         if (!value || value === '') return
-        const parsed = parseFloat(value)
+        const parsed = Number(value)
         if (Number.isFinite(parsed)) target[name] = parsed
       }
 
@@ -564,7 +569,13 @@ const ModelRatioVisualEditorComponent = forwardRef<
           setIfPresent(imageMap, name, data.imageRatio)
           setIfPresent(audioMap, name, data.audioRatio)
           setIfPresent(audioCompletionMap, name, data.audioCompletionRatio)
-        } else if (data.price && data.price !== '') {
+        } else if (
+          data.billingMode === 'per-request' ||
+          data.billingMode === 'video_seconds'
+        ) {
+          if (data.billingMode === 'video_seconds') {
+            billingModeMap[name] = 'video_seconds'
+          }
           setIfPresent(priceMap, name, data.price)
         } else {
           setIfPresent(ratioMap, name, data.ratio)
@@ -696,6 +707,11 @@ const ModelRatioVisualEditorComponent = forwardRef<
                     label: 'Per-request',
                     value: 'per-request',
                     count: modeCounts['per-request'],
+                  },
+                  {
+                    label: 'Video seconds',
+                    value: 'video_seconds',
+                    count: modeCounts.video_seconds,
                   },
                   {
                     label: 'Expression',

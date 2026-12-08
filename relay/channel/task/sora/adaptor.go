@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
-	"path"
 	"strconv"
 	"strings"
 
@@ -132,13 +131,7 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 	if isSeedanceAssetRequest(c) {
 		return validateSeedanceAssetRequest(c, info)
 	}
-	if taskErr := relaycommon.ValidateMultipartDirect(c, info); taskErr != nil {
-		return taskErr
-	}
-	if taskErr := prepareReferenceVideoBilling(c, info); taskErr != nil {
-		return taskErr
-	}
-	return nil
+	return relaycommon.ValidateMultipartDirect(c, info)
 }
 
 // EstimateBilling 根据用户请求的 seconds 和 size 计算 OtherRatios。
@@ -156,6 +149,9 @@ func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInf
 		return nil
 	}
 
+	if info.VideoSeconds != nil {
+		return map[string]float64{"seconds": float64(info.VideoSeconds.Total())}
+	}
 	seconds, _ := strconv.Atoi(req.Seconds)
 	if seconds == 0 {
 		seconds = req.Duration
@@ -176,52 +172,7 @@ func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInf
 	if size == "1792x1024" || size == "1024x1792" {
 		ratios["size"] = 1.666667
 	}
-	if referenceVideoSeconds, ok := getReferenceVideoTotalSeconds(c); ok {
-		ratios["seconds"] = float64(seconds) + referenceVideoSeconds
-	} else if shouldApplyReferenceVideoDurationBilling(info.OriginModelName, req) && hasReferenceVideoRequest(c, req) {
-		ratios["video_input"] = 2
-	}
 	return ratios
-}
-
-func shouldApplyReferenceVideoDurationBilling(modelName string, req relaycommon.TaskSubmitReq) bool {
-	if modelName == "" {
-		modelName = req.Model
-	}
-	return IsReferenceVideoDoublePriceModel(modelName)
-}
-
-func hasReferenceVideoRequest(c *gin.Context, req relaycommon.TaskSubmitReq) bool {
-	return hasReferenceVideo(req.Content) || hasOpenAIVideosReferenceVideo(c)
-}
-
-func prepareReferenceVideoBilling(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError {
-	req, err := relaycommon.GetTaskRequest(c)
-	if err != nil {
-		return nil
-	}
-	if req.Model == seedanceAssetModel {
-		return nil
-	}
-	if !shouldApplyReferenceVideoDurationBilling(info.OriginModelName, req) {
-		return nil
-	}
-	if !ReferenceVideoDurationBillingEnabled() {
-		return nil
-	}
-	urls, err := extractReferenceVideoURLs(req.Content)
-	if err != nil {
-		return service.TaskErrorWrapperLocal(err, "reference_video_duration_unavailable", http.StatusBadRequest)
-	}
-	if len(urls) == 0 {
-		return nil
-	}
-	totalSeconds, err := sumReferenceVideoDurationsWithTimeout(c.Request.Context(), urls)
-	if err != nil {
-		return service.TaskErrorWrapperLocal(err, "reference_video_duration_unavailable", http.StatusBadRequest)
-	}
-	setReferenceVideoTotalSeconds(c, totalSeconds)
-	return nil
 }
 
 func isSeedanceAssetRequest(c *gin.Context) bool {
@@ -278,89 +229,6 @@ func validateSeedanceAssetURL(raw string) error {
 	return nil
 }
 
-func hasReferenceVideo(content []map[string]any) bool {
-	for _, item := range content {
-		if item == nil {
-			continue
-		}
-		if item["type"] == "video_url" {
-			return true
-		}
-		if _, ok := item["video_url"]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func hasOpenAIVideosReferenceVideo(c *gin.Context) bool {
-	var body map[string]interface{}
-	if err := common.UnmarshalBodyReusable(c, &body); err != nil {
-		return false
-	}
-	for _, field := range []string{"input_video", "video_url", "reference_video"} {
-		if hasNonEmptyURLValue(body[field]) {
-			return true
-		}
-	}
-	return hasVideoURLValue(body["files"])
-}
-
-func hasNonEmptyURLValue(value interface{}) bool {
-	switch v := value.(type) {
-	case string:
-		return strings.TrimSpace(v) != ""
-	case []interface{}:
-		for _, item := range v {
-			if hasNonEmptyURLValue(item) {
-				return true
-			}
-		}
-	case []string:
-		for _, item := range v {
-			if hasNonEmptyURLValue(item) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func hasVideoURLValue(value interface{}) bool {
-	switch v := value.(type) {
-	case string:
-		return isVideoReferenceURL(v)
-	case []interface{}:
-		for _, item := range v {
-			if hasVideoURLValue(item) {
-				return true
-			}
-		}
-	case []string:
-		for _, item := range v {
-			if hasVideoURLValue(item) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isVideoReferenceURL(raw string) bool {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return false
-	}
-	base := path.Base(strings.Split(raw, "?")[0])
-	ext := strings.ToLower(path.Ext(base))
-	switch ext {
-	case ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".mpeg", ".mpg":
-		return true
-	default:
-		return false
-	}
-}
-
 func (a *TaskAdaptor) BuildRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	if info.Action == constant.TaskActionRemix {
 		return fmt.Sprintf("%s/v1/videos/%s/remix", a.baseURL, info.OriginTaskID), nil
@@ -388,13 +256,26 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 
 	if strings.HasPrefix(contentType, "application/json") {
 		var bodyMap map[string]interface{}
-		if err := common.Unmarshal(cachedBody, &bodyMap); err == nil {
-			bodyMap["model"] = info.UpstreamModelName
-			if newBody, err := common.Marshal(bodyMap); err == nil {
-				return bytes.NewReader(newBody), nil
-			}
+		if err := common.Unmarshal(cachedBody, &bodyMap); err != nil {
+			return nil, err
 		}
-		return bytes.NewReader(cachedBody), nil
+		bodyMap["model"] = info.UpstreamModelName
+		if info.TaskRelayInfo != nil && info.VideoSeconds != nil {
+			req, err := relaycommon.GetTaskRequest(c)
+			if err != nil {
+				return nil, err
+			}
+			if _, exists := bodyMap["content"]; exists || req.Content != nil {
+				bodyMap["content"] = req.Content
+			}
+			delete(bodyMap, "seconds")
+			bodyMap["duration"] = info.VideoSeconds.Generation
+		}
+		newBody, err := common.Marshal(bodyMap)
+		if err != nil {
+			return nil, err
+		}
+		return bytes.NewReader(newBody), nil
 	}
 
 	if strings.Contains(contentType, "multipart/form-data") {

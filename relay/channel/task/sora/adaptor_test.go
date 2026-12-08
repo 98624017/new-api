@@ -16,27 +16,16 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const testReferenceVideoRangeProbeBytes = 1024 * 1024
-
-func TestEstimateBillingDefaultsToDoublePriceWhenEnvConfiguredModelHasReferenceVideo(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	t.Setenv("SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS", "seedance-2.0")
-	t.Setenv("SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED", "")
-	ReloadReferenceVideoDoublePriceModelsFromEnv()
-	t.Cleanup(ReloadReferenceVideoDoublePriceModelsFromEnv)
-
-	ratios := estimateBillingForBody(t, referenceVideoRequestBody("seedance-2.0"))
-	if ratios["seconds"] != 10 {
-		t.Fatalf("expected generated seconds to stay unchanged, got %#v", ratios)
-	}
-	if ratios["video_input"] != 2 {
-		t.Fatalf("expected default video_input double-price ratio, got %#v", ratios)
-	}
-}
 
 func TestSeedanceAssetSkipsVideoBillingRatios(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -396,10 +385,7 @@ func TestParseTaskResultKeepsEmptyStatusForUnrecognizedPayload(t *testing.T) {
 
 func TestEstimateBillingAddsAllReferenceVideoDurationsWhenDurationBillingEnabled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	t.Setenv("SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS", "seedance-2.0")
-	t.Setenv("SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED", "true")
-	ReloadReferenceVideoDoublePriceModelsFromEnv()
-	t.Cleanup(ReloadReferenceVideoDoublePriceModelsFromEnv)
+	enableVideoSecondsTestModel(t, "seedance-2.0")
 	allowLocalVideoServers(t)
 
 	firstVideoServer := newRangeVideoServer(t, minimalMP4(t, 6))
@@ -418,10 +404,7 @@ func TestEstimateBillingAddsAllReferenceVideoDurationsWhenDurationBillingEnabled
 
 func TestEstimateBillingFallsBackToFullDownloadWhenRangeProbeCannotReadDuration(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	t.Setenv("SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS", "seedance-2.0")
-	t.Setenv("SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED", "true")
-	ReloadReferenceVideoDoublePriceModelsFromEnv()
-	t.Cleanup(ReloadReferenceVideoDoublePriceModelsFromEnv)
+	enableVideoSecondsTestModel(t, "seedance-2.0")
 	allowLocalVideoServers(t)
 
 	var rangeRequests int
@@ -440,21 +423,26 @@ func TestEstimateBillingFallsBackToFullDownloadWhenRangeProbeCannotReadDuration(
 	}))
 	defer videoServer.Close()
 
-	ratios := estimateBillingForBody(t, referenceVideoRequestBody("seedance-2.0", videoServer.URL))
-	if ratios["seconds"] != 14 {
-		t.Fatalf("expected seconds ratio to include 4s reference video, got %#v", ratios)
-	}
-	if rangeRequests == 0 || fullRequests == 0 {
-		t.Fatalf("expected range probe then full fallback, got range=%d full=%d", rangeRequests, fullRequests)
-	}
+	first := newRangeVideoServer(t, minimalMP4(t, 2))
+	t.Cleanup(first.Close)
+	c := newTaskContext(t, referenceVideoRequestBody("seedance-2.0", first.URL, videoServer.URL, videoServer.URL))
+	info := &common.RelayInfo{TaskRelayInfo: &common.TaskRelayInfo{}}
+	a := &TaskAdaptor{}
+	require.Nil(t, validateVideoBillingFixture(c, info, a))
+	require.Nil(t, a.PrepareVideoSecondBilling(c, info)) // channel retry
+	assert.Equal(t, float64(20), a.EstimateBilling(c, info)["seconds"])
+	assert.Equal(t, []common.ReferenceVideoProbe{
+		{Method: common.ReferenceVideoHeaderProbe, DurationSeconds: 2},
+		{Method: common.ReferenceVideoFullDownload, DurationSeconds: 4},
+		{Method: common.ReferenceVideoFullDownload, DurationSeconds: 4, ReusedFrom: 2},
+	}, info.VideoSeconds.ReferenceProbes)
+	assert.Equal(t, 1, rangeRequests)
+	assert.Equal(t, 1, fullRequests)
 }
 
 func TestValidateRejectsWhenReferenceVideoDurationCannotBeDetected(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	t.Setenv("SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS", "seedance-2.0")
-	t.Setenv("SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED", "true")
-	ReloadReferenceVideoDoublePriceModelsFromEnv()
-	t.Cleanup(ReloadReferenceVideoDoublePriceModelsFromEnv)
+	enableVideoSecondsTestModel(t, "seedance-2.0")
 	allowLocalVideoServers(t)
 
 	videoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -473,10 +461,7 @@ func TestValidateRejectsWhenReferenceVideoDurationCannotBeDetected(t *testing.T)
 
 func TestValidateRejectsWhenReferenceVideoDurationTimesOut(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	t.Setenv("SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS", "seedance-2.0")
-	t.Setenv("SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED", "true")
-	ReloadReferenceVideoDoublePriceModelsFromEnv()
-	t.Cleanup(ReloadReferenceVideoDoublePriceModelsFromEnv)
+	enableVideoSecondsTestModel(t, "seedance-2.0")
 	allowLocalVideoServers(t)
 	setReferenceVideoDurationProbeTimeoutForTest(t, 20*time.Millisecond)
 
@@ -503,107 +488,12 @@ func TestValidateRejectsWhenReferenceVideoDurationTimesOut(t *testing.T) {
 	}
 }
 
-func TestEstimateBillingDoesNotProbeReferenceVideoWhenEnvDoesNotListModel(t *testing.T) {
+func TestEstimateBillingDoesNotProbeReferenceVideoForUnconfiguredModel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	t.Setenv("SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS", "")
-	t.Setenv("SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED", "true")
-	ReloadReferenceVideoDoublePriceModelsFromEnv()
-	t.Cleanup(ReloadReferenceVideoDoublePriceModelsFromEnv)
 
 	ratios := estimateBillingForBody(t, referenceVideoRequestBody("seedance-2.0"))
 	if _, ok := ratios["video_input"]; ok {
 		t.Fatalf("expected no video_input ratio without env whitelist, got %#v", ratios)
-	}
-}
-
-func TestEstimateBillingDoublePriceForSeedanceOpenAIVideosReferenceVideo(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	t.Setenv("SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS", "doubao-seedance-2-0-260128-2")
-	t.Setenv("SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED", "")
-	ReloadReferenceVideoDoublePriceModelsFromEnv()
-	t.Cleanup(ReloadReferenceVideoDoublePriceModelsFromEnv)
-
-	for _, body := range []string{
-		`{"model":"doubao-seedance-2-0-260128-2","prompt":"p","input_video":["https://cdn.example.com/ref.mp4"]}`,
-		`{"model":"doubao-seedance-2-0-260128-2","prompt":"p","video_url":"https://cdn.example.com/ref.mov"}`,
-		`{"model":"doubao-seedance-2-0-260128-2","prompt":"p","reference_video":"https://cdn.example.com/ref.webm"}`,
-		`{"model":"doubao-seedance-2-0-260128-2","prompt":"p","files":["https://cdn.example.com/ref-image.jpg","https://cdn.example.com/ref-video.mp4"]}`,
-	} {
-		ratios := estimateBillingForBody(t, body)
-		if ratios["video_input"] != 2 {
-			t.Fatalf("expected seedance top-level reference video double-price for body %s, got %#v", body, ratios)
-		}
-	}
-}
-
-func TestEstimateBillingDoesNotDoublePriceSeedanceNonVideoFiles(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	t.Setenv("SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS", "doubao-seedance-2-0-260128-2")
-	t.Setenv("SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED", "")
-	ReloadReferenceVideoDoublePriceModelsFromEnv()
-	t.Cleanup(ReloadReferenceVideoDoublePriceModelsFromEnv)
-
-	body := `{
-		"model": "doubao-seedance-2-0-260128-2",
-		"prompt": "p",
-		"files": ["https://cdn.example.com/ref.jpg", "https://cdn.example.com/ref.mp3"]
-	}`
-	ratios := estimateBillingForBody(t, body)
-	if _, ok := ratios["video_input"]; ok {
-		t.Fatalf("expected no video_input ratio for image/audio files, got %#v", ratios)
-	}
-}
-
-func TestEstimateBillingDoesNotDoublePriceSeedanceWhenModelNotWhitelisted(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	t.Setenv("SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS", "")
-	t.Setenv("SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED", "")
-	ReloadReferenceVideoDoublePriceModelsFromEnv()
-	t.Cleanup(ReloadReferenceVideoDoublePriceModelsFromEnv)
-
-	body := `{
-		"model": "doubao-seedance-2-0-260128-2",
-		"prompt": "p",
-		"input_video": ["https://cdn.example.com/ref.mp4"]
-	}`
-	ratios := estimateBillingForBody(t, body)
-	if _, ok := ratios["video_input"]; ok {
-		t.Fatalf("expected no video_input ratio without seedance env whitelist, got %#v", ratios)
-	}
-}
-
-func TestReferenceVideoDoublePriceModelsRequireExplicitReload(t *testing.T) {
-	t.Setenv("SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS", "")
-	t.Setenv("SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED", "")
-	ReloadReferenceVideoDoublePriceModelsFromEnv()
-	t.Setenv("SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS", "seedance-2.0")
-	t.Setenv("SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED", "true")
-	t.Cleanup(ReloadReferenceVideoDoublePriceModelsFromEnv)
-
-	if IsReferenceVideoDoublePriceModel("seedance-2.0") {
-		t.Fatal("expected env change not to load until explicit reload")
-	}
-	if ReferenceVideoDurationBillingEnabled() {
-		t.Fatal("expected env change not to load duration billing until explicit reload")
-	}
-
-	ReloadReferenceVideoDoublePriceModelsFromEnv()
-	if !IsReferenceVideoDoublePriceModel("seedance-2.0") {
-		t.Fatal("expected explicit reload to load env whitelist")
-	}
-	if !ReferenceVideoDurationBillingEnabled() {
-		t.Fatal("expected explicit reload to load duration billing toggle")
-	}
-}
-
-func TestReferenceVideoDoublePriceModelsIncludeSeedanceModelsInSoraEnv(t *testing.T) {
-	t.Setenv("SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS", "doubao-seedance-2-0-260128-2")
-	t.Setenv("SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED", "")
-	ReloadReferenceVideoDoublePriceModelsFromEnv()
-	t.Cleanup(ReloadReferenceVideoDoublePriceModelsFromEnv)
-
-	if !IsReferenceVideoDoublePriceModel("doubao-seedance-2-0-260128-2") {
-		t.Fatal("expected seedance model in sora env whitelist to load into task billing models")
 	}
 }
 
@@ -653,15 +543,96 @@ func TestBuildRequestBodyKeepsSeedanceOpenAIVideosFields(t *testing.T) {
 	}
 }
 
+func enableVideoSecondsTestModel(t *testing.T, name string) {
+	t.Helper()
+	opts := config.GlobalConfig.ExportAllConfigs()
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(opts)) })
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode": fmt.Sprintf(`{%q:"video_seconds"}`, name),
+	}))
+}
+
+func TestReferenceVideoSecondsAcrossRequestFormats(t *testing.T) {
+	enableVideoSecondsTestModel(t, "custom-public-name")
+	allowLocalVideoServers(t)
+	video := newRangeVideoServer(t, mp4Box("moov", minimalMvhd(t, 1000, 1200)))
+	t.Cleanup(video.Close)
+	second := newRangeVideoServer(t, mp4Box("moov", minimalMvhd(t, 1000, 2200)))
+	t.Cleanup(second.Close)
+	for _, fields := range []string{
+		fmt.Sprintf(`"prompt":"p","reference_videos":[%q,%q]`, video.URL, second.URL),
+		fmt.Sprintf(`"content":[{"type":" text ","text":"p"},{"type":" video_url ","video_url":{"url":%q}},{"type":"\ufeffvideo_url","video_url":{"url":%q}}]`, video.URL, second.URL),
+	} {
+		c := newTaskContext(t, fmt.Sprintf(`{"model":"custom-public-name","duration":3,%s}`, fields))
+		info := &common.RelayInfo{TaskRelayInfo: &common.TaskRelayInfo{}, ChannelMeta: &common.ChannelMeta{UpstreamModelName: "mapped-upstream"}}
+		a := &TaskAdaptor{}
+		require.Nil(t, a.ValidateRequestAndSetAction(c, info))
+		require.Nil(t, a.PrepareVideoSecondBilling(c, info))
+		assert.Equal(t, &common.VideoSeconds{Generation: 3, Reference: 5, ReferenceProbes: []common.ReferenceVideoProbe{
+			{Method: common.ReferenceVideoHeaderProbe, DurationSeconds: 1.2},
+			{Method: common.ReferenceVideoHeaderProbe, DurationSeconds: 2.2},
+		}}, info.VideoSeconds)
+		assert.Equal(t, map[string]float64{"seconds": 8}, a.EstimateBilling(c, info))
+		reader, err := a.BuildRequestBody(c, info)
+		require.NoError(t, err)
+		var forwarded map[string]any
+		require.NoError(t, commonjson.DecodeJson(reader, &forwarded))
+		assert.Equal(t, float64(3), forwarded["duration"])
+		assert.Equal(t, "mapped-upstream", forwarded["model"])
+		if strings.Contains(fields, `"content"`) {
+			assert.Equal(t, []any{
+				map[string]any{"type": "text", "text": "p"},
+				map[string]any{"type": "video_url", "video_url": map[string]any{"url": video.URL}},
+				map[string]any{"type": "video_url", "video_url": map[string]any{"url": second.URL}},
+			}, forwarded["content"])
+		}
+	}
+}
+
+func TestReferenceVideoSecondsGenerationAndInputContract(t *testing.T) {
+	enableVideoSecondsTestModel(t, "arbitrary")
+	for _, tc := range []struct {
+		fields string
+		want   int
+		code   string
+	}{
+		{`"reference_videos":[]`, 4, ""},
+		{`"seconds":3,"duration":"3"`, 3, ""},
+		{`"seconds":"3","content":[{"type":"audio_url"},{"type":"image_url"}]`, 3, ""},
+		{`"seconds":3,"duration":4`, 0, "invalid_seconds"},
+		{`"duration":1.5`, 0, "invalid_seconds"},
+		{`"duration":3,"input_video":["video.mp4"]`, 0, "invalid_reference_videos"},
+		{`"content":[{"type":"text","text":"p"}],"reference_videos":[]`, 0, "invalid_reference_videos"},
+		{`"reference_videos":[""]`, 0, "reference_video_duration_unavailable"},
+	} {
+		t.Run(tc.fields, func(t *testing.T) {
+			c := newTaskContext(t, fmt.Sprintf(`{"model":"arbitrary","prompt":"p",%s}`, tc.fields))
+			info := &common.RelayInfo{TaskRelayInfo: &common.TaskRelayInfo{}, ChannelMeta: &common.ChannelMeta{}}
+			a := &TaskAdaptor{}
+			err := validateVideoBillingFixture(c, info, a)
+			if tc.code != "" {
+				require.NotNil(t, err)
+				assert.Equal(t, tc.code, err.Code)
+				return
+			}
+			require.Nil(t, err)
+			assert.Equal(t, &common.VideoSeconds{Generation: tc.want}, info.VideoSeconds)
+			body, buildErr := a.BuildRequestBody(c, info)
+			require.NoError(t, buildErr)
+			var forwarded map[string]any
+			require.NoError(t, commonjson.DecodeJson(body, &forwarded))
+			assert.Equal(t, float64(tc.want), forwarded["duration"])
+			assert.NotContains(t, forwarded, "seconds")
+		})
+	}
+}
+
 func estimateBillingForBody(t *testing.T, body string) map[string]float64 {
 	t.Helper()
 	c := newTaskContext(t, body)
 	info := &common.RelayInfo{TaskRelayInfo: &common.TaskRelayInfo{}}
 	adaptor := &TaskAdaptor{}
-	if taskErr := adaptor.ValidateRequestAndSetAction(c, info); taskErr != nil {
-		t.Fatalf("ValidateRequestAndSetAction returned error: code=%s message=%s", taskErr.Code, taskErr.Message)
-	}
-
+	require.Nil(t, validateVideoBillingFixture(c, info, adaptor))
 	return adaptor.EstimateBilling(c, info)
 }
 
@@ -670,7 +641,18 @@ func validateBody(t *testing.T, body string) *dto.TaskError {
 	c := newTaskContext(t, body)
 	info := &common.RelayInfo{TaskRelayInfo: &common.TaskRelayInfo{}}
 	adaptor := &TaskAdaptor{}
-	return adaptor.ValidateRequestAndSetAction(c, info)
+	return validateVideoBillingFixture(c, info, adaptor)
+}
+
+func validateVideoBillingFixture(c *gin.Context, info *common.RelayInfo, adaptor *TaskAdaptor) *dto.TaskError {
+	if err := adaptor.ValidateRequestAndSetAction(c, info); err != nil {
+		return err
+	}
+	req, _ := common.GetTaskRequest(c)
+	if billing_setting.GetBillingMode(req.Model) == billing_setting.BillingModeVideoSeconds {
+		return adaptor.PrepareVideoSecondBilling(c, info)
+	}
+	return nil
 }
 
 func newTaskContext(t *testing.T, body string) *gin.Context {
@@ -687,6 +669,7 @@ func allowLocalVideoServers(t *testing.T) {
 	fetchSetting := system_setting.GetFetchSetting()
 	original := *fetchSetting
 	fetchSetting.EnableSSRFProtection = false
+	service.InitHttpClient()
 	t.Cleanup(func() {
 		*fetchSetting = original
 	})

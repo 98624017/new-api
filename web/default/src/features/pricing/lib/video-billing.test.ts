@@ -1,0 +1,65 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+
+import { getVideoCharge, getVideoProbeRows } from '../../../../../shared/video-billing'
+import { filterByQuotaType } from './filters'
+
+test('separates per-second and per-request listings, even at the same price', () => {
+  const base = {
+    id: 1, model_name: 'fixed', quota_type: 1, model_price: 0.1,
+    model_ratio: 0, completion_ratio: 0, enable_groups: ['default'],
+  }
+  const video = { ...base, model_name: 'video', billing_mode: 'video_seconds' }
+  const token = { ...base, model_name: 'text', quota_type: 0 }
+  const models = [base, video, token]
+  assert.deepEqual(filterByQuotaType(models, 'request'), [base])
+  assert.deepEqual(filterByQuotaType(models, 'second'), [video])
+  assert.deepEqual(filterByQuotaType(models, 'token'), [token])
+  assert.deepEqual(filterByQuotaType(models, 'all'), models)
+})
+
+test('uses the submitted duration snapshot for paid and zero-price log entries', () => {
+  const video_seconds = { generation_seconds: 3, reference_seconds: 5 }
+  for (const price of [0.1, 0]) {
+    assert.deepEqual(getVideoCharge({ model_price: price, video_seconds }), {
+      generation: 3, reference: 5, total: 8, price,
+    })
+  }
+
+  assert.equal(getVideoCharge({ model_price: 0.1 }), null)
+  assert.equal(getVideoCharge({ model_price: 0.1, video_seconds: { generation_seconds: 3 } }), null)
+})
+
+test('shows the recorded read method in reference order and tolerates older logs', () => {
+  const t = (key: string, values: Record<string, number>) =>
+    key.replaceAll(/{{(\w+)}}/g, (_, name: string) => String(values[name]))
+  assert.deepEqual(getVideoProbeRows({ generation_seconds: 3, reference_seconds: 5 }, t), [])
+  assert.deepEqual(getVideoProbeRows({ reference_probes: [
+    { method: 'header_probe', duration_seconds: 1.2 },
+    { method: 'full_download', duration_seconds: 2.2 },
+    { method: 'full_download', duration_seconds: 2.2, reused_from: 2 },
+  ] }, t), [
+    { label: 'Reference video #1', value: 'Header probe succeeded (1.2 s)' },
+    { label: 'Reference video #2', value: 'Full download fallback succeeded (2.2 s)' },
+    { label: 'Reference video #3', value: 'Full download fallback succeeded (2.2 s) · Reused result from #2' },
+  ])
+})

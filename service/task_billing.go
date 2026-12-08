@@ -38,6 +38,10 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
 	}
 	other := make(map[string]interface{})
 	other["is_task"] = true
+	if info.TaskRelayInfo != nil && info.VideoSeconds != nil {
+		other["video_seconds"] = info.VideoSeconds
+		logContent += fmt.Sprintf("，生成 %d 秒 + 参考 %d 秒 = 计费 %d 秒", info.VideoSeconds.Generation, info.VideoSeconds.Reference, info.VideoSeconds.Total())
+	}
 	other["request_path"] = c.Request.URL.Path
 	other["model_price"] = info.PriceData.ModelPrice
 	if info.PriceData.ModelRatio > 0 {
@@ -122,6 +126,9 @@ func taskAdjustTokenQuota(ctx context.Context, task *model.Task, delta int) {
 func taskBillingOther(task *model.Task) map[string]interface{} {
 	other := make(map[string]interface{})
 	if bc := task.PrivateData.BillingContext; bc != nil {
+		if bc.VideoSeconds != nil {
+			other["video_seconds"] = bc.VideoSeconds
+		}
 		other["model_price"] = bc.ModelPrice
 		if bc.ModelRatio > 0 {
 			other["model_ratio"] = bc.ModelRatio

@@ -27,6 +27,20 @@ import {
 } from '../constants/playground.constants';
 import { TABLE_COMPACT_MODES_KEY } from '../constants';
 import { MOBILE_BREAKPOINT } from '../hooks/common/useIsMobile';
+import { getModelBillingUnit } from '../../../shared/video-billing';
+
+export { getModelBillingUnit };
+
+export function getModelBillingLabel(model, t) {
+  if (!model) return '-';
+  if (model.billing_mode === 'tiered_expr') return t('动态计费');
+  switch (getModelBillingUnit(model)) {
+    case 'second': return t('按生成＋参考时长计费');
+    case 'request': return t('按次计费');
+    case 'token': return t('按量计费');
+    default: return t('未知');
+  }
+}
 
 const HTMLToastContent = ({ htmlContent }) => {
   return <div dangerouslySetInnerHTML={{ __html: htmlContent }} />;
@@ -754,6 +768,7 @@ export const calculateModelPrice = ({
 
     return {
       price: displayVal,
+      perSecond: getModelBillingUnit(record) === 'second',
       isPerToken: false,
       isTokensDisplay: false,
       usedGroup,
@@ -891,7 +906,7 @@ export const getModelPriceItems = (
       key: 'fixed',
       label: t('模型价格'),
       value: priceData.price,
-      suffix: ` / ${t('次')}`,
+      suffix: ` / ${priceData.perSecond ? t('秒') : t('次')}`,
     },
   ].filter((item) => item.value !== null && item.value !== undefined && item.value !== '');
 };

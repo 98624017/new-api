@@ -41,7 +41,7 @@
 
 - 目标：Sora 兼容 `/v1/videos` 请求中，环境变量白名单模型携带参考视频时按“生成时长 + 参考视频总时长”计价
 - 影响范围：异步视频任务请求解析、参考视频时长检测、Sora 任务计费估算、任务 `OtherRatios`
-- 当前状态：已实现，并已生成 `patches/004-sora-reference-video-double-price.patch`
+- 当前状态：由 023 取代。`patches/004-sora-reference-video-double-price.patch` 保留为历史重放步骤。
 
 ### 005-project-maintenance-workflow
 
@@ -59,7 +59,7 @@
 
 - 目标：通过 Sora/OpenAI 视频任务路径接入的 Seedance 模型，环境变量白名单模型携带参考视频时按双倍计费
 - 影响范围：Sora 视频任务计费估算、Seedance 顶层参考视频字段检测、任务 `OtherRatios`
-- 当前状态：已实现，并已生成 `patches/007-seedance-reference-video-double-price.patch`
+- 当前状态：由 023 取代。`patches/007-seedance-reference-video-double-price.patch` 保留为历史重放步骤。
 
 ### 008-seedance-asset-library-videos
 
@@ -143,6 +143,11 @@
 
 - 修复双前端共用依赖安装时 Classic 数据看板的画布初始化错误。
 - 对应补丁：`patches/022-classic-dashboard-vrender.patch`
+
+### 023-video-reference-seconds
+
+- 在模型定价中为指定模型启用生成和参考时长计费，按生成秒数加逐段向上取整的参考视频秒数收费。替代 004 和 007 的环境变量双倍策略。
+- 覆盖模型设置、异步任务、账单明细和退款快照。见 [使用与迁移](023-video-reference-seconds.md)。
 
 ## 上游同步标准流程
 

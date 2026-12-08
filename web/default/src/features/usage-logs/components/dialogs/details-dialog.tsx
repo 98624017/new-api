@@ -52,6 +52,8 @@ import {
   parseAuditLine,
   decodeBillingExprB64,
   getTieredBillingSummary,
+  getVideoCharge,
+  getVideoProbeRows,
   hasAnyCacheTokens,
   isViolationFeeLog,
   getFirstResponseTimeColor,
@@ -211,8 +213,25 @@ function BillingBreakdown(props: {
   const priceOpts = { digitsLarge: 4, digitsSmall: 6, abbreviate: false }
   const fmtPrice = (usd: number) => formatBillingCurrencyFromUSD(usd, priceOpts)
   const baseInputUSD = other.model_ratio != null ? other.model_ratio * 2.0 : 0
+  const video = getVideoCharge(other)
+  const userGR = other.user_group_ratio
+  const isUserGR = userGR != null && Number.isFinite(userGR) && userGR !== -1
+  const effectiveGR = isUserGR ? userGR : other.group_ratio
 
-  if (isTieredExpr) {
+  if (video) {
+    rows.push(
+      { label: t('Billing Mode'), value: t('Video seconds') },
+      {
+        label: t('Duration'),
+        value: t('{{generation}} s generated + {{reference}} s reference = {{total}} s', video),
+      },
+      {
+        label: t('Billing Process'),
+        value: `${fmtPrice(video.price)}/${t('s')} × ${video.total} ${t('s')} × ${formatRatio(effectiveGR)}`,
+      },
+      ...getVideoProbeRows(other.video_seconds, t)
+    )
+  } else if (isTieredExpr) {
     rows.push({
       label: t('Billing Mode'),
       value: t('Dynamic Pricing'),
@@ -260,9 +279,6 @@ function BillingBreakdown(props: {
     }
   }
 
-  const userGR = other.user_group_ratio
-  const isUserGR = userGR != null && Number.isFinite(userGR) && userGR !== -1
-  const effectiveGR = isUserGR ? userGR : other.group_ratio
   if (effectiveGR != null && Number.isFinite(effectiveGR)) {
     rows.push({
       label: isUserGR ? t('User Exclusive Ratio') : t('Group Ratio'),
@@ -368,7 +384,7 @@ function BillingBreakdown(props: {
   }
 
   rows.push({
-    label: t('Total Cost'),
+    label: log.type === 6 ? t('Refund') : t('Total Cost'),
     value: formatLogQuota(log.quota),
   })
 
@@ -1045,7 +1061,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
         )}
 
         {/* Billing breakdown (consume type) */}
-        {isConsume && other && !isViolation && (
+        {other && !isViolation && (isConsume || (props.log.type === 6 && getVideoCharge(other))) && (
           <BillingBreakdown
             log={props.log}
             other={other}

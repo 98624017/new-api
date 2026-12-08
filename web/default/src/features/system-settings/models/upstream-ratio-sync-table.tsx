@@ -35,6 +35,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 
+import { isUpstreamPricingSelected } from '../../../../../shared/model-pricing-sync'
 import type { DifferencesMap, RatioType } from '../types'
 import { RATIO_TYPE_OPTIONS } from './constants'
 import { useUpstreamRatioSyncColumns } from './upstream-ratio-sync-columns'
@@ -43,7 +44,6 @@ import {
   getEffectiveResolutionSelections,
   getOrderedRatioTypes,
   getUpstreamDisplayName,
-  isSelectedResolutionValue,
   isSelectableUpstreamValue,
   RATIO_SYNC_FIELDS,
   type ModelRow,
@@ -170,9 +170,10 @@ export function UpstreamRatioSyncTable({
           selections
         )
         const selectedCount = effectiveSelections.filter((selection) =>
-          isSelectedResolutionValue(
-            resolutions,
-            selection.model,
+          isUpstreamPricingSelected(
+            resolutions[selection.model],
+            differences[selection.model],
+            upstreamName,
             selection.ratioType,
             selection.value
           )

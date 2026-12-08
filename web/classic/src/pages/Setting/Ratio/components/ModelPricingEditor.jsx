@@ -139,6 +139,7 @@ export default function ModelPricingEditor({
   });
 
   const getExprModeLabel = useCallback((model) => {
+    if (model?.billingMode === 'video_seconds') return t('按生成＋参考时长计费');
     if (model?.billingMode !== 'tiered_expr') {
       return '';
     }
@@ -198,7 +199,7 @@ export default function ModelPricingEditor({
           >
             {record.billingMode === 'per-request'
               ? t('按次计费')
-              : record.billingMode === 'tiered_expr'
+              : ['tiered_expr', 'video_seconds'].includes(record.billingMode)
                 ? getExprModeLabel(record)
                 : t('按量计费')}
           </Tag>
@@ -387,7 +388,7 @@ export default function ModelPricingEditor({
                 >
                   {selectedModel.billingMode === 'per-request'
                     ? t('按次计费')
-                    : selectedModel.billingMode === 'tiered_expr'
+                    : ['tiered_expr', 'video_seconds'].includes(selectedModel.billingMode)
                       ? getExprModeLabel(selectedModel)
                       : t('按量计费')}
                 </Tag>
@@ -414,6 +415,7 @@ export default function ModelPricingEditor({
                   >
                     <Radio value='per-token'>{t('按量计费')}</Radio>
                     <Radio value='per-request'>{t('按次计费')}</Radio>
+                    <Radio value='video_seconds'>{t('按生成＋参考时长计费')}</Radio>
                     <Radio value='tiered_expr'>{t('表达式/阶梯计费')}</Radio>
                   </RadioGroup>
                   <div className='mt-2 text-xs text-gray-500'>
@@ -440,7 +442,15 @@ export default function ModelPricingEditor({
                   </Card>
                 ) : null}
 
-                {selectedModel.billingMode === 'per-request' ? (
+                {selectedModel.billingMode === 'video_seconds' ? (
+                  <PriceInput
+                    label={t('请输入每秒价格')}
+                    value={selectedModel.fixedPrice}
+                    suffix={`$/${t('秒')}`}
+                    onChange={(value) => handleNumericFieldChange('fixedPrice', value)}
+                    extraText={t('生成秒数加上每段参考视频向上取整后的秒数。')}
+                  />
+                ) : selectedModel.billingMode === 'per-request' ? (
                   <PriceInput
                     label={t('固定价格')}
                     value={selectedModel.fixedPrice}

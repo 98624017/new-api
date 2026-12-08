@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useEffect, useMemo, useState } from 'react';
+import { parseVideoSecondPrice } from '../../../../../../shared/video-billing';
 import { API, showError, showSuccess } from '../../../../helpers';
 import {
   combineBillingExpr,
@@ -161,7 +162,12 @@ const buildModelState = (name, sourceMaps) => {
   return {
     ...EMPTY_MODEL,
     name,
-    billingMode: hasValue(fixedPrice) ? 'per-request' : 'per-token',
+    billingMode:
+      billingMode === 'video_seconds'
+        ? billingMode
+        : hasValue(fixedPrice)
+          ? 'per-request'
+          : 'per-token',
     fixedPrice,
     inputPrice,
     completionRatioLocked: completionRatioMeta.locked,
@@ -225,7 +231,8 @@ const buildModelState = (name, sourceMaps) => {
 
 export const isBasePricingUnset = (model) =>
   model.billingMode !== 'tiered_expr' &&
-  !hasValue(model.fixedPrice) && !hasValue(model.inputPrice);
+  !hasValue(model.fixedPrice) &&
+  !hasValue(model.inputPrice);
 
 export const getModelWarnings = (model, t) => {
   if (!model) {
@@ -291,8 +298,8 @@ export const getModelWarnings = (model, t) => {
 export const buildSummaryText = (model, t) => {
   const requestRuleSuffix =
     model.billingMode === 'tiered_expr' && model.requestRuleExpr
-    ? `，${t('请求规则')}`
-    : '';
+      ? `，${t('请求规则')}`
+      : '';
   if (model.billingMode === 'tiered_expr') {
     const expr = model.billingExpr;
     if (!expr) return `${t('表达式计费')}${requestRuleSuffix}`;
@@ -303,6 +310,11 @@ export const buildSummaryText = (model, t) => {
     return `${t('阶梯计费')} (${tierCount} ${t('档')})${requestRuleSuffix}`;
   }
 
+  if (model.billingMode === 'video_seconds') {
+    return hasValue(model.fixedPrice)
+      ? `$${model.fixedPrice} / ${t('秒')}`
+      : t('未设置价格');
+  }
   if (model.billingMode === 'per-request' && hasValue(model.fixedPrice)) {
     return `${t('按次')} $${model.fixedPrice} / ${t('次')}${requestRuleSuffix}`;
   }
@@ -346,8 +358,14 @@ const serializeModel = (model, t) => {
     AudioCompletionRatio: null,
   };
 
-  if (model.billingMode === 'per-request') {
-    if (hasValue(model.fixedPrice)) {
+  if (
+    model.billingMode === 'per-request' ||
+    model.billingMode === 'video_seconds'
+  ) {
+    if (model.billingMode === 'video_seconds') {
+      result.ModelPrice = parseVideoSecondPrice(model.fixedPrice);
+      if (result.ModelPrice === null) throw new Error(t('请输入每秒价格'));
+    } else {
       result.ModelPrice = toNormalizedNumber(model.fixedPrice);
     }
     return result;
@@ -487,7 +505,10 @@ export const buildPreviewRows = (model, t) => {
     return rows;
   }
 
-  if (model.billingMode === 'per-request') {
+  if (
+    model.billingMode === 'per-request' ||
+    model.billingMode === 'video_seconds'
+  ) {
     const rows = [
       {
         key: 'ModelPrice',
@@ -495,6 +516,17 @@ export const buildPreviewRows = (model, t) => {
         value: hasValue(model.fixedPrice) ? model.fixedPrice : t('空'),
       },
     ];
+    const price = parseVideoSecondPrice(model.fixedPrice);
+    if (model.billingMode === 'video_seconds' && price !== null) {
+      rows.push({
+        key: 'example',
+        label: t('示例'),
+        value: t(
+          '生成 3 秒，参考片段分别向上取整（1.2 秒 → 2 秒，2.2 秒 → 3 秒），共 8 秒。按每秒 ${{price}} 计，费用为 ${{total}}。',
+          { price, total: 8 * price },
+        ),
+      });
+    }
     return rows;
   }
 
@@ -646,8 +678,12 @@ export function useModelPricingEditorState({
       ImageRatio: parseOptionJSON(options.ImageRatio),
       AudioRatio: parseOptionJSON(options.AudioRatio),
       AudioCompletionRatio: parseOptionJSON(options.AudioCompletionRatio),
-      ModelBillingMode: parseOptionJSON(options['billing_setting.billing_mode']),
-      ModelBillingExpr: parseOptionJSON(options['billing_setting.billing_expr']),
+      ModelBillingMode: parseOptionJSON(
+        options['billing_setting.billing_mode'],
+      ),
+      ModelBillingExpr: parseOptionJSON(
+        options['billing_setting.billing_expr'],
+      ),
     };
 
     const names = new Set([
@@ -1040,14 +1076,19 @@ export function useModelPricingEditorState({
       };
 
       for (const model of models) {
+        if (model.billingMode === 'video_seconds')
+          tieredOutput['billing_setting.billing_mode'][model.name] =
+            'video_seconds';
         if (model.billingMode === 'tiered_expr') {
           const finalBillingExpr = combineBillingExpr(
             model.billingExpr,
             model.requestRuleExpr,
           );
           if (finalBillingExpr) {
-            tieredOutput['billing_setting.billing_mode'][model.name] = 'tiered_expr';
-            tieredOutput['billing_setting.billing_expr'][model.name] = finalBillingExpr;
+            tieredOutput['billing_setting.billing_mode'][model.name] =
+              'tiered_expr';
+            tieredOutput['billing_setting.billing_expr'][model.name] =
+              finalBillingExpr;
           }
         }
 

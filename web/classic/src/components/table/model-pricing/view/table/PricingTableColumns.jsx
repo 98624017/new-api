@@ -26,6 +26,7 @@ import {
   calculateModelPrice,
   getModelPriceItems,
   getLobeHubIcon,
+  getModelBillingLabel,
 } from '../../../../../helpers';
 import {
   renderLimitedItems,
@@ -33,18 +34,18 @@ import {
 } from '../../../../common/ui/RenderUtils';
 import { useIsMobile } from '../../../../../hooks/common/useIsMobile';
 
-function renderQuotaType(type, t) {
-  switch (type) {
+function renderQuotaType(record, t) {
+  switch (record.quota_type) {
     case 1:
       return (
         <Tag color='teal' shape='circle'>
-          {t('按次计费')}
+          {getModelBillingLabel(record, t)}
         </Tag>
       );
     case 0:
       return (
         <Tag color='violet' shape='circle'>
-          {t('按量计费')}
+          {getModelBillingLabel(record, t)}
         </Tag>
       );
     default:
@@ -159,9 +160,7 @@ export const getPricingTableColumns = ({
   const quotaColumn = {
     title: t('计费类型'),
     dataIndex: 'quota_type',
-    render: (text, record, index) => {
-      return renderQuotaType(parseInt(text), t);
-    },
+    render: (_, record) => renderQuotaType(record, t),
     sorter: (a, b) => a.quota_type - b.quota_type,
   };
 

@@ -38,6 +38,7 @@ import {
   getQuotaTypeLabels,
 } from '../constants'
 import { parseTags } from '../lib/filters'
+import { getModelBillingUnit } from '../lib/model-helpers'
 import type { PricingModel, PricingVendor } from '../types'
 
 type FilterOption = {
@@ -198,16 +199,11 @@ export function PricingSidebar(props: PricingSidebarProps) {
       label: quotaTypeLabels[QUOTA_TYPES.ALL],
       count: props.models.length,
     },
-    {
-      value: QUOTA_TYPES.TOKEN,
-      label: quotaTypeLabels[QUOTA_TYPES.TOKEN],
-      count: countBy(props.models, (model) => model.quota_type === 0),
-    },
-    {
-      value: QUOTA_TYPES.REQUEST,
-      label: quotaTypeLabels[QUOTA_TYPES.REQUEST],
-      count: countBy(props.models, (model) => model.quota_type === 1),
-    },
+    ...[QUOTA_TYPES.TOKEN, QUOTA_TYPES.REQUEST, QUOTA_TYPES.SECOND].map((unit) => ({
+      value: unit,
+      label: quotaTypeLabels[unit],
+      count: countBy(props.models, (model) => getModelBillingUnit(model) === unit),
+    })),
   ]
 
   const tagOptions: FilterOption[] = [

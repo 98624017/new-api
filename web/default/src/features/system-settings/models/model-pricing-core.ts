@@ -20,6 +20,7 @@ import * as z from 'zod'
 
 import { combineBillingExpr } from '@/features/pricing/lib/billing-expr'
 
+import { parseVideoSecondPrice } from '../../../../../shared/video-billing'
 import { formatPricingNumber } from './pricing-format'
 
 export const createModelPricingSchema = (t: (key: string) => string) =>
@@ -39,7 +40,11 @@ export type ModelPricingFormValues = z.infer<
   ReturnType<typeof createModelPricingSchema>
 >
 
-export type PricingMode = 'per-token' | 'per-request' | 'tiered_expr'
+export type PricingMode =
+  | 'per-token'
+  | 'per-request'
+  | 'tiered_expr'
+  | 'video_seconds'
 
 export type LaneKey =
   | 'completion'
@@ -207,6 +212,21 @@ export function createInitialLaneState(data?: ModelRatioData | null) {
   }
 }
 
+export function buildModelPricingDraft(
+  values: ModelPricingFormValues,
+  billingMode: PricingMode,
+  billingExpr: string,
+  requestRuleExpr: string
+): ModelRatioData {
+  const { name, price, ...ratios } = values
+  const model = { name: name.trim(), billingMode }
+  if (billingMode === 'per-token') return { ...model, ...ratios }
+  if (billingMode === 'tiered_expr') {
+    return { ...model, ...ratios, price, billingExpr, requestRuleExpr }
+  }
+  return { ...model, price }
+}
+
 export function buildPreviewRows(
   values: ModelPricingFormValues,
   mode: PricingMode,
@@ -215,7 +235,7 @@ export function buildPreviewRows(
   promptPrice: string,
   lanePrices: Record<LaneKey, string>,
   laneEnabled: Record<LaneKey, boolean>,
-  t: (key: string) => string
+  t: (key: string, values?: Record<string, string>) => string
 ): PreviewRow[] {
   if (mode === 'tiered_expr') {
     const effectiveExpr = combineBillingExpr(billingExpr, requestRuleExpr)
@@ -230,14 +250,27 @@ export function buildPreviewRows(
     ]
   }
 
-  if (mode === 'per-request') {
-    return [
+  if (mode === 'per-request' || mode === 'video_seconds') {
+    const rows: PreviewRow[] = [
       {
         key: 'price',
         label: 'ModelPrice',
         value: values.price || t('Empty'),
       },
     ]
+    const price = parseVideoSecondPrice(values.price)
+    if (mode === 'video_seconds' && price !== null) {
+      rows.push({
+        key: 'example',
+        label: t('Example'),
+        value: t(
+          '3 s generated + rounded references (1.2 s → 2 s, 2.2 s → 3 s) = 8 s. At ${{price}}/s, the cost is ${{total}}.',
+          { price: String(price), total: String(8 * price) }
+        ),
+        multiline: true,
+      })
+    }
+    return rows
   }
 
   return [

@@ -48,6 +48,14 @@ import {
   IllustrationNoResult,
   IllustrationNoResultDark,
 } from '@douyinfe/semi-illustrations';
+import {
+  buildSyncedPricingOptions,
+  isUpstreamPricingSelected,
+  preferredUpstreamField,
+  ratioSyncFields,
+  removeUpstreamPricing,
+  selectUpstreamPricing,
+} from '../../../../../shared/model-pricing-sync';
 import ChannelSelectorModal from '../../../components/settings/ChannelSelectorModal';
 
 const OFFICIAL_RATIO_PRESET_ID = -100;
@@ -261,17 +269,6 @@ export default function UpstreamRatioSync(props) {
     }
   };
 
-  const ratioSyncFields = [
-    'model_ratio',
-    'completion_ratio',
-    'cache_ratio',
-    'create_cache_ratio',
-    'image_ratio',
-    'audio_ratio',
-    'audio_completion_ratio',
-  ];
-
-  const numericSyncFields = new Set([...ratioSyncFields, 'model_price']);
   const syncFieldOrder = [
     ...ratioSyncFields,
     'model_price',
@@ -308,36 +305,10 @@ export default function UpstreamRatioSync(props) {
 
   function deleteResolutionField(newRes, model, ratioType) {
     if (!newRes[model]) return;
-    delete newRes[model][ratioType];
-    if (ratioType === 'billing_expr') {
-      delete newRes[model].billing_mode;
-    }
-    if (ratioType === 'billing_mode') {
-      delete newRes[model].billing_expr;
-    }
+    newRes[model] = removeUpstreamPricing(newRes[model], ratioType);
     if (Object.keys(newRes[model]).length === 0) {
       delete newRes[model];
     }
-  }
-
-  function getBillingCategory(ratioType) {
-    if (ratioType === 'model_price') return 'price';
-    if (ratioType === 'billing_mode' || ratioType === 'billing_expr') {
-      return 'tiered';
-    }
-    return 'ratio';
-  }
-
-  function optionKeyBySyncField(ratioType) {
-    const explicit = {
-      billing_mode: 'billing_setting.billing_mode',
-      billing_expr: 'billing_setting.billing_expr',
-    };
-    if (explicit[ratioType]) return explicit[ratioType];
-    return ratioType
-      .split('_')
-      .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-      .join('');
   }
 
   function getUpstreamValue(model, ratioType, sourceName) {
@@ -349,11 +320,11 @@ export default function UpstreamRatioSync(props) {
   }
 
   function getPreferredSyncField(model, ratioType, sourceName) {
-    const exprValue = getUpstreamValue(model, 'billing_expr', sourceName);
-    if (ratioType !== 'billing_expr' && isSelectableUpstreamValue(exprValue)) {
-      return 'billing_expr';
-    }
-    return ratioType;
+    return preferredUpstreamField(
+      differences[model] || {},
+      ratioType,
+      sourceName,
+    );
   }
 
   function shouldShowSyncField(model, ratioType, sourceName) {
@@ -373,51 +344,16 @@ export default function UpstreamRatioSync(props) {
       ratioType = preferredRatioType;
       value = preferredValue;
 
-      const category = getBillingCategory(ratioType);
-
-      setResolutions((prev) => {
-        const newModelRes = { ...(prev[model] || {}) };
-
-        Object.keys(newModelRes).forEach((rt) => {
-          if (
-            category !== 'tiered' &&
-            getBillingCategory(rt) !== 'tiered' &&
-            getBillingCategory(rt) !== category
-          ) {
-            delete newModelRes[rt];
-          }
-        });
-
-        newModelRes[ratioType] = value;
-
-        if (category === 'tiered' && sourceName) {
-          const modeValue =
-            differences[model]?.billing_mode?.upstreams?.[sourceName];
-          const exprValue =
-            differences[model]?.billing_expr?.upstreams?.[sourceName];
-          if (
-            modeValue !== undefined &&
-            modeValue !== null &&
-            modeValue !== 'same'
-          ) {
-            newModelRes.billing_mode = modeValue;
-          } else if (ratioType === 'billing_expr') {
-            newModelRes.billing_mode = 'tiered_expr';
-          }
-          if (
-            exprValue !== undefined &&
-            exprValue !== null &&
-            exprValue !== 'same'
-          ) {
-            newModelRes.billing_expr = exprValue;
-          }
-        }
-
-        return {
-          ...prev,
-          [model]: newModelRes,
-        };
-      });
+      setResolutions((prev) => ({
+        ...prev,
+        [model]: selectUpstreamPricing(
+          prev[model] || {},
+          differences[model] || {},
+          sourceName,
+          ratioType,
+          value,
+        ),
+      }));
     },
     [setResolutions, differences],
   );
@@ -517,50 +453,7 @@ export default function UpstreamRatioSync(props) {
 
   const performSync = useCallback(
     async (currentRatios) => {
-      const finalRatios = {
-        ModelRatio: { ...currentRatios.ModelRatio },
-        CompletionRatio: { ...currentRatios.CompletionRatio },
-        CacheRatio: { ...currentRatios.CacheRatio },
-        CreateCacheRatio: { ...currentRatios.CreateCacheRatio },
-        ImageRatio: { ...currentRatios.ImageRatio },
-        AudioRatio: { ...currentRatios.AudioRatio },
-        AudioCompletionRatio: { ...currentRatios.AudioCompletionRatio },
-        ModelPrice: { ...currentRatios.ModelPrice },
-        'billing_setting.billing_mode': {
-          ...currentRatios['billing_setting.billing_mode'],
-        },
-        'billing_setting.billing_expr': {
-          ...currentRatios['billing_setting.billing_expr'],
-        },
-      };
-
-      Object.entries(resolutions).forEach(([model, ratios]) => {
-        const selectedTypes = Object.keys(ratios);
-        const hasPrice = selectedTypes.includes('model_price');
-        const hasRatio = selectedTypes.some((rt) =>
-          ratioSyncFields.includes(rt),
-        );
-
-        if (hasPrice) {
-          delete finalRatios.ModelRatio[model];
-          delete finalRatios.CompletionRatio[model];
-          delete finalRatios.CacheRatio[model];
-          delete finalRatios.CreateCacheRatio[model];
-          delete finalRatios.ImageRatio[model];
-          delete finalRatios.AudioRatio[model];
-          delete finalRatios.AudioCompletionRatio[model];
-        }
-        if (hasRatio) {
-          delete finalRatios.ModelPrice[model];
-        }
-
-        Object.entries(ratios).forEach(([ratioType, value]) => {
-          const optionKey = optionKeyBySyncField(ratioType);
-          finalRatios[optionKey][model] = numericSyncFields.has(ratioType)
-            ? parseFloat(value)
-            : value;
-        });
-      });
+      const finalRatios = buildSyncedPricingOptions(currentRatios, resolutions);
 
       setLoading(true);
       showInfo(t('正在同步价格，请稍候'));
@@ -805,7 +698,13 @@ export default function UpstreamRatioSync(props) {
       const text = String(upstreamVal);
       const isSelected =
         isPreferredField &&
-        resolutions[record.model]?.[ratioType] === upstreamVal;
+        isUpstreamPricingSelected(
+          resolutions[record.model],
+          record.ratioTypes,
+          upName,
+          ratioType,
+          upstreamVal,
+        );
       const valueNode = isPreferredField ? (
         <Checkbox
           checked={isSelected}
@@ -949,7 +848,15 @@ export default function UpstreamRatioSync(props) {
                 isSelectableUpstreamValue(upstreamVal)
               ) {
                 selectableCount++;
-                if (resolutions[row.model]?.[ratioType] === upstreamVal) {
+                if (
+                  isUpstreamPricingSelected(
+                    resolutions[row.model],
+                    row.ratioTypes,
+                    upName,
+                    ratioType,
+                    upstreamVal,
+                  )
+                ) {
                   selectedCount++;
                 }
               }

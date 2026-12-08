@@ -1,5 +1,7 @@
 # 004-sora-reference-video-double-price
 
+> 历史定制。当前版本使用 [023 视频按秒](023-video-reference-seconds.md)；下文记录旧版本行为。
+
 适配上游基线：`7c28993f6bd9e92616f3f578212577f8b7c40b45`。
 
 ## 1. 背景

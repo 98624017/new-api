@@ -1,0 +1,305 @@
+package controller
+
+import (
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/QuantumNous/new-api/types"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestReferenceVideoBillingUsesPublicPriceAndRefundsRecordedCharge(t *testing.T) {
+	logging := common.LogConsumeEnabled
+	common.LogConsumeEnabled = true
+	t.Cleanup(func() { common.LogConsumeEnabled = logging })
+	db := setupTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}))
+	const initialQuota = 1000000
+	user := model.User{Username: "video_customer", Quota: initialQuota}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "video-billing-test", RemainQuota: initialQuota}
+	require.NoError(t, db.Create(&token).Error)
+	groupConfig := ratio_setting.GroupRatio2JSONString()
+	prices := ratio_setting.ModelPrice2JSONString()
+	billing := config.GlobalConfig.ExportAllConfigs()["billing_setting.billing_mode"]
+	settings := system_setting.GetFetchSetting()
+	protect := settings.EnableSSRFProtection
+	t.Cleanup(func() {
+		settings.EnableSSRFProtection = protect
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(groupConfig))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": billing}))
+	})
+	settings.EnableSSRFProtection = false
+	service.InitHttpClient()
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"custom-video":0.1}`))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{"custom-video":"video_seconds"}`}))
+
+	// ISO BMFF movie header, timescale 1000 and duration 2000 ticks.
+	header := make([]byte, 116)
+	binary.BigEndian.PutUint32(header, 116)
+	copy(header[4:], "moov")
+	binary.BigEndian.PutUint32(header[8:], 108)
+	copy(header[12:], "mvhd")
+	binary.BigEndian.PutUint32(header[28:], 1000)
+	binary.BigEndian.PutUint32(header[32:], 2000)
+	var creates atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ref.mp4" {
+			_, _ = w.Write(header)
+			return
+		}
+		creates.Add(1)
+		var body map[string]any
+		assert.NoError(t, common.DecodeJson(r.Body, &body))
+		assert.Equal(t, "provider-model", body["model"])
+		assert.Equal(t, float64(3), body["duration"])
+		_, _ = io.WriteString(w, `{"id":"video-result","status":"queued"}`)
+	}))
+	t.Cleanup(upstream.Close)
+	channel := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "local-video", Key: "test"}
+	require.NoError(t, db.Create(&channel).Error)
+	submit := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(fmt.Sprintf(
+			`{"model":"custom-video","prompt":"p","duration":3,"reference_videos":[%q]}`, upstream.URL+"/ref.mp4")))
+		c.Request.Header.Set("Content-Type", "application/json")
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "custom-video")
+		common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
+		common.SetContextKey(c, constant.ContextKeyTokenId, token.Id)
+		common.SetContextKey(c, constant.ContextKeyTokenKey, token.Key)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only"})
+		common.SetContextKey(c, constant.ContextKeyChannelType, channel.Type)
+		common.SetContextKey(c, constant.ContextKeyChannelId, channel.Id)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+		c.Set("model_mapping", `{"custom-video":"provider-model"}`)
+		RelayTask(c)
+		return rec
+	}
+	rec := submit()
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var task model.Task
+	require.NoError(t, db.First(&task).Error)
+	want := common.QuotaFromFloat(0.1 * common.QuotaPerUnit * 5)
+	require.Equal(t, want, task.Quota)
+	require.NotNil(t, task.PrivateData.BillingContext)
+	seconds := task.PrivateData.BillingContext.VideoSeconds
+	require.NotNil(t, seconds)
+	assert.Equal(t, 3, seconds.Generation)
+	assert.Equal(t, 2, seconds.Reference)
+	require.NoError(t, db.First(&user, user.Id).Error)
+	assert.Equal(t, initialQuota-want, user.Quota)
+	require.NoError(t, db.First(&token, token.Id).Error)
+	assert.Equal(t, initialQuota-want, token.RemainQuota)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": "{}"}))
+	service.RefundTaskQuota(t.Context(), &task, "failed")
+	for _, logType := range []int{model.LogTypeConsume, model.LogTypeRefund} {
+		var entry model.Log
+		require.NoError(t, db.Where("type = ? AND user_id = ?", logType, user.Id).First(&entry).Error)
+		var other struct {
+			VideoSeconds relaycommon.VideoSeconds `json:"video_seconds"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(entry.Other, &other))
+		assert.Equal(t, []relaycommon.ReferenceVideoProbe{
+			{Method: relaycommon.ReferenceVideoHeaderProbe, DurationSeconds: 2},
+		}, other.VideoSeconds.ReferenceProbes)
+		assert.NotContains(t, entry.Other, upstream.URL)
+	}
+	require.NoError(t, db.First(&user, user.Id).Error)
+	assert.Equal(t, initialQuota, user.Quota)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{"custom-video":"video_seconds"}`}))
+	require.NoError(t, db.Model(&user).Update("quota", want-1).Error)
+	rec = submit()
+	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.EqualValues(t, 1, creates.Load())
+}
+
+func TestReferenceVideoRetryReservesBeforeUpstream(t *testing.T) {
+	groups := ratio_setting.GroupRatio2JSONString()
+	prices := ratio_setting.ModelPrice2JSONString()
+	modes := config.GlobalConfig.ExportAllConfigs()["billing_setting.billing_mode"]
+	freePreConsume := operation_setting.GetQuotaSetting().EnableFreeModelPreConsume
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(groups))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": modes}))
+		operation_setting.GetQuotaSetting().EnableFreeModelPreConsume = freePreConsume
+	})
+	operation_setting.GetQuotaSetting().EnableFreeModelPreConsume = false
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"cheap":1,"premium":2,"free":0}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"retry-video":0.0001}`))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{"retry-video":"video_seconds"}`}))
+	service.InitHttpClient()
+
+	const unit = 50 // one generated second at $0.0001
+	for _, tc := range []struct {
+		name, first, next   string
+		wallet, token, want int
+		reject              bool
+	}{
+		{"higher group", "cheap", "premium", 100, 100, 2 * unit, false},
+		{"wallet short", "cheap", "premium", 99, 100, unit, true},
+		{"token short", "cheap", "premium", 100, 99, unit, true},
+		{"free to paid", "free", "cheap", 100, 100, unit, false},
+		{"paid to free", "premium", "free", 100, 100, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTokenControllerTestDB(t)
+			require.NoError(t, db.AutoMigrate(&model.User{}))
+			user := model.User{Username: "retry-customer", Quota: tc.wallet}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: "retry-test", RemainQuota: tc.token}
+			require.NoError(t, db.Create(&token).Error)
+			var creates atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if creates.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = io.WriteString(w, `{"id":"retried","status":"queued"}`)
+			}))
+			t.Cleanup(upstream.Close)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"model":"retry-video","prompt":"p","duration":1}`))
+			c.Request.Header.Set("Content-Type", "application/json")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "retry-video")
+			common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
+			common.SetContextKey(c, constant.ContextKeyTokenId, token.Id)
+			common.SetContextKey(c, constant.ContextKeyTokenKey, token.Key)
+			common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only", QuotaWarningThreshold: -1})
+			info, err := relaycommon.GenRelayInfo(c, types.RelayFormatTask, nil, nil)
+			require.NoError(t, err)
+			common.SetContextKey(c, constant.ContextKeyAutoGroup, tc.first)
+			_, taskErr := relay.RelayTaskSubmit(c, info)
+			require.NotNil(t, taskErr)
+			require.Equal(t, http.StatusServiceUnavailable, taskErr.StatusCode, taskErr.Message)
+			common.SetContextKey(c, constant.ContextKeyAutoGroup, tc.next)
+			result, taskErr := relay.RelayTaskSubmit(c, info)
+			if tc.reject {
+				require.NotNil(t, taskErr)
+				require.Equal(t, http.StatusForbidden, taskErr.StatusCode)
+				assert.True(t, taskErr.LocalError)
+				assert.EqualValues(t, 1, creates.Load())
+			} else {
+				require.Nil(t, taskErr)
+				assert.EqualValues(t, 2, creates.Load())
+				require.Equal(t, tc.want, result.Quota)
+				if tc.next != "free" {
+					// The full charge must already be present before settlement.
+					require.NoError(t, db.First(&user, user.Id).Error)
+					assert.Equal(t, tc.wallet-tc.want, user.Quota)
+				}
+				require.NoError(t, service.SettleBilling(c, info, result.Quota))
+			}
+			require.NoError(t, db.First(&user, user.Id).Error)
+			assert.Equal(t, tc.wallet-tc.want, user.Quota)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, tc.token-tc.want, token.RemainQuota)
+			if tc.reject {
+				info.Billing.Refund(c)
+				require.EventuallyWithT(t, func(check *assert.CollectT) {
+					var restoredWallet model.User
+					var restoredToken model.Token
+					require.NoError(check, db.First(&restoredWallet, user.Id).Error)
+					require.NoError(check, db.First(&restoredToken, token.Id).Error)
+					assert.Equal(check, tc.wallet, restoredWallet.Quota)
+					assert.Equal(check, tc.token, restoredToken.RemainQuota)
+				}, 2*time.Second, 10*time.Millisecond)
+			}
+		})
+	}
+}
+
+func TestReferenceVideoFailedTaskSettlementRefundsOnlyCollectedQuota(t *testing.T) {
+	oldRestore, oldLog := common.TaskRefundRestoreTokenQuota, common.LogConsumeEnabled
+	common.TaskRefundRestoreTokenQuota, common.LogConsumeEnabled = true, true
+	t.Cleanup(func() { common.TaskRefundRestoreTokenQuota, common.LogConsumeEnabled = oldRestore, oldLog })
+	for _, tc := range []struct {
+		name                string
+		subscription, token int
+		retryRejected       bool
+	}{
+		{"subscription cannot cover settlement", 49, 100, false},
+		{"token cannot cover settlement", 100, 49, false},
+		{"subscription cannot cover retry", 49, 100, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTokenControllerTestDB(t)
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.Channel{}, &model.Log{}, &model.Task{}))
+			user := model.User{Username: "settlement-customer"}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: "settlement-test", RemainQuota: tc.token}
+			require.NoError(t, db.Create(&token).Error)
+			plan := model.SubscriptionPlan{Title: "video plan"}
+			require.NoError(t, db.Create(&plan).Error)
+			sub := model.UserSubscription{UserId: user.Id, PlanId: plan.Id, Status: "active", EndTime: time.Now().Add(time.Hour).Unix(), AmountTotal: int64(tc.subscription)}
+			require.NoError(t, db.Create(&sub).Error)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+			info := &relaycommon.RelayInfo{
+				UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ForcePreConsume: true, RequestId: "submit",
+				OriginModelName: "video", UserSetting: dto.UserSetting{BillingPreference: "subscription_only"},
+				TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "task-recorded"}, ChannelMeta: &relaycommon.ChannelMeta{},
+			}
+			const held = 40
+			require.Nil(t, service.PreConsumeBilling(c, 30, info))
+			require.Nil(t, service.PreConsumeBilling(c, held, info))
+			if tc.retryRejected {
+				err := service.PreConsumeBilling(c, 50, info)
+				require.NotNil(t, err)
+				assert.Equal(t, http.StatusForbidden, err.StatusCode)
+				info.Billing.Refund(c)
+				require.EventuallyWithT(t, func(check *assert.CollectT) {
+					var restoredSub model.UserSubscription
+					var restoredToken model.Token
+					require.NoError(check, db.First(&restoredSub, sub.Id).Error)
+					require.NoError(check, db.First(&restoredToken, token.Id).Error)
+					assert.Zero(check, restoredSub.AmountUsed)
+					assert.Equal(check, tc.token, restoredToken.RemainQuota)
+				}, 2*time.Second, 10*time.Millisecond)
+				return
+			}
+			recordSubmittedTask(c, info, &relay.TaskSubmitResult{Quota: 50, UpstreamTaskID: "accepted", TaskData: []byte(`{}`)})
+			var task model.Task
+			require.NoError(t, db.First(&task).Error)
+			assert.Equal(t, held, task.Quota)
+			var consumption model.Log
+			require.NoError(t, db.Where("type = ?", model.LogTypeConsume).First(&consumption).Error)
+			assert.Equal(t, held, consumption.Quota)
+			require.NoError(t, db.First(&sub, sub.Id).Error)
+			assert.EqualValues(t, held, sub.AmountUsed)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, tc.token-held, token.RemainQuota)
+			service.RefundTaskQuota(t.Context(), &task, "render failed")
+			require.NoError(t, db.First(&sub, sub.Id).Error)
+			assert.Zero(t, sub.AmountUsed)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, tc.token, token.RemainQuota)
+		})
+	}
+}

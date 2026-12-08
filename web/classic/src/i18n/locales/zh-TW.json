@@ -1,5 +1,14 @@
 {
   "translation": {
+    "Full download fallback succeeded ({{seconds}} s)": "完整下載後讀取成功（{{seconds}} 秒）",
+    "Header probe succeeded ({{seconds}} s)": "檔頭探測成功（{{seconds}} 秒）",
+    "Reference video #{{index}}": "參考影片 #{{index}}",
+    "Reused result from #{{index}}": "沿用第 {{index}} 段的結果",
+    "生成 {{generation}} 秒 + 参考 {{reference}} 秒 = 计费 {{total}} 秒": "生成 {{generation}} 秒 + 參考 {{reference}} 秒 = 計費 {{total}} 秒",
+    "生成 3 秒，参考片段分别向上取整（1.2 秒 → 2 秒，2.2 秒 → 3 秒），共 8 秒。按每秒 ${{price}} 计，费用为 ${{total}}。": "生成 3 秒，參考片段分別無條件進位（1.2 秒 → 2 秒，2.2 秒 → 3 秒），共 8 秒。每秒 ${{price}}，費用為 ${{total}}。",
+    "按生成＋参考时长计费": "按生成＋參考時長計費",
+    "请输入每秒价格": "請輸入每秒價格。",
+    "生成秒数加上每段参考视频向上取整后的秒数。": "生成秒數加上每段參考影片無條件進位後的秒數。",
     " + Web搜索 {{count}}次 / 1K 次 * {{symbol}}{{price}} * {{ratioType}} {{ratio}}_other": " + Web搜尋 {{count}}次 / 1K 次 * {{symbol}}{{price}} * {{ratioType}} {{ratio}}",
     " + 图片生成调用 {{symbol}}{{price}} / 1次 * {{ratioType}} {{ratio}}": " + 圖片生成調用 {{symbol}}{{price}} / 1次 * {{ratioType}} {{ratio}}",
     " + 文件搜索 {{count}}次 / 1K 次 * {{symbol}}{{price}} * {{ratioType}} {{ratio}}_other": " + 檔案搜尋 {{count}}次 / 1K 次 * {{symbol}}{{price}} * {{ratioType}} {{ratio}}",

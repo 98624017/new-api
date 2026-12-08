@@ -105,47 +105,31 @@ apiRouter.POST("/token/redeem", middleware.TokenAuthAttemptRateLimit(), middlewa
 
 - Every channel-specific request-body format needs an explicit channel guard before reading format-only fields.
 - If a field can trigger extra billing, the same channel path must also forward or otherwise consume that field.
-- Environment-gated billing rules must use explicit model allowlists and must be reloaded after environment initialization.
+- Video seconds pricing is enabled by exact public model ID in `billing_setting.billing_mode`. Only an adaptor that forwards the supported inputs and effective generation duration can provide `PrepareVideoSecondBilling`.
+- Meter and forward the same normalized HS content items. Check both duration aliases before either can be used as a multiplier.
 
 #### 4. Validation & Error Matrix
 
-- Allowlisted model + forwarded reference-video field -> return the configured `OtherRatios` entry.
-- Allowlisted model + field that belongs to another channel's request format -> do not charge from that field.
-- Non-allowlisted model + reference-video field -> preserve baseline billing behavior.
-- Legacy request format with existing video metadata -> preserve legacy video-input billing behavior.
+- Unreadable reference video, invalid duration, or incompatible media fields: reject before dispatch.
+- No references: bill generated seconds. Unconfigured models use their existing pricing.
+- An incompatible adaptor or per-call override on a metered model returns `invalid_video_pricing`.
 
 #### 5. Good/Base/Bad Cases
 
-- Good: the adaptor path that actually forwards OpenAI Videos top-level `input_video` / `files` fields also owns the billing detector for those fields.
-- Base: a legacy provider-specific adaptor keeps its legacy request conversion and legacy video-input ratio behavior.
-- Bad: a shared `EstimateBilling` checks OpenAI Videos top-level fields without confirming the current channel actually forwards those fields.
+- Good: meter `reference_videos[]` or video items in `content[]` and forward the original references.
+- Base: record generated and reference seconds on the task snapshot. Reuse the measurement across channel retries.
+- On a retry, keep the public unit price and reserve any increase in the new group's quote before dispatch. If settlement fails, persist the amount actually collected in both the task and the consume log.
+- Bad: infer the pricing policy from a provider name or model prefix.
 
 #### 6. Tests Required
 
-- Positive unit test for allowlisted model + channel-supported reference-video field.
-- Negative unit test for non-video reference fields.
-- Negative unit test for non-allowlisted models.
-- Regression test proving another channel handled by the same adaptor is not charged for fields it does not forward.
-- Request-body conversion test proving the charged fields are present in the upstream request for that channel.
+- Verify input clips of 1.2 and 2.2 seconds plus 3 generated seconds cost 8 seconds for either input shape.
+- Verify the forwarded duration is 3, images and audio contribute zero, unavailable media fails before dispatch, and the public-model setting survives channel mapping.
+- Verify a failed higher-price retry never creates another upstream task and that a failed settlement refunds precisely the recorded debit.
 
 #### 7. Wrong vs Correct
 
-##### Wrong
-
-```go
-if IsAllowlisted(modelName) && hasTopLevelReferenceVideo(c) {
-	return map[string]float64{"video_input": 2}
-}
-```
-
-##### Correct
-
-```go
-hasReferenceVideo := adaptor.usesOpenAIVideosRequest() && hasTopLevelReferenceVideo(c)
-if IsAllowlisted(modelName) && hasReferenceVideo {
-	return map[string]float64{"video_input": 2}
-}
-```
+Wrong: `ceil(sum(referenceDurations))`. Correct: `sum(ceil(duration) for each reference)`.
 
 ---
 
@@ -312,7 +296,7 @@ if (validPage !== page) {
 - Applying `patches/001-*.patch` through `patches/012-*.patch` to `PATCH_BASE_REF` must reproduce every patch-owned path byte for byte from the integration tree.
 - Patch application alone is not success. The replay tree must install locked Bun dependencies, test shared frontend state, build both frontends, compile Go, and run customization regressions.
 - `web/classic` must explicitly pin `date-fns@2.30.0` and `date-fns-tz@1.3.8` while `web/default` uses its newer dependency line. Do not rely on Bun workspace hoisting to select a compatible transitive version.
-- Both frontend builds may run in parallel, but `go build ./...` must wait for both because Go `embed` consumes both output trees.
+- Build `web/default` and `web/classic` in sequence to limit peak memory. Run `go build ./...` after both builds succeed because Go `embed` consumes both output trees.
 - Parallel Go regression groups must not execute the same package in two processes.
 - Default frontend cache cleanup must preserve `FRONTEND_LOCK_STORAGE_KEY`; default and classic share one unlock record across frontend switches.
 
@@ -322,7 +306,7 @@ if (validPage !== page) {
 - Patch applies but a new source file is absent from the patch -> final-tree comparison or build must fail.
 - Classic resolves `date-fns-tz@1.3.8` against `date-fns@4` -> classic build must fail; restore the explicit classic pin and lockfile.
 - Either frontend `dist` is missing -> Go build is invalid and must not start.
-- A frontend build or any parallel regression exits non-zero -> wait for all started jobs, then fail the gate.
+- A frontend build exits non-zero -> stop before the next build. A parallel Go regression exits non-zero -> collect all started jobs, then fail the gate.
 - Default cache initialization deletes the shared lock key -> the cache regression must fail because switching frontends would require an unexpected second unlock.
 
 #### 5. Good/Base/Bad Cases
@@ -333,7 +317,7 @@ if (validPage !== page) {
 
 #### 6. Tests Required
 
-- Run `make verify-patches` under an outer 120-second timeout.
+- Run `timeout 120s make verify-patches` without another replay competing for build resources to check the full-gate time budget.
 - Assert all numbered patches apply in order and replay-owned paths equal the integration tree.
 - Run `web/shared/frontend-lock.test.ts`, `web/default/src/lib/frontend-cache.test.ts`, `web/classic/src/services/channel.test.js`, and `common/totp_test.go`; assert the shared unlock survives default cache initialization, Classic uses the dedicated channel-status endpoint, and backup-code generation retains its quantity, visible format, and batch-uniqueness contract.
 - Build `web/default` and `web/classic`, then run `go build ./...`.

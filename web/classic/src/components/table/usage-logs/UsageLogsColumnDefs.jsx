@@ -33,6 +33,7 @@ import {
   getLogOther,
   renderModelTag,
   renderModelPriceSimple,
+  getVideoBillingLines,
   renderTieredModelPriceSimple,
 } from '../../../helpers';
 import { IconHelpCircle } from '@douyinfe/semi-icons';
@@ -462,6 +463,11 @@ function getUsageLogDetailSummary(record, text, billingDisplayMode, t) {
   }
 
   const summaryOpts = { ...other, displayMode: billingDisplayMode, outputMode: 'segments' };
+
+  const videoBilling = getVideoBillingLines(other);
+  if (videoBilling) {
+    return { segments: videoBilling.map((line) => ({ text: line })) };
+  }
 
   if (other?.billing_mode === 'tiered_expr') {
     return { segments: renderTieredModelPriceSimple(summaryOpts) };

@@ -45,6 +45,7 @@ import type { UsageLog } from '../../data/schema'
 import {
   formatModelName,
   getTieredBillingSummary,
+  getVideoCharge,
   hasAnyCacheTokens,
   parseLogOther,
   isViolationFeeLog,
@@ -164,9 +165,14 @@ function buildTypeDetailSegments(
     const text = prices.join(' / ')
     return showUnit ? `${text}/M` : text
   }
+  const video = getVideoCharge(other)
   const isTieredExpr = other.billing_mode === 'tiered_expr'
   const tieredSummary = getTieredBillingSummary(other)
-  if (isTieredExpr) {
+  if (video) {
+    segments.push({
+      text: `${t('Video seconds')} · ${formatPriceCompact(video.price)}/${t('s')} × ${video.total} ${t('s')}`,
+    })
+  } else if (isTieredExpr) {
     if (tieredSummary) {
       const baseEntries = tieredSummary.priceEntries
         .filter((entry) => ['inputPrice', 'outputPrice'].includes(entry.field))

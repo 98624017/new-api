@@ -163,6 +163,21 @@ func TestTaskDurationBounds(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "numeric seconds is bounded alongside duration",
+			body:    `{"model":"sora-2","prompt":"p","duration":4,"seconds":3601}`,
+			wantErr: true,
+		},
+		{
+			name:    "duration is bounded alongside seconds",
+			body:    `{"model":"sora-2","prompt":"p","duration":3601,"seconds":"4"}`,
+			wantErr: true,
+		},
+		{
+			name:    "unrepresentable duration cannot fall back to seconds",
+			body:    `{"model":"sora-2","prompt":"p","duration":"999999999999999999999","seconds":4}`,
+			wantErr: true,
+		},
+		{
 			name: "normal duration is accepted",
 			body: `{"model":"sora-2","prompt":"a cat","seconds":"8"}`,
 		},

@@ -278,6 +278,8 @@ go test ./service -run 'Test(TaskError.*MasksBillingAmounts|ResetStatusCode)' -c
 
 ## 004-sora-reference-video-double-price.patch
 
+> 此步骤用于重放历史差异。当前计费配置见 [023 文档](../docs/customizations/023-video-reference-seconds.md)。
+
 **功能**：Sora 兼容 `/v1/videos` 请求中，白名单模型携带参考视频时默认按旧双倍计价；开启环境变量后按“生成时长 + 参考视频总时长”精确计价。
 
 **背景**：部分视频生成模型在请求体 `content` 中携带 `video_url` 参考视频时，上游成本不同于普通文生视频请求。为兼顾稳定性和新计费规则，本补丁默认保持旧的 `video_input: 2` 计费；设置 `SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED=true` 后，才会检测参考视频时长并按精确规则计费。
@@ -437,6 +439,8 @@ make verify-patches
 ---
 
 ## 007-seedance-reference-video-double-price.patch
+
+> 此步骤用于重放历史差异。当前计费配置见 [023 文档](../docs/customizations/023-video-reference-seconds.md)。
 
 **功能**：通过 Sora/OpenAI 视频任务路径接入的 Seedance 模型，白名单模型携带参考视频时按双倍计费。
 
@@ -799,6 +803,10 @@ OpenAI 图片生成请求在关闭请求体透传时也支持显式 `aspect_rati
 ## 022-classic-dashboard-vrender.patch
 
 修复 Classic 控制台数据看板的图表初始化异常。按补丁恢复 `web/classic/rsbuild.config.ts` 的依赖解析别名，确保图表与主题共用同一份 VChart 和 VRender。详见 [022 文档](../docs/customizations/022-classic-dashboard-vrender.md)。
+
+## 023-video-reference-seconds.patch
+
+在 004、007 等历史补丁后重放本补丁，移除旧运行时计费策略并恢复按公开模型设置的按秒计费。涉及异步视频提交、模型设置、定价展示与回归用例。详见 [023 文档](../docs/customizations/023-video-reference-seconds.md)。
 
 ## 补丁维护规范
 

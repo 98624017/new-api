@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -672,7 +673,30 @@ func (info *RelayInfo) HasSendResponse() bool {
 	return info.FirstResponseTime.After(info.StartTime)
 }
 
+type ReferenceVideoProbeMethod string
+
+const (
+	ReferenceVideoHeaderProbe  ReferenceVideoProbeMethod = "header_probe"
+	ReferenceVideoFullDownload ReferenceVideoProbeMethod = "full_download"
+)
+
+type ReferenceVideoProbe struct {
+	Method          ReferenceVideoProbeMethod `json:"method"`
+	DurationSeconds float64                   `json:"duration_seconds"`
+	ReusedFrom      int                       `json:"reused_from,omitempty"` // 1-based index of the first matching reference
+}
+
+// VideoSeconds records the billable time measured once for a video submission.
+type VideoSeconds struct {
+	Generation      int                   `json:"generation_seconds"`
+	Reference       int                   `json:"reference_seconds"`
+	ReferenceProbes []ReferenceVideoProbe `json:"reference_probes,omitempty"`
+}
+
+func (s VideoSeconds) Total() int { return s.Generation + s.Reference }
+
 type TaskRelayInfo struct {
+	VideoSeconds *VideoSeconds
 	Action       string
 	OriginTaskID string
 	// PublicTaskID 是提交时预生成的 task_xxxx 格式公开 ID，
@@ -715,6 +739,7 @@ func (t *TaskSubmitReq) UnmarshalJSON(data []byte) error {
 	aux := &struct {
 		Metadata json.RawMessage `json:"metadata,omitempty"`
 		Duration json.RawMessage `json:"duration,omitempty"`
+		Seconds  json.RawMessage `json:"seconds,omitempty"`
 		*Alias
 	}{
 		Alias: (*Alias)(t),
@@ -724,16 +749,39 @@ func (t *TaskSubmitReq) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
+	for _, item := range t.Content {
+		if rawType, ok := item["type"].(string); ok {
+			// HS 的 JavaScript trim 也会移除首尾的 BOM。
+			item["type"] = strings.TrimFunc(rawType, func(r rune) bool { return unicode.IsSpace(r) || r == '\ufeff' })
+		}
+	}
+
+	if len(aux.Seconds) > 0 {
+		if err := common.Unmarshal(aux.Seconds, &t.Seconds); err != nil {
+			var n int
+			if err := common.Unmarshal(aux.Seconds, &n); err != nil {
+				return fmt.Errorf("seconds: %w", errInvalidTaskDuration)
+			}
+			t.Seconds = strconv.Itoa(n)
+		}
+		t.Seconds = strings.TrimSpace(t.Seconds)
+	}
+
 	if len(aux.Duration) > 0 {
 		var durationInt int
 		if err := common.Unmarshal(aux.Duration, &durationInt); err == nil {
 			t.Duration = durationInt
 		} else {
 			var durationStr string
-			if err := common.Unmarshal(aux.Duration, &durationStr); err == nil && durationStr != "" {
-				if v, err := strconv.Atoi(durationStr); err == nil {
-					t.Duration = v
+			if err := common.Unmarshal(aux.Duration, &durationStr); err != nil {
+				return fmt.Errorf("duration: %w", errInvalidTaskDuration)
+			}
+			if durationStr = strings.TrimSpace(durationStr); durationStr != "" {
+				v, err := strconv.Atoi(durationStr)
+				if err != nil {
+					return fmt.Errorf("duration: %w", errInvalidTaskDuration)
 				}
+				t.Duration = v
 			}
 		}
 	}

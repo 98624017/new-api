@@ -81,6 +81,7 @@ const ratioToPrice = (ratio?: string, denominator?: string) => {
 }
 
 export const getModeLabel = (mode?: string) => {
+  if (mode === 'video_seconds') return 'Video seconds'
   if (mode === 'per-request') return 'Per-request'
   if (mode === 'tiered_expr') return 'Expression'
   return 'Per-token'
@@ -89,7 +90,7 @@ export const getModeLabel = (mode?: string) => {
 export const getModeVariant = (
   mode?: string
 ): 'warning' | 'info' | 'success' => {
-  if (mode === 'per-request') return 'warning'
+  if (mode === 'per-request' || mode === 'video_seconds') return 'warning'
   if (mode === 'tiered_expr') return 'info'
   return 'success'
 }
@@ -112,8 +113,10 @@ export const getPriceSummary = (
   if (row.billingMode === 'tiered_expr') {
     return getExpressionSummary(row, t)
   }
-  if (row.billingMode === 'per-request') {
-    return row.price ? `$${row.price} / ${t('request')}` : t('Unset price')
+  if (row.billingMode === 'video_seconds' || row.billingMode === 'per-request') {
+    if (!row.price) return t('Unset price')
+    const unit = row.billingMode === 'video_seconds' ? t('s') : t('request')
+    return `$${row.price} / ${unit}`
   }
 
   const inputPrice = ratioToPrice(row.ratio)
@@ -141,6 +144,11 @@ export const getPriceDetail = (
     return row.requestRuleExpr
       ? t('Includes request rules')
       : t('Expression based')
+  }
+  if (row.billingMode === 'video_seconds') {
+    return t(
+      'Generated seconds plus each reference clip rounded up to a whole second.'
+    )
   }
   if (row.billingMode === 'per-request') {
     return t('Fixed request price')
@@ -229,7 +237,7 @@ export const buildModelSnapshots = ({
     ...Object.keys(billingExprMap),
   ])
 
-  return Array.from(modelNames).map((name) => {
+  return [...modelNames].map((name) => {
     const price = priceMap[name]?.toString() || ''
     const ratio = ratioMap[name]?.toString() || ''
     const cache = cacheMap[name]?.toString() || ''
@@ -239,6 +247,7 @@ export const buildModelSnapshots = ({
     const audio = audioMap[name]?.toString() || ''
     const audioCompletion = audioCompletionMap[name]?.toString() || ''
 
+    const baseMode = price !== '' ? 'per-request' : 'per-token'
     const modeForModel = billingModeMap[name]
     if (modeForModel === 'tiered_expr') {
       const fullExpr = billingExprMap[name] || ''
@@ -271,7 +280,7 @@ export const buildModelSnapshots = ({
       imageRatio: image,
       audioRatio: audio,
       audioCompletionRatio: audioCompletion,
-      billingMode: price !== '' ? 'per-request' : 'per-token',
+      billingMode: modeForModel === 'video_seconds' ? modeForModel : baseMode,
       hasConflict:
         price !== '' &&
         (ratio !== '' ||

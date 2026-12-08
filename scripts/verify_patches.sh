@@ -149,25 +149,23 @@ wait_for_checks() {
 
 command -v bun >/dev/null 2>&1 || fail "未找到 bun，无法验证双前端补丁"
 run_replay_check "安装 patch 重放树的前端依赖" bun install --cwd web --frozen-lockfile
-run_replay_check "验证 006/010/011 前端定制逻辑" bun test \
+run_replay_check "验证 006/010/011/023 前端定制逻辑" bun test \
   web/shared/frontend-lock.test.ts \
+  web/shared/model-pricing-sync.test.ts \
+  web/default/src/features/system-settings/models/model-pricing-core.test.ts \
+  web/default/src/features/pricing/lib/video-billing.test.ts \
   web/default/src/lib/frontend-cache.test.ts \
   web/default/src/features/usage-logs/lib/task-details.test.ts \
   web/classic/src/hooks/channels/channelPagination.test.js \
   web/classic/src/services/channel.test.js
 
-build_pids=()
-run_replay_check "编译 default 前端" bun run --cwd web/default build:check &
-build_pids+=("$!")
-run_replay_check "编译 classic 前端" bun run --cwd web/classic build &
-build_pids+=("$!")
-wait_for_checks "双前端构建失败" "${build_pids[@]}"
-
+run_replay_check "编译 default 前端" bun run --cwd web/default build:check
+run_replay_check "编译 classic 前端" bun run --cwd web/classic build
 run_replay_check "编译 patch 重放后的 Go 项目" go build ./...
 
 test_pids=()
-run_replay_check "验证 001/008/020/021 API Key 自助、任务接口与日志" \
-  go test ./controller -run '(TokenRedeem|GetUserTokenTask|GetLogByKey|DeleteUserTokenAsset|ReferenceVideo|Seedance|Asset|Unknown|MissingVideoStatus|MissingStatus|StoredResultURL|ManageUserQuotaAdditionInPersonalLogs|AdminLogsDisplayCurrentRootUsername)' -count=1 &
+run_replay_check "验证 001/008/020/021/023 API Key 自助、任务计费、设置与日志" \
+  go test ./controller -run '(TokenRedeem|GetUserTokenTask|GetLogByKey|DeleteUserTokenAsset|ReferenceVideo|FailedTaskSettlement|VideoPricingSettings|VideoSecondsRequiresExactPublicPrice|SyncReportsVideoUnitChanges|Seedance|Asset|Unknown|MissingVideoStatus|MissingStatus|StoredResultURL|ManageUserQuotaAdditionInPersonalLogs|AdminLogsDisplayCurrentRootUsername)' -count=1 &
 test_pids+=("$!")
 run_replay_check "验证 002/003/012/016 退款、金额脱敏、备用码、响应头超时与 Ali 轮询" \
   go test ./common ./service ./types ./relay/channel/ali -run '(RefundTaskQuota|CASGuarded|UpdateVideoTasks_FailureRefund|MaskBillingAmounts|MasksBillingAmounts|GenerateBackupCodes|RelayResponseHeaderTimeout|AsyncImagePolling)' -count=1 &
@@ -175,8 +173,8 @@ test_pids+=("$!")
 run_replay_check "验证 004/007/008/009 Sora 与 Seedance 定制" \
   go test ./relay/channel/task/sora -run '(ReferenceVideo|Seedance|Asset|Unknown|MissingVideoStatus|MissingStatus|StoredResultURL)' -count=1 &
 test_pids+=("$!")
-run_replay_check "验证 005 multipart 与 015 参数覆盖审计预览" \
-  go test ./relay/common -run '^(TestValidateBasicTaskRequest_MultipartWithMetadata|TestParamOverrideAudit.*)$' -count=1 &
+run_replay_check "验证 005 multipart、015 参数覆盖审计预览与 023 时长上限" \
+  go test ./relay/common -run '^(TestValidateBasicTaskRequest_MultipartWithMetadata|TestParamOverrideAudit.*|TestTaskDurationBounds)$' -count=1 &
 test_pids+=("$!")
 run_replay_check "验证 006 双前端配置注入" \
   go test . -run '^TestInjectFrontendLockPassword' -count=1 &

@@ -1,9 +1,11 @@
 package ratio_setting
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 )
@@ -352,19 +354,38 @@ func ModelPrice2JSONString() string {
 	return modelPriceMap.MarshalJSONString()
 }
 
+func ValidateModelPrices(raw string) error {
+	var prices map[string]*float64
+	if err := common.UnmarshalJsonStr(raw, &prices); err != nil || prices == nil {
+		return fmt.Errorf("ModelPrice must be a JSON object mapping model IDs to prices")
+	}
+	for model, price := range prices {
+		if strings.TrimSpace(model) == "" || price == nil || *price < 0 {
+			return fmt.Errorf("ModelPrice requires a model ID and a non-negative price for %q", model)
+		}
+	}
+	return nil
+}
+
 func UpdateModelPriceByJSONString(jsonStr string) error {
+	if err := ValidateModelPrices(jsonStr); err != nil {
+		return err
+	}
 	return types.LoadFromJsonStringWithCallback(modelPriceMap, jsonStr, InvalidateExposedDataCache)
 }
 
 // GetModelPrice 返回模型的价格，如果模型不存在则返回-1，false
 func GetModelPrice(name string, printErr bool) (float64, bool) {
-	name = FormatMatchingModelName(name)
+	videoSeconds := billing_setting.GetBillingMode(name) == billing_setting.BillingModeVideoSeconds
+	if !videoSeconds {
+		name = FormatMatchingModelName(name)
+	}
 
 	if price, ok := modelPriceMap.Get(name); ok {
 		return price, true
 	}
 
-	if strings.HasSuffix(name, CompactModelSuffix) {
+	if !videoSeconds && strings.HasSuffix(name, CompactModelSuffix) {
 		price, ok := modelPriceMap.Get(CompactWildcardModelKey)
 		if !ok {
 			if printErr {

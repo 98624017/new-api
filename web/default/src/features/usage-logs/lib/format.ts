@@ -28,6 +28,7 @@ import type { UsageLog } from '../data/schema'
 import type { LogOtherData } from '../types'
 
 export { normalizeTierLabel }
+export { getVideoCharge, getVideoProbeRows } from '../../../../../shared/video-billing'
 
 const PARAM_OVERRIDE_ACTION_MAP: Record<string, string> = {
   set: 'Set',

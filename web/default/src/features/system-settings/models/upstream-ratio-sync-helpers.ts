@@ -16,6 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import {
+  preferredUpstreamField,
+  removeUpstreamPricing,
+  selectUpstreamPricing,
+} from '../../../../../shared/model-pricing-sync'
 import type { RatioType } from '../types'
 import {
   MODELS_DEV_PRESET_ID,
@@ -75,11 +80,6 @@ export const SYNC_FIELD_ORDER: RatioType[] = [
   'billing_expr',
 ]
 
-export const NUMERIC_SYNC_FIELDS = new Set<string>([
-  ...RATIO_SYNC_FIELDS,
-  'model_price',
-])
-
 export function getSyncFieldLabel(
   ratioType: string,
   t: (key: string) => string
@@ -107,16 +107,7 @@ export function getPreferredSyncField(
   ratioType: RatioType,
   sourceName: string
 ): RatioType {
-  const exprValue = ratioTypes.billing_expr?.upstreams?.[sourceName]
-  if (
-    ratioType !== 'billing_expr' &&
-    exprValue !== null &&
-    exprValue !== undefined &&
-    exprValue !== 'same'
-  ) {
-    return 'billing_expr'
-  }
-  return ratioType
+  return preferredUpstreamField(ratioTypes, ratioType, sourceName)
 }
 
 export function getVisibleRatioTypesForSource(
@@ -179,102 +170,12 @@ export function getUpstreamDisplayName(sourceName: string): string {
   return sourceName
 }
 
-export function isSelectedResolutionValue(
-  resolutions: ResolutionsMap,
-  model: string,
-  ratioType: RatioType,
-  upstreamValue: number | string | 'same' | null | undefined
-): boolean {
-  if (!isSelectableUpstreamValue(upstreamValue)) return false
-
-  const selectedValue = resolutions[model]?.[ratioType]
-  if (selectedValue === undefined) return false
-
-  if (NUMERIC_SYNC_FIELDS.has(ratioType)) {
-    const selectedNumber = Number(selectedValue)
-    const upstreamNumber = Number(upstreamValue)
-    return (
-      Number.isFinite(selectedNumber) &&
-      Number.isFinite(upstreamNumber) &&
-      selectedNumber === upstreamNumber
-    )
-  }
-
-  return selectedValue === upstreamValue
-}
-
 export function deleteResolutionField(
   resolutions: ResolutionsMap,
   model: string,
   ratioType: RatioType
 ): ResolutionsMap {
   return applyResolutionRemovals(resolutions, [{ model, ratioType }])
-}
-
-function getDraftModelResolution(
-  drafts: Map<string, Record<string, number | string>>,
-  resolutions: ResolutionsMap,
-  model: string
-): Record<string, number | string> {
-  const existingDraft = drafts.get(model)
-  if (existingDraft) return existingDraft
-
-  const draft = resolutions[model] ? { ...resolutions[model] } : {}
-  drafts.set(model, draft)
-  return draft
-}
-
-function applyResolutionSelectionToDraft(
-  drafts: Map<string, Record<string, number | string>>,
-  resolutions: ResolutionsMap,
-  differences: Record<string, Partial<Record<RatioType, RatioDifferenceEntry>>>,
-  selection: ResolutionSelection
-) {
-  const modelDiffs = differences[selection.model]
-  const preferredType = getPreferredSyncField(
-    modelDiffs || {},
-    selection.ratioType,
-    selection.sourceName
-  )
-  const preferredValue =
-    preferredType === selection.ratioType
-      ? selection.value
-      : (modelDiffs?.[preferredType]?.upstreams?.[selection.sourceName] ??
-        selection.value)
-
-  const finalType = preferredType
-  const finalValue = preferredValue as number | string
-  const category = getBillingCategory(finalType)
-  const newModelRes = getDraftModelResolution(
-    drafts,
-    resolutions,
-    selection.model
-  )
-
-  Object.keys(newModelRes).forEach((rt) => {
-    if (
-      category !== 'tiered' &&
-      getBillingCategory(rt) !== 'tiered' &&
-      getBillingCategory(rt) !== category
-    ) {
-      delete newModelRes[rt]
-    }
-  })
-
-  newModelRes[finalType] = finalValue
-
-  if (category === 'tiered' && modelDiffs) {
-    const modeVal = modelDiffs.billing_mode?.upstreams?.[selection.sourceName]
-    const exprVal = modelDiffs.billing_expr?.upstreams?.[selection.sourceName]
-    if (modeVal !== undefined && modeVal !== null && modeVal !== 'same') {
-      newModelRes['billing_mode'] = modeVal
-    } else if (finalType === 'billing_expr') {
-      newModelRes['billing_mode'] = 'tiered_expr'
-    }
-    if (exprVal !== undefined && exprVal !== null && exprVal !== 'same') {
-      newModelRes['billing_expr'] = exprVal
-    }
-  }
 }
 
 export function resolveResolutionSelection(
@@ -339,7 +240,20 @@ export function applyResolutionSelections(
   const drafts = new Map<string, Record<string, number | string>>()
 
   selections.forEach((selection) => {
-    applyResolutionSelectionToDraft(drafts, resolutions, differences, selection)
+    const { model, ratioType, sourceName, value } = resolveResolutionSelection(
+      differences,
+      selection
+    )
+    drafts.set(
+      model,
+      selectUpstreamPricing(
+        drafts.get(model) ?? resolutions[model] ?? {},
+        differences[model] ?? {},
+        sourceName,
+        ratioType,
+        value
+      )
+    )
   })
 
   drafts.forEach((draft, model) => {
@@ -392,11 +306,9 @@ export function applyResolutionRemovalPlan(
     const current = resolutions[model]
     if (!current) return
 
-    const draft = { ...current }
+    let draft = current
     ratioTypes.forEach((ratioType) => {
-      delete draft[ratioType]
-      if (ratioType === 'billing_expr') delete draft['billing_mode']
-      if (ratioType === 'billing_mode') delete draft['billing_expr']
+      draft = removeUpstreamPricing(draft, ratioType)
     })
     if (Object.keys(draft).length === 0) {
       delete next[model]

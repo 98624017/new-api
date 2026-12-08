@@ -1,6 +1,7 @@
 package common
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
@@ -108,6 +110,9 @@ func GetAPIVersion(c *gin.Context) string {
 }
 
 func createTaskError(err error, code string, statusCode int, localError bool) *dto.TaskError {
+	if errors.Is(err, errInvalidTaskDuration) {
+		code = "invalid_seconds"
+	}
 	return &dto.TaskError{
 		Code:       code,
 		Message:    err.Error(),
@@ -145,13 +150,17 @@ func validatePrompt(prompt string) *dto.TaskError {
 // overflow quota calculation into a negative charge.
 const MaxTaskDurationSeconds = 3600
 
+var errInvalidTaskDuration = errors.New("must be an integer number of seconds")
+
 func validateTaskDurationBounds(req TaskSubmitReq) *dto.TaskError {
-	seconds := req.Duration
-	if seconds == 0 && req.Seconds != "" {
-		seconds, _ = strconv.Atoi(req.Seconds)
+	if req.Duration < 0 || req.Duration > MaxTaskDurationSeconds {
+		return createTaskError(fmt.Errorf("duration must be between 1 and %d", MaxTaskDurationSeconds), "invalid_seconds", http.StatusBadRequest, true)
 	}
-	if seconds < 0 || seconds > MaxTaskDurationSeconds {
-		return createTaskError(fmt.Errorf("seconds must be between 1 and %d", MaxTaskDurationSeconds), "invalid_seconds", http.StatusBadRequest, true)
+	if req.Seconds != "" {
+		seconds, err := strconv.Atoi(req.Seconds)
+		if err != nil || seconds < 0 || seconds > MaxTaskDurationSeconds {
+			return createTaskError(fmt.Errorf("seconds must be an integer between 1 and %d", MaxTaskDurationSeconds), "invalid_seconds", http.StatusBadRequest, true)
+		}
 	}
 	return nil
 }
@@ -214,6 +223,13 @@ func ValidateMultipartDirect(c *gin.Context, info *RelayInfo) *dto.TaskError {
 	}
 
 	prompt = req.Prompt
+	if strings.TrimSpace(prompt) == "" && len(req.Content) > 0 && ((info.TaskRelayInfo != nil && info.VideoSeconds != nil) || billing_setting.GetBillingMode(req.Model) == billing_setting.BillingModeVideoSeconds) {
+		for _, item := range req.Content {
+			if item["type"] == "text" {
+				prompt, _ = item["text"].(string)
+			}
+		}
+	}
 	model = req.Model
 	size = req.Size
 	seconds, _ = strconv.Atoi(req.Seconds)

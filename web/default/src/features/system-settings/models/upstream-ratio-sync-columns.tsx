@@ -31,12 +31,12 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 
+import { isUpstreamPricingSelected } from '../../../../../shared/model-pricing-sync'
 import type { RatioType } from '../types'
 import {
   getAlignedRatioTypes,
   getPreferredSyncField,
   getSyncFieldLabel,
-  isSelectedResolutionValue,
   type ModelRow,
   type ResolutionsMap,
 } from './upstream-ratio-sync-helpers'
@@ -241,9 +241,10 @@ export function useUpstreamRatioSyncColumns(
                         upstreamVal,
                         isAvailable: isVisibleForSource,
                         isConfident,
-                        isSelected: isSelectedResolutionValue(
-                          resolutions,
-                          row.original.model,
+                        isSelected: isUpstreamPricingSelected(
+                          resolutions[row.original.model],
+                          row.original.ratioTypes,
+                          upstreamName,
                           ratioType,
                           upstreamVal
                         ),

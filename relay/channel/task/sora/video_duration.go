@@ -5,56 +5,25 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
-	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/abema/go-mp4"
-	"github.com/gin-gonic/gin"
 )
 
 const (
-	referenceVideoTotalSecondsKey        = "sora_reference_video_total_seconds"
+	maxReferenceVideos                   = 64
 	defaultReferenceVideoRangeProbeBytes = 1024 * 1024
 )
 
-var referenceVideoDurationProbeTimeout = 30 * time.Second
-
-func setReferenceVideoTotalSeconds(c *gin.Context, seconds float64) {
-	c.Set(referenceVideoTotalSecondsKey, seconds)
-}
-
-func getReferenceVideoTotalSeconds(c *gin.Context) (float64, bool) {
-	v, ok := c.Get(referenceVideoTotalSecondsKey)
-	if !ok {
-		return 0, false
-	}
-	seconds, ok := v.(float64)
-	return seconds, ok
-}
-
-func extractReferenceVideoURLs(content []map[string]any) ([]string, error) {
-	urls := make([]string, 0)
-	for _, item := range content {
-		if item == nil {
-			continue
-		}
-		_, hasVideoURL := item["video_url"]
-		if item["type"] != "video_url" && !hasVideoURL {
-			continue
-		}
-		url, err := referenceVideoURLFromItem(item)
-		if err != nil {
-			return nil, err
-		}
-		urls = append(urls, url)
-	}
-	return urls, nil
-}
+var referenceVideoDurationProbeTimeout = 45 * time.Second
 
 func referenceVideoURLFromItem(item map[string]any) (string, error) {
 	raw, ok := item["video_url"]
@@ -78,45 +47,50 @@ func referenceVideoURLFromItem(item map[string]any) (string, error) {
 	}
 }
 
-func sumReferenceVideoDurationsWithTimeout(ctx context.Context, urls []string) (float64, error) {
-	if referenceVideoDurationProbeTimeout <= 0 {
-		return sumReferenceVideoDurations(ctx, urls)
+func measureVideoSeconds(ctx context.Context, generation int, urls []string) (*relaycommon.VideoSeconds, error) {
+	if len(urls) > maxReferenceVideos {
+		return nil, fmt.Errorf("at most %d reference videos are supported", maxReferenceVideos)
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, referenceVideoDurationProbeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, referenceVideoDurationProbeTimeout)
 	defer cancel()
-
-	totalSeconds, err := sumReferenceVideoDurations(probeCtx, urls)
-	if err != nil && probeCtx.Err() == context.DeadlineExceeded {
-		return 0, fmt.Errorf("reference video duration detection timed out after %s", referenceVideoDurationProbeTimeout)
+	firstIndex := make(map[string]int, len(urls))
+	result := &relaycommon.VideoSeconds{Generation: generation}
+	for i, raw := range urls {
+		raw = strings.TrimSpace(raw)
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+			return nil, fmt.Errorf("reference video %d requires an HTTP(S) URL", i+1)
+		}
+		var probe relaycommon.ReferenceVideoProbe
+		if first, ok := firstIndex[raw]; ok {
+			probe = result.ReferenceProbes[first]
+			probe.ReusedFrom = first + 1
+		} else {
+			probe, err = detectReferenceVideoDuration(ctx, raw)
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("reference video %d duration detection timed out or was canceled", i+1)
+			}
+			if err != nil || !(probe.DurationSeconds > 0 && probe.DurationSeconds <= relaycommon.MaxTaskDurationSeconds) {
+				return nil, fmt.Errorf("cannot measure reference video %d: supply an accessible MP4/MOV with a valid duration", i+1)
+			}
+			firstIndex[raw] = i
+		}
+		result.ReferenceProbes = append(result.ReferenceProbes, probe)
+		result.Reference += int(math.Ceil(probe.DurationSeconds))
 	}
-	return totalSeconds, err
+	return result, nil
 }
 
-func sumReferenceVideoDurations(ctx context.Context, urls []string) (float64, error) {
-	var totalSeconds float64
-	for _, videoURL := range urls {
-		seconds, err := detectReferenceVideoDuration(ctx, videoURL)
-		if err != nil {
-			return 0, fmt.Errorf("detect reference video duration failed: %w", err)
-		}
-		if seconds <= 0 {
-			return 0, fmt.Errorf("reference video duration must be positive")
-		}
-		totalSeconds += seconds
-	}
-	return totalSeconds, nil
-}
-
-func detectReferenceVideoDuration(ctx context.Context, videoURL string) (float64, error) {
+func detectReferenceVideoDuration(ctx context.Context, videoURL string) (relaycommon.ReferenceVideoProbe, error) {
 	seconds, rangeErr := detectReferenceVideoDurationByRange(ctx, videoURL)
 	if rangeErr == nil {
-		return seconds, nil
+		return relaycommon.ReferenceVideoProbe{Method: relaycommon.ReferenceVideoHeaderProbe, DurationSeconds: seconds}, nil
 	}
 	seconds, fullErr := detectReferenceVideoDurationByFullDownload(ctx, videoURL)
 	if fullErr == nil {
-		return seconds, nil
+		return relaycommon.ReferenceVideoProbe{Method: relaycommon.ReferenceVideoFullDownload, DurationSeconds: seconds}, nil
 	}
-	return 0, fmt.Errorf("range probe failed: %v; full download failed: %w", rangeErr, fullErr)
+	return relaycommon.ReferenceVideoProbe{}, fmt.Errorf("range probe failed: %v; full download failed: %w", rangeErr, fullErr)
 }
 
 func detectReferenceVideoDurationByRange(ctx context.Context, videoURL string) (float64, error) {
@@ -152,6 +126,9 @@ func detectReferenceVideoDurationByFullDownload(ctx context.Context, videoURL st
 }
 
 func doReferenceVideoRequest(ctx context.Context, videoURL string, rangeHeader string) (*http.Response, error) {
+	if err := service.ValidateSSRFProtectedFetchURL(videoURL); err != nil {
+		return nil, err
+	}
 	if system_setting.EnableWorker() {
 		headers := map[string]string{}
 		if rangeHeader != "" {
@@ -164,11 +141,6 @@ func doReferenceVideoRequest(ctx context.Context, videoURL string, rangeHeader s
 		})
 	}
 
-	fetchSetting := system_setting.GetFetchSetting()
-	if err := common.ValidateURLWithFetchSetting(videoURL, fetchSetting.EnableSSRFProtection, fetchSetting.AllowPrivateIp, fetchSetting.DomainFilterMode, fetchSetting.IpFilterMode, fetchSetting.DomainList, fetchSetting.IpList, fetchSetting.AllowedPorts, fetchSetting.ApplyIPFilterForDomain); err != nil {
-		return nil, fmt.Errorf("request reject: %w", err)
-	}
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, videoURL, nil)
 	if err != nil {
 		return nil, err
@@ -176,9 +148,9 @@ func doReferenceVideoRequest(ctx context.Context, videoURL string, rangeHeader s
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
 	}
-	client := service.GetHttpClient()
+	client := service.GetSSRFProtectedHTTPClient()
 	if client == nil {
-		client = http.DefaultClient
+		return nil, fmt.Errorf("media fetch client is unavailable")
 	}
 	return client.Do(req)
 }

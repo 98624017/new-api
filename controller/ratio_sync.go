@@ -91,6 +91,34 @@ type upstreamResult struct {
 	Err  string         `json:"err,omitempty"`
 }
 
+type pricingSyncData map[string]map[string]any
+
+type pricingSyncSource struct {
+	name string
+	data pricingSyncData
+}
+
+func pricingFields(data map[string]any) pricingSyncData {
+	fields := make(pricingSyncData, len(pricingSyncFields))
+	for _, field := range pricingSyncFields {
+		fields[field] = valueMap(data[field])
+	}
+	// Older upstreams omit billing_mode for both token and per-call prices.
+	modes := make(map[string]any)
+	for _, field := range []string{"model_price", "model_ratio"} {
+		for model, value := range fields[field] {
+			if _, ok := asFloat64(value); ok {
+				modes[model] = billing_setting.BillingModeRatio
+			}
+		}
+	}
+	for model, mode := range fields[billing_setting.BillingModeField] {
+		modes[model] = mode
+	}
+	fields[billing_setting.BillingModeField] = modes
+	return fields
+}
+
 func valueMap(value any) map[string]any {
 	switch typed := value.(type) {
 	case map[string]any:
@@ -413,7 +441,9 @@ func FetchUpstreamRatios(c *gin.Context) {
 				if item.ModelName == "" {
 					continue
 				}
-				if item.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(item.BillingExpr) != "" {
+				if item.BillingMode == billing_setting.BillingModeVideoSeconds && item.QuotaType == 1 {
+					billingModeMap[item.ModelName] = item.BillingMode
+				} else if item.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(item.BillingExpr) != "" {
 					billingModeMap[item.ModelName] = billing_setting.BillingModeTieredExpr
 					billingExprMap[item.ModelName] = item.BillingExpr
 				}
@@ -495,13 +525,10 @@ func FetchUpstreamRatios(c *gin.Context) {
 	wg.Wait()
 	close(ch)
 
-	localData := getLocalPricingSyncData()
+	localData := pricingFields(getLocalPricingSyncData())
 
 	var testResults []dto.TestResult
-	var successfulChannels []struct {
-		name string
-		data map[string]any
-	}
+	var successfulChannels []pricingSyncSource
 
 	for r := range ch {
 		if r.Err != "" {
@@ -515,10 +542,7 @@ func FetchUpstreamRatios(c *gin.Context) {
 				Name:   r.Name,
 				Status: "success",
 			})
-			successfulChannels = append(successfulChannels, struct {
-				name string
-				data map[string]any
-			}{name: r.Name, data: r.Data})
+			successfulChannels = append(successfulChannels, pricingSyncSource{name: r.Name, data: pricingFields(r.Data)})
 		}
 	}
 
@@ -533,23 +557,20 @@ func FetchUpstreamRatios(c *gin.Context) {
 	})
 }
 
-func buildDifferences(localData map[string]any, successfulChannels []struct {
-	name string
-	data map[string]any
-}) map[string]map[string]dto.DifferenceItem {
+func buildDifferences(localData pricingSyncData, successfulChannels []pricingSyncSource) map[string]map[string]dto.DifferenceItem {
 	differences := make(map[string]map[string]dto.DifferenceItem)
 
 	allModels := make(map[string]struct{})
 
 	for _, field := range pricingSyncFields {
-		for modelName := range valueMap(localData[field]) {
+		for modelName := range localData[field] {
 			allModels[modelName] = struct{}{}
 		}
 	}
 
 	for _, channel := range successfulChannels {
 		for _, field := range pricingSyncFields {
-			for modelName := range valueMap(channel.data[field]) {
+			for modelName := range channel.data[field] {
 				allModels[modelName] = struct{}{}
 			}
 		}
@@ -561,8 +582,8 @@ func buildDifferences(localData map[string]any, successfulChannels []struct {
 	for _, channel := range successfulChannels {
 		confidenceMap[channel.name] = make(map[string]bool)
 
-		modelRatios := valueMap(channel.data["model_ratio"])
-		completionRatios := valueMap(channel.data["completion_ratio"])
+		modelRatios := channel.data["model_ratio"]
+		completionRatios := channel.data["completion_ratio"]
 
 		if len(modelRatios) > 0 && len(completionRatios) > 0 {
 			// 遍历所有模型，检查是否满足不可信条件
@@ -591,9 +612,15 @@ func buildDifferences(localData map[string]any, successfulChannels []struct {
 	}
 
 	for modelName := range allModels {
+		localMode := localData[billing_setting.BillingModeField][modelName]
+		if localMode == nil {
+			localMode = billing_setting.BillingModeRatio
+		}
 		for _, ratioType := range pricingSyncFields {
 			var localValue interface{} = nil
-			if val, exists := valueMap(localData[ratioType])[modelName]; exists {
+			if ratioType == billing_setting.BillingModeField {
+				localValue = localMode
+			} else if val, exists := localData[ratioType][modelName]; exists {
 				localValue = normalizeSyncValue(ratioType, val)
 			}
 
@@ -605,11 +632,21 @@ func buildDifferences(localData map[string]any, successfulChannels []struct {
 			for _, channel := range successfulChannels {
 				var upstreamValue interface{} = nil
 
-				if val, exists := valueMap(channel.data[ratioType])[modelName]; exists {
+				if val, exists := channel.data[ratioType][modelName]; exists {
 					upstreamValue = normalizeSyncValue(ratioType, val)
 					hasUpstreamValue = true
 
-					if localValue != nil && !valuesEqual(localValue, upstreamValue) {
+					remoteMode := channel.data[billing_setting.BillingModeField][modelName]
+					baseField := "model_price"
+					if channel.data["model_price"][modelName] == nil {
+						baseField = "model_ratio"
+					}
+					// A unit change must carry its base field, even if the number is unchanged.
+					switchesVideoUnit := remoteMode != nil && remoteMode != localMode &&
+						(remoteMode == billing_setting.BillingModeVideoSeconds || localMode == billing_setting.BillingModeVideoSeconds)
+					if switchesVideoUnit && ratioType == baseField {
+						hasDifference = true
+					} else if localValue != nil && !valuesEqual(localValue, upstreamValue) {
 						hasDifference = true
 					} else if valuesEqual(localValue, upstreamValue) {
 						upstreamValue = "same"

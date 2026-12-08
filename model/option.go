@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/performance_setting"
@@ -189,7 +190,10 @@ func InitOptionMap() {
 func loadOptionsFromDatabase() {
 	options, _ := AllOption()
 	for _, option := range options {
-		err := updateOptionMap(option.Key, option.Value)
+		billing, err := billing_setting.ParseOption(option.Key, option.Value)
+		if err == nil {
+			err = updateOptionMap(option.Key, option.Value, billing)
+		}
 		if err != nil {
 			common.SysLog("failed to update option map: " + err.Error())
 		}
@@ -205,19 +209,7 @@ func SyncOptions(frequency int) {
 }
 
 func UpdateOption(key string, value string) error {
-	// Save to database first
-	option := Option{
-		Key: key,
-	}
-	// https://gorm.io/docs/update.html#Save-All-Fields
-	DB.FirstOrCreate(&option, Option{Key: key})
-	option.Value = value
-	// Save is a combination function.
-	// If save value does not contain primary key, it will execute Create,
-	// otherwise it will execute Update (with all fields).
-	DB.Save(&option)
-	// Update OptionMap
-	return updateOptionMap(key, value)
+	return UpdateOptionsBulk(map[string]string{key: value})
 }
 
 // UpdateOptionsBulk persists multiple key/value pairs in a single database
@@ -228,6 +220,24 @@ func UpdateOption(key string, value string) error {
 func UpdateOptionsBulk(values map[string]string) error {
 	if len(values) == 0 {
 		return nil
+	}
+	billingUpdates := make(map[string]*billing_setting.OptionUpdate)
+	for key, value := range values {
+		if key == "ModelPrice" {
+			if err := ratio_setting.ValidateModelPrices(value); err != nil {
+				return err
+			}
+		}
+		update, err := billing_setting.ParseOption(key, value)
+		if err != nil {
+			return err
+		}
+		if update != nil {
+			if err := update.ValidateForSave(); err != nil {
+				return err
+			}
+			billingUpdates[key] = update
+		}
 	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		for k, v := range values {
@@ -246,17 +256,32 @@ func UpdateOptionsBulk(values map[string]string) error {
 		return err
 	}
 	for k, v := range values {
-		if err := updateOptionMap(k, v); err != nil {
+		if err := updateOptionMap(k, v, billingUpdates[k]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func updateOptionMap(key string, value string) (err error) {
+func updateOptionMap(key string, value string, billing *billing_setting.OptionUpdate) (err error) {
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
+	if key == "ModelPrice" {
+		if err := ratio_setting.UpdateModelPriceByJSONString(value); err != nil {
+			return err
+		}
+		common.OptionMap[key] = value
+		InvalidatePricingCache()
+		return nil
+	}
 	common.OptionMap[key] = value
+
+	if billing != nil {
+		billing.Apply()
+		InvalidatePricingCache()
+		ratio_setting.InvalidateExposedDataCache()
+		return nil
+	}
 
 	// 检查是否是模型配置 - 使用更规范的方式处理
 	if handleConfigUpdate(key, value) {
@@ -534,8 +559,6 @@ func updateOptionMap(key string, value string) (err error) {
 		err = setting.UpdateUserUsableGroupsByJSONString(value)
 	case "CompletionRatio":
 		err = ratio_setting.UpdateCompletionRatioByJSONString(value)
-	case "ModelPrice":
-		err = ratio_setting.UpdateModelPriceByJSONString(value)
 	case "CacheRatio":
 		err = ratio_setting.UpdateCacheRatioByJSONString(value)
 	case "CreateCacheRatio":
@@ -603,9 +626,6 @@ func handleConfigUpdate(key, value string) bool {
 		performance_setting.UpdateAndSync()
 	} else if configName == "tool_price_setting" {
 		operation_setting.RebuildToolPriceIndex()
-	} else if configName == "billing_setting" {
-		InvalidatePricingCache()
-		ratio_setting.InvalidateExposedDataCache()
 	} else if configName == "theme" {
 		system_setting.UpdateAndSyncTheme()
 	}

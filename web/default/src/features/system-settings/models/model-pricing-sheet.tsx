@@ -63,9 +63,11 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
 
+import { parseVideoSecondPrice } from '../../../../../shared/video-billing'
 import {
   EMPTY_LANE_ENABLED,
   EMPTY_LANE_PRICES,
+  buildModelPricingDraft,
   buildPreviewRows,
   createInitialLaneState,
   createModelPricingSchema,
@@ -188,13 +190,8 @@ export const ModelPricingEditorPanel = forwardRef<
         audioRatio: editData.audioRatio || '',
         audioCompletionRatio: editData.audioCompletionRatio || '',
       })
-      setPricingMode(
-        editData.billingMode === 'tiered_expr'
-          ? 'tiered_expr'
-          : editData.price
-            ? 'per-request'
-            : 'per-token'
-      )
+      const baseMode = editData.price ? 'per-request' : 'per-token'
+      setPricingMode(editData.billingMode ?? baseMode)
       setBillingExpr(editData.billingExpr || '')
       setRequestRuleExpr(editData.requestRuleExpr || '')
     } else {
@@ -412,6 +409,13 @@ export const ModelPricingEditorPanel = forwardRef<
 
   const validatePricingValues = useCallback(() => {
     if (
+      pricingMode === 'video_seconds' &&
+      parseVideoSecondPrice(form.getValues('price')) === null
+    ) {
+      form.setError('price', { message: t('Enter a price per second.') })
+      return false
+    }
+    if (
       pricingMode === 'per-token' &&
       toNumberOrNull(promptPrice) === null &&
       laneConfigs.some(
@@ -438,41 +442,21 @@ export const ModelPricingEditorPanel = forwardRef<
     return true
   }, [form, laneEnabled, lanePrices, pricingMode, promptPrice, t])
 
-  const buildSubmitData = useCallback(
-    (values: ModelPricingFormValues) => {
-      const data: ModelRatioData = {
-        name: values.name.trim(),
-        billingMode: pricingMode,
-        price: values.price || '',
-        ratio: values.ratio || '',
-        cacheRatio: values.cacheRatio || '',
-        createCacheRatio: values.createCacheRatio || '',
-        completionRatio: values.completionRatio || '',
-        imageRatio: values.imageRatio || '',
-        audioRatio: values.audioRatio || '',
-        audioCompletionRatio: values.audioCompletionRatio || '',
-      }
-
-      if (pricingMode === 'tiered_expr') {
-        data.billingExpr = billingExpr
-        data.requestRuleExpr = requestRuleExpr
-      }
-
-      return data
-    },
-    [billingExpr, pricingMode, requestRuleExpr]
-  )
-
   useImperativeHandle(
     ref,
     () => ({
       commitDraft: async () => {
         const isValid = await form.trigger()
         if (!isValid || !validatePricingValues()) return null
-        return buildSubmitData(form.getValues())
+        return buildModelPricingDraft(
+          form.getValues(),
+          pricingMode,
+          billingExpr,
+          requestRuleExpr
+        )
       },
     }),
-    [form, validatePricingValues, buildSubmitData]
+    [form, validatePricingValues, pricingMode, billingExpr, requestRuleExpr]
   )
 
   const showActions = Boolean(onSave)
@@ -544,12 +528,15 @@ export const ModelPricingEditorPanel = forwardRef<
                   onValueChange={handleModeChange}
                   className='gap-4'
                 >
-                  <TabsList className='grid w-full grid-cols-3'>
+                  <TabsList className='grid w-full grid-cols-4'>
                     <TabsTrigger value='per-token'>
                       {t('Per-token')}
                     </TabsTrigger>
                     <TabsTrigger value='per-request'>
                       {t('Per-request')}
+                    </TabsTrigger>
+                    <TabsTrigger value='video_seconds'>
+                      {t('Video seconds')}
                     </TabsTrigger>
                     <TabsTrigger value='tiered_expr'>
                       {t('Expression')}
@@ -598,7 +585,14 @@ export const ModelPricingEditorPanel = forwardRef<
                     </FieldGroup>
                   </TabsContent>
 
-                  <TabsContent value='per-request' className='pt-0'>
+                  <TabsContent
+                    value={
+                      pricingMode === 'video_seconds'
+                        ? 'video_seconds'
+                        : 'per-request'
+                    }
+                    className='pt-0'
+                  >
                     <FieldGroup className='gap-5'>
                       <FormField
                         control={form.control}
@@ -606,7 +600,11 @@ export const ModelPricingEditorPanel = forwardRef<
                         render={({ field }) => (
                           <FormItem className='contents'>
                             <Field>
-                              <FieldLabel>{t('Fixed price')}</FieldLabel>
+                              <FieldLabel>
+                                {pricingMode === 'video_seconds'
+                                  ? t('Price per second')
+                                  : t('Fixed price')}
+                              </FieldLabel>
                               <FormControl>
                                 <InputGroup>
                                   <InputGroupAddon>$</InputGroupAddon>
@@ -622,14 +620,20 @@ export const ModelPricingEditorPanel = forwardRef<
                                     }}
                                   />
                                   <InputGroupAddon align='inline-end'>
-                                    {t('per request')}
+                                    {pricingMode === 'video_seconds'
+                                      ? t('s')
+                                      : t('per request')}
                                   </InputGroupAddon>
                                 </InputGroup>
                               </FormControl>
                               <FieldDescription>
-                                {t(
-                                  'Cost in USD per request, regardless of tokens used.'
-                                )}
+                                {pricingMode === 'video_seconds'
+                                  ? t(
+                                      'Generated seconds plus each reference clip rounded up to a whole second.'
+                                    )
+                                  : t(
+                                      'Cost in USD per request, regardless of tokens used.'
+                                    )}
                               </FieldDescription>
                               <FormMessage />
                             </Field>

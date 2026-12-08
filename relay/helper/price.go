@@ -186,11 +186,18 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (types.PriceData, error) {
 	groupRatioInfo := HandleGroupRatio(c, info)
 
-	modelPrice, success := ratio_setting.GetModelPrice(info.OriginModelName, true)
+	measuredVideo := info.TaskRelayInfo != nil && info.VideoSeconds != nil
+	modelPrice, success := info.PriceData.ModelPrice, info.PriceData.UsePrice
+	if !measuredVideo {
+		modelPrice, success = ratio_setting.GetModelPrice(info.OriginModelName, true)
+	}
 	usePrice := success
 	var modelRatio float64
 
 	if !success {
+		if measuredVideo || billing_setting.GetBillingMode(info.OriginModelName) == billing_setting.BillingModeVideoSeconds {
+			return types.PriceData{}, fmt.Errorf("video seconds pricing requires a price per second for model %q", info.OriginModelName)
+		}
 		defaultPrice, ok := ratio_setting.GetDefaultModelPriceMap()[info.OriginModelName]
 		if ok {
 			modelPrice = defaultPrice

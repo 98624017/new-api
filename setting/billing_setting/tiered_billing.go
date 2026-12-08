@@ -2,17 +2,23 @@ package billing_setting
 
 import (
 	"fmt"
+	"math"
+	"strings"
+	"sync"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/samber/lo"
 )
 
 const (
-	BillingModeRatio      = "ratio"
-	BillingModeTieredExpr = "tiered_expr"
-	BillingModeField      = "billing_mode"
-	BillingExprField      = "billing_expr"
+	BillingModeRatio        = "ratio"
+	BillingModeTieredExpr   = "tiered_expr"
+	BillingModeVideoSeconds = "video_seconds"
+	BillingModeField        = "billing_mode"
+	BillingExprField        = "billing_expr"
 )
 
 // BillingSetting is managed by config.GlobalConfig.Register.
@@ -21,6 +27,8 @@ type BillingSetting struct {
 	BillingMode map[string]string `json:"billing_mode"`
 	BillingExpr map[string]string `json:"billing_expr"`
 }
+
+var billingMu sync.RWMutex
 
 var billingSetting = BillingSetting{
 	BillingMode: make(map[string]string),
@@ -36,6 +44,8 @@ func init() {
 // ---------------------------------------------------------------------------
 
 func GetBillingMode(model string) string {
+	billingMu.RLock()
+	defer billingMu.RUnlock()
 	if mode, ok := billingSetting.BillingMode[model]; ok {
 		return mode
 	}
@@ -43,16 +53,81 @@ func GetBillingMode(model string) string {
 }
 
 func GetBillingExpr(model string) (string, bool) {
+	billingMu.RLock()
+	defer billingMu.RUnlock()
 	expr, ok := billingSetting.BillingExpr[model]
 	return expr, ok
 }
 
 func GetBillingModeCopy() map[string]string {
+	billingMu.RLock()
+	defer billingMu.RUnlock()
 	return lo.Assign(billingSetting.BillingMode)
 }
 
 func GetBillingExprCopy() map[string]string {
+	billingMu.RLock()
+	defer billingMu.RUnlock()
 	return lo.Assign(billingSetting.BillingExpr)
+}
+
+type OptionUpdate struct {
+	field   string
+	entries map[string]string
+}
+
+// ParseOption prepares a replacement map without changing the active settings.
+// An option outside the billing namespace has no billing update.
+func ParseOption(key, value string) (*OptionUpdate, error) {
+	field, ok := strings.CutPrefix(key, "billing_setting.")
+	if !ok {
+		return nil, nil
+	}
+	if field != BillingModeField && field != BillingExprField {
+		return nil, fmt.Errorf("unknown billing setting %q", key)
+	}
+	var entries map[string]string
+	if err := common.UnmarshalJsonStr(value, &entries); err != nil || entries == nil {
+		return nil, fmt.Errorf("%s must be a JSON object mapping model IDs to strings", key)
+	}
+	for model, entry := range entries {
+		if strings.TrimSpace(model) == "" || strings.TrimSpace(model) != model {
+			return nil, fmt.Errorf("%s contains an invalid model ID %q", key, model)
+		}
+		if field == BillingModeField {
+			switch entry {
+			case BillingModeRatio, BillingModeTieredExpr, BillingModeVideoSeconds:
+			default:
+				return nil, fmt.Errorf("%s: unknown billing mode %q for model %q", key, entry, model)
+			}
+		} else if strings.TrimSpace(entry) == "" {
+			return nil, fmt.Errorf("%s: empty expression for model %q", key, model)
+		}
+	}
+	return &OptionUpdate{field: field, entries: entries}, nil
+}
+
+func (u *OptionUpdate) ValidateForSave() error {
+	for model, entry := range u.entries {
+		if u.field == BillingExprField {
+			if err := SmokeTestExpr(entry); err != nil {
+				return fmt.Errorf("invalid billing expression for model %q: %w", model, err)
+			}
+		} else if entry == BillingModeVideoSeconds && common.StringsContains(constant.TaskPricePatches, model) {
+			return fmt.Errorf("remove model %q from TASK_PRICE_PATCH before enabling video seconds pricing", model)
+		}
+	}
+	return nil
+}
+
+func (u *OptionUpdate) Apply() {
+	billingMu.Lock()
+	defer billingMu.Unlock()
+	if u.field == BillingModeField {
+		billingSetting.BillingMode = u.entries
+	} else {
+		billingSetting.BillingExpr = u.entries
+	}
 }
 
 func GetPricingSyncData(base map[string]any) map[string]any {
@@ -97,8 +172,8 @@ func smokeTestExpr(exprStr string) error {
 			if err != nil {
 				return fmt.Errorf("vector {p=%g, c=%g}: run failed: %w", v.P, v.C, err)
 			}
-			if result < 0 {
-				return fmt.Errorf("vector {p=%g, c=%g}: result %f < 0", v.P, v.C, result)
+			if result < 0 || math.IsNaN(result) || math.IsInf(result, 0) {
+				return fmt.Errorf("vector {p=%g, c=%g}: invalid charge %g", v.P, v.C, result)
 			}
 		}
 	}
