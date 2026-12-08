@@ -91,6 +91,7 @@ func TestReferenceVideoBillingUsesPublicPriceAndRefundsRecordedCharge(t *testing
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(fmt.Sprintf(
 			`{"model":"custom-video","prompt":"p","duration":3,"reference_videos":[%q]}`, upstream.URL+reference)))
 		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.Header.Set("Accept-Language", "zh-CN")
 		common.SetContextKey(c, constant.ContextKeyOriginalModel, "custom-video")
 		common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
 		common.SetContextKey(c, constant.ContextKeyTokenId, token.Id)
@@ -104,9 +105,21 @@ func TestReferenceVideoBillingUsesPublicPriceAndRefundsRecordedCharge(t *testing
 		RelayTask(c)
 		return rec
 	}
-	rec := submit("/no-chunk-map.mp4")
+	const signature = "private-reference-signature"
+	rec := submit("/no-chunk-map.mp4?signature=" + signature)
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	assert.Contains(t, rec.Body.String(), "reference_video_duration_unavailable")
+	var failure dto.TaskResponse[map[string]any]
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &failure))
+	assert.Equal(t, "reference_video_duration_unavailable", failure.Code)
+	assert.Equal(t, "reference_videos[0]", failure.Data["field"])
+	assert.Equal(t, "invalid_video", failure.Data["reason"])
+	assert.Contains(t, failure.Message, "reference_videos[0]")
+	assert.Contains(t, failure.Message, "重新导出")
+	assert.Contains(t, failure.Message, "MP4")
+	assert.Contains(t, failure.Message, "MOV")
+	assert.NotContains(t, rec.Body.String(), signature)
+	assert.NotContains(t, rec.Body.String(), upstream.Listener.Addr().String())
+	assert.NotContains(t, rec.Body.String(), "no-chunk-map.mp4")
 	assert.Zero(t, creates.Load())
 	require.NoError(t, db.First(&user, user.Id).Error)
 	assert.Equal(t, initialQuota, user.Quota)

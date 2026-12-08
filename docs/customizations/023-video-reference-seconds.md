@@ -17,6 +17,27 @@
 - 两套前端的价目表都可分别筛选按次、按秒模型。消费明细列出生成时长、参考计费时长、每秒单价、分组倍率及实际金额。上游同步变更计费单位时，同时采用所选来源的基础报价，即使价格数值相同也会显示该差异。
 - 展开使用日志中的消费或退款记录，可按提交顺序查看每段参考视频取较大值后的秒数（取整前）和读取方式（文件头探测或完整下载兜底）。同一 URL 重复出现时，记录标出复用了第几段的结果。该信息随新任务的计费快照保存。
 
+## 客户端如何处理参考视频错误
+
+创建接口返回 HTTP 400 且 `code` 为 `reference_video_duration_unavailable` 时，任务在预扣前终止。客户端可直接展示 `message`，或用 `data.reason` 选择处理方式，用 `data.field` 标记需要修改的输入。字段路径使用原请求的数组下标，从 0 开始。提示支持简体中文、繁体中文和英文，遵循用户语言设置或请求的 `Accept-Language`。
+
+```json
+{
+  "code": "reference_video_duration_unavailable",
+  "message": "任务未创建。下载 content[2].video_url.url 的参考视频时收到 HTTP 403，无法读取时长。请确认链接仍有效且无需登录即可下载视频，或更换下载链接。",
+  "data": {"field": "content[2].video_url.url", "reason": "http_error", "http_status": 403}
+}
+```
+
+| `data.reason` | 用户可采取的操作 |
+|---|---|
+| `invalid_url`、`download_failed` | 提供无需登录即可下载完整视频的 HTTP 或 HTTPS 直链。 |
+| `http_error` | 按素材下载返回的 `data.http_status` 检查链接。例如 403 时检查访问权限和签名有效期，404 时更换文件地址。 |
+| `timeout`、`canceled` | 重新提交。若反复超时，更换下载更快的链接。 |
+| `invalid_video` | 确认链接下载的是视频文件，再用剪辑软件重新导出为非分片 MP4 或 MOV，上传后使用新链接。 |
+| `file_too_large`、`duration_too_long` | 按提示中的实际限制压缩文件或裁剪视频，再重新上传。 |
+| `too_many_videos` | 减少参考视频数量。`data.field` 指向第一个超出数量上限的输入。 |
+
 ## 迁移与验证
 
 升级前整理哪些公开模型需要按秒收费，升级后为它们显式保存每秒定价。旧的 `SORA_REFERENCE_VIDEO_DOUBLE_PRICE_MODELS` 和 `SORA_REFERENCE_VIDEO_DURATION_BILLING_ENABLED` 已退役，旧名单不会自动启用新收费。历史任务按已记录的额度退款。需要撤销新规则时在定价页恢复该模型原计费方式。

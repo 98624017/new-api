@@ -1,6 +1,7 @@
 package sora
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,7 +13,9 @@ import (
 	"time"
 
 	commonjson "github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
@@ -528,52 +531,103 @@ func TestReferenceVideoVerifiesResponseExtent(t *testing.T) {
 	}
 }
 
-func TestValidateRejectsWhenReferenceVideoDurationCannotBeDetected(t *testing.T) {
+func TestReferenceVideoDurationClientErrors(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	enableVideoSecondsTestModel(t, "seedance-2.0")
 	allowLocalVideoServers(t)
+	originalLimit := constant.MaxFileDownloadMB
+	constant.MaxFileDownloadMB = 1
+	t.Cleanup(func() { constant.MaxFileDownloadMB = originalLimit })
 
-	videoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("not an mp4"))
+	longVideo := referenceMovieMetadata(t, (common.MaxTaskDurationSeconds+1)*1000)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		switch r.URL.Path {
+		case "/denied":
+			http.Error(w, "private-test-value", http.StatusForbidden)
+		case "/large":
+			_, _ = w.Write(make([]byte, (1<<20)+1))
+		case "/long":
+			_, _ = w.Write(longVideo)
+		case "/broken":
+			panic(http.ErrAbortHandler)
+		default:
+			_, _ = io.WriteString(w, "not an mp4")
+		}
 	}))
-	defer videoServer.Close()
+	t.Cleanup(server.Close)
 
-	taskErr := validateBody(t, referenceVideoRequestBody("seedance-2.0", videoServer.URL))
-	if taskErr == nil {
-		t.Fatal("expected validation to reject unparseable reference video")
-	}
-	if taskErr.Code != "reference_video_duration_unavailable" {
-		t.Fatalf("expected reference video duration error, got code=%s message=%s", taskErr.Code, taskErr.Message)
+	const topLevel = `"reference_videos":[%q]`
+	const stringItem = `"content":[{"type":"text","text":"p"},{"type":"image_url"},{"type":"video_url","video_url":%q}]`
+	const objectItem = `"content":[{"type":"text","text":"p"},{"type":"video_url","video_url":{"url":%q}}]`
+	many := strings.Repeat(fmt.Sprintf("%q,", server.URL), 64) + fmt.Sprintf("%q", server.URL)
+	for _, tc := range []struct {
+		reason, fields, field, hint string
+		status                      int
+	}{
+		{"invalid_url", fmt.Sprintf(stringItem, "ftp://example.test/clip?sign=private-test-value"), "content[2].video_url", "HTTP 或 HTTPS", 0},
+		{"http_error", fmt.Sprintf(objectItem, server.URL+"/denied?sign=private-test-value"), "content[1].video_url.url", "HTTP 403", http.StatusForbidden},
+		{"download_failed", fmt.Sprintf(topLevel, server.URL+"/broken?sign=private-test-value"), "reference_videos[0]", "更换下载链接", 0},
+		{"invalid_video", fmt.Sprintf(topLevel, server.URL+"/bad"), "reference_videos[0]", "MP4 或 MOV", 0},
+		{"file_too_large", fmt.Sprintf(topLevel, server.URL+"/large"), "reference_videos[0]", "1 MiB", 0},
+		{"duration_too_long", fmt.Sprintf(topLevel, server.URL+"/long"), "reference_videos[0]", "3600 秒", 0},
+		{"too_many_videos", `"reference_videos":[` + many + `]`, "reference_videos[64]", "减少", 0},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			c := newTaskContext(t, `{"model":"seedance-2.0","prompt":"p",`+tc.fields+`}`)
+			c.Request.Header.Set("Accept-Language", "zh-CN")
+			taskErr := validateVideoBillingFixture(c, &common.RelayInfo{TaskRelayInfo: &common.TaskRelayInfo{}}, &TaskAdaptor{})
+			assertReferenceVideoClientError(t, taskErr, tc.field, tc.reason, tc.hint, tc.status)
+		})
 	}
 }
 
-func TestValidateRejectsWhenReferenceVideoDurationTimesOut(t *testing.T) {
+func TestReferenceVideoDurationTimeoutAndCancellation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	enableVideoSecondsTestModel(t, "seedance-2.0")
 	allowLocalVideoServers(t)
-	setReferenceVideoDurationProbeTimeoutForTest(t, 20*time.Millisecond)
+	video := newRangeVideoServer(t, referenceMovieMetadata(t, 1000))
+	t.Cleanup(video.Close)
+	body := referenceVideoRequestBody("seedance-2.0", video.URL+"?sign=private-test-value")
 
-	videoBytes := referenceMovieMetadata(t, 1000)
-	videoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-time.After(200 * time.Millisecond):
-			_, _ = w.Write(videoBytes)
-		}
-	}))
-	defer videoServer.Close()
+	t.Run("deadline", func(t *testing.T) {
+		setReferenceVideoDurationProbeTimeoutForTest(t, 0)
+		assertReferenceVideoClientError(t, validateBody(t, body), "content[1].video_url.url", "timeout", "faster download link", 0)
+	})
+	t.Run("canceled request", func(t *testing.T) {
+		c := newTaskContext(t, body)
+		ctx, cancel := context.WithCancel(c.Request.Context())
+		cancel()
+		c.Request = c.Request.WithContext(ctx)
+		taskErr := validateVideoBillingFixture(c, &common.RelayInfo{TaskRelayInfo: &common.TaskRelayInfo{}}, &TaskAdaptor{})
+		assertReferenceVideoClientError(t, taskErr, "content[1].video_url.url", "canceled", "connection open", 0)
+	})
+}
 
-	taskErr := validateBody(t, referenceVideoRequestBody("seedance-2.0", videoServer.URL))
-	if taskErr == nil {
-		t.Fatal("expected validation to reject timed out reference video")
+func assertReferenceVideoClientError(t *testing.T, taskErr *dto.TaskError, field, reason, hint string, httpStatus int) {
+	t.Helper()
+	require.NotNil(t, taskErr)
+	assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
+	assert.Equal(t, "reference_video_duration_unavailable", taskErr.Code)
+	assert.Contains(t, taskErr.Message, field)
+	assert.Contains(t, taskErr.Message, hint)
+	body, err := commonjson.Marshal(taskErr)
+	require.NoError(t, err)
+	assert.NotContains(t, string(body), "private-test-value")
+	var response struct {
+		Data struct {
+			Field      string `json:"field"`
+			Reason     string `json:"reason"`
+			HTTPStatus int    `json:"http_status"`
+		} `json:"data"`
 	}
-	if taskErr.Code != "reference_video_duration_unavailable" {
-		t.Fatalf("expected reference video duration error, got code=%s message=%s", taskErr.Code, taskErr.Message)
-	}
-	if !strings.Contains(taskErr.Message, "timed out") {
-		t.Fatalf("expected timeout message, got %s", taskErr.Message)
-	}
+	require.NoError(t, commonjson.Unmarshal(body, &response))
+	assert.Equal(t, field, response.Data.Field)
+	assert.Equal(t, reason, response.Data.Reason)
+	assert.Equal(t, httpStatus, response.Data.HTTPStatus)
 }
 
 func TestEstimateBillingDoesNotProbeReferenceVideoForUnconfiguredModel(t *testing.T) {
@@ -633,6 +687,7 @@ func TestBuildRequestBodyKeepsSeedanceOpenAIVideosFields(t *testing.T) {
 
 func enableVideoSecondsTestModel(t *testing.T, name string) {
 	t.Helper()
+	require.NoError(t, i18n.Init())
 	opts := config.GlobalConfig.ExportAllConfigs()
 	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(opts)) })
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{

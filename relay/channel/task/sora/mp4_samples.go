@@ -72,8 +72,11 @@ func sampleTableSeconds(table mp4Boxes, scale uint32, media []mp4MediaRange) (fl
 		count := uint64(binary.BigEndian.Uint32(timing[:4]))
 		delta := uint64(binary.BigEndian.Uint32(timing[4:8]))
 		run := count * delta
-		if count == 0 || delta == 0 || count > remaining || run > limit-ticks {
+		if count == 0 || delta == 0 || count > remaining {
 			return 0, errUnverifiedVideoTiming
+		}
+		if run > limit-ticks {
+			return 0, errReferenceVideoTooLong
 		}
 		remaining -= count
 		ticks += run

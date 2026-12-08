@@ -3,13 +3,17 @@ package sora
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 )
 
-var errUnverifiedVideoTiming = errors.New("cannot verify video duration. Supply a non-fragmented MP4/MOV with complete video sample timing within the duration limit")
+var (
+	errUnverifiedVideoTiming = errors.New("cannot verify MP4/MOV video timing")
+	errReferenceVideoTooLong = fmt.Errorf("%w: duration exceeds %d seconds", errUnverifiedVideoTiming, relaycommon.MaxTaskDurationSeconds)
+)
 
 // mp4Boxes 只遍历已读入的字节。按父盒边界切片，避免按媒体声明的样本数分配内存。
 type mp4Boxes []byte
@@ -138,14 +142,20 @@ func movieVideoSeconds(movie mp4Boxes, media []mp4MediaRange) (float64, error) {
 			return 0, errUnverifiedVideoTiming
 		case "trak":
 			seconds, err := trackVideoSeconds(payload, movieScale, media)
+			if errors.Is(err, errReferenceVideoTooLong) {
+				return 0, err
+			}
 			if err != nil {
 				return 0, errUnverifiedVideoTiming
 			}
 			longest = max(longest, seconds)
 		}
 	}
-	if longest == 0 || max(longest, declared) > relaycommon.MaxTaskDurationSeconds {
+	if longest == 0 {
 		return 0, errUnverifiedVideoTiming
+	}
+	if max(longest, declared) > relaycommon.MaxTaskDurationSeconds {
+		return 0, errReferenceVideoTooLong
 	}
 	return max(longest, declared), nil
 }

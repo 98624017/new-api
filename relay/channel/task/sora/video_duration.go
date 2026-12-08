@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -23,43 +24,61 @@ const (
 	defaultReferenceVideoRangeProbeBytes = 1024 * 1024
 )
 
-var referenceVideoDurationProbeTimeout = 45 * time.Second
+var (
+	referenceVideoDurationProbeTimeout = 45 * time.Second
+	errReferenceVideoDownloadTooLarge  = errors.New("reference video download exceeds byte limit")
+)
 
-func referenceVideoURLFromItem(item map[string]any) (string, error) {
-	raw, ok := item["video_url"]
-	if !ok {
-		return "", fmt.Errorf("reference video item missing video_url")
-	}
-	switch v := raw.(type) {
-	case string:
-		if strings.TrimSpace(v) == "" {
-			return "", fmt.Errorf("reference video url is empty")
-		}
-		return strings.TrimSpace(v), nil
-	case map[string]any:
-		url, _ := v["url"].(string)
-		if strings.TrimSpace(url) == "" {
-			return "", fmt.Errorf("reference video url is empty")
-		}
-		return strings.TrimSpace(url), nil
-	default:
-		return "", fmt.Errorf("reference video url has invalid format")
-	}
+type referenceVideoHTTPStatus int
+
+func (s referenceVideoHTTPStatus) Error() string {
+	return fmt.Sprintf("reference video download returned HTTP %d", s)
 }
 
-func measureVideoSeconds(ctx context.Context, generation int, urls []string) (*relaycommon.VideoSeconds, error) {
-	if len(urls) > maxReferenceVideos {
-		return nil, fmt.Errorf("at most %d reference videos are supported", maxReferenceVideos)
+type referenceVideoProblem struct {
+	Field      string `json:"field"`
+	Reason     string `json:"reason"`
+	HTTPStatus int    `json:"http_status,omitempty"`
+}
+
+// 对客只返回已知原因。网络错误可能含素材签名 URL 或代理地址。
+func referenceVideoProbeProblem(field string, err error) *referenceVideoProblem {
+	problem := &referenceVideoProblem{Field: field}
+	var status referenceVideoHTTPStatus
+	var networkErr net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		problem.Reason = "canceled"
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout()):
+		problem.Reason = "timeout"
+	case errors.As(err, &status):
+		problem.Reason = "http_error"
+		problem.HTTPStatus = int(status)
+	case errors.Is(err, errReferenceVideoDownloadTooLarge):
+		problem.Reason = "file_too_large"
+	case errors.Is(err, errReferenceVideoTooLong):
+		problem.Reason = "duration_too_long"
+	case errors.Is(err, errUnverifiedVideoTiming):
+		problem.Reason = "invalid_video"
+	default:
+		problem.Reason = "download_failed"
+	}
+	return problem
+}
+
+func measureVideoSeconds(ctx context.Context, generation int, references []referenceVideo) (*relaycommon.VideoSeconds, *referenceVideoProblem) {
+	if len(references) > maxReferenceVideos {
+		return nil, &referenceVideoProblem{Field: references[maxReferenceVideos].field, Reason: "too_many_videos"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, referenceVideoDurationProbeTimeout)
 	defer cancel()
-	firstIndex := make(map[string]int, len(urls))
+	firstIndex := make(map[string]int, len(references))
 	result := &relaycommon.VideoSeconds{Generation: generation}
-	for i, raw := range urls {
-		raw = strings.TrimSpace(raw)
+	for i, ref := range references {
+		raw := strings.TrimSpace(ref.url)
 		u, err := url.Parse(raw)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
-			return nil, fmt.Errorf("reference video %d requires an HTTP(S) URL", i+1)
+			return nil, &referenceVideoProblem{Field: ref.field, Reason: "invalid_url"}
 		}
 		var probe relaycommon.ReferenceVideoProbe
 		if first, ok := firstIndex[raw]; ok {
@@ -67,14 +86,16 @@ func measureVideoSeconds(ctx context.Context, generation int, urls []string) (*r
 			probe.ReusedFrom = first + 1
 		} else {
 			probe, err = detectReferenceVideoDuration(ctx, raw)
-			if ctx.Err() != nil {
-				return nil, fmt.Errorf("reference video %d duration detection timed out or was canceled", i+1)
+			switch {
+			case ctx.Err() != nil:
+				err = ctx.Err()
+			case err == nil && probe.DurationSeconds > relaycommon.MaxTaskDurationSeconds:
+				err = errReferenceVideoTooLong
+			case err == nil && !(probe.DurationSeconds > 0):
+				err = errUnverifiedVideoTiming
 			}
-			if errors.Is(err, errUnverifiedVideoTiming) {
-				return nil, fmt.Errorf("reference video %d: %w", i+1, errUnverifiedVideoTiming)
-			}
-			if err != nil || !(probe.DurationSeconds > 0 && probe.DurationSeconds <= relaycommon.MaxTaskDurationSeconds) {
-				return nil, fmt.Errorf("cannot measure reference video %d: supply an accessible MP4/MOV with a valid duration", i+1)
+			if err != nil {
+				return nil, referenceVideoProbeProblem(ref.field, err)
 			}
 			firstIndex[raw] = i
 		}
@@ -108,7 +129,7 @@ func fetchReferenceVideoDuration(ctx context.Context, videoURL, rangeHeader stri
 	defer resp.Body.Close()
 	fullResponse := resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNonAuthoritativeInfo
 	if !fullResponse && resp.StatusCode != http.StatusPartialContent {
-		return 0, fmt.Errorf("unexpected status code %d", resp.StatusCode)
+		return 0, referenceVideoHTTPStatus(resp.StatusCode)
 	}
 	readLimit := limit + 1
 	if rangeHeader != "" && fullResponse && resp.ContentLength > limit {
@@ -121,7 +142,7 @@ func fetchReferenceVideoDuration(ctx context.Context, videoURL, rangeHeader stri
 	}
 	received := int64(len(data))
 	if received > limit {
-		return 0, fmt.Errorf("reference video response exceeds %d bytes", limit)
+		return 0, errReferenceVideoDownloadTooLarge
 	}
 	fileSize := received
 	if resp.StatusCode == http.StatusPartialContent {
@@ -137,7 +158,12 @@ func fetchReferenceVideoDuration(ctx context.Context, videoURL, rangeHeader stri
 	if rangeHeader == "" && fileSize != received {
 		return 0, errors.New("incomplete reference video download")
 	}
-	return parseMP4DurationSeconds(data, fileSize)
+	seconds, err := parseMP4DurationSeconds(data, fileSize)
+	if rangeHeader == "" && errors.Is(err, io.ErrUnexpectedEOF) {
+		// 完整响应也缺少索引字节，重导出素材才有机会修复。
+		return 0, errUnverifiedVideoTiming
+	}
+	return seconds, err
 }
 
 func referenceVideoRangeSize(contentRange []string, received int64) (int64, error) {

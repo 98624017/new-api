@@ -1,6 +1,7 @@
 package sora
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -32,13 +34,22 @@ func (a *TaskAdaptor) PrepareVideoSecondBilling(c *gin.Context, info *relaycommo
 	if err != nil {
 		return service.TaskErrorWrapperLocal(err, "invalid_seconds", http.StatusBadRequest)
 	}
-	urls, err := referenceVideoURLs(body, req.Content)
+	references, err := referenceVideos(body, req.Content)
 	if err != nil {
 		return service.TaskErrorWrapperLocal(err, "invalid_reference_videos", http.StatusBadRequest)
 	}
-	measured, err := measureVideoSeconds(c.Request.Context(), seconds, urls)
-	if err != nil {
-		return service.TaskErrorWrapperLocal(err, "reference_video_duration_unavailable", http.StatusBadRequest)
+	measured, problem := measureVideoSeconds(c.Request.Context(), seconds, references)
+	if problem != nil {
+		message := i18n.T(c, "reference_video."+problem.Reason, map[string]any{
+			"Field":      problem.Field,
+			"Status":     problem.HTTPStatus,
+			"MaxMiB":     maxReferenceVideoDownloadBytes() >> 20,
+			"MaxSeconds": relaycommon.MaxTaskDurationSeconds,
+			"MaxVideos":  maxReferenceVideos,
+		})
+		taskErr := service.TaskErrorWrapperLocal(errors.New(message), "reference_video_duration_unavailable", http.StatusBadRequest)
+		taskErr.Data = problem
+		return taskErr
 	}
 	info.VideoSeconds = measured
 	return nil
@@ -66,13 +77,18 @@ func generationSeconds(body map[string]any) (int, error) {
 	return seconds, nil
 }
 
-func referenceVideoURLs(body map[string]any, content []map[string]any) ([]string, error) {
+type referenceVideo struct {
+	field string
+	url   string
+}
+
+func referenceVideos(body map[string]any, content []map[string]any) ([]referenceVideo, error) {
 	for _, key := range []string{"media", "referenceVideos", "reference_video", "video_url", "input_video", "files"} {
 		if _, exists := body[key]; exists {
 			return nil, fmt.Errorf("use reference_videos or content instead of %s for video second pricing", key)
 		}
 	}
-	var urls []string
+	var references []referenceVideo
 	if raw, exists := body["reference_videos"]; exists {
 		if len(content) != 0 {
 			return nil, fmt.Errorf("use either reference_videos or content")
@@ -81,24 +97,31 @@ func referenceVideoURLs(body map[string]any, content []map[string]any) ([]string
 		if !ok {
 			return nil, fmt.Errorf("reference_videos must be an array of URLs")
 		}
-		for _, item := range items {
+		for i, item := range items {
+			field := fmt.Sprintf("reference_videos[%d]", i)
 			url, ok := item.(string)
 			if !ok {
-				return nil, fmt.Errorf("reference_videos must contain URL strings")
+				return nil, fmt.Errorf("%s must be a URL string", field)
 			}
-			urls = append(urls, url)
+			references = append(references, referenceVideo{field: field, url: url})
 		}
-		return urls, nil
+		return references, nil
 	}
-	for _, item := range content {
+	for i, item := range content {
 		if item["type"] != "video_url" {
 			continue
 		}
-		url, err := referenceVideoURLFromItem(item)
-		if err != nil {
-			return nil, err
+		field := fmt.Sprintf("content[%d].video_url", i)
+		value := item["video_url"]
+		if obj, ok := value.(map[string]any); ok {
+			field += ".url"
+			value = obj["url"]
 		}
-		urls = append(urls, url)
+		url, ok := value.(string)
+		if !ok || strings.TrimSpace(url) == "" {
+			return nil, fmt.Errorf("%s must contain a video URL", field)
+		}
+		references = append(references, referenceVideo{field: field, url: url})
 	}
-	return urls, nil
+	return references, nil
 }
