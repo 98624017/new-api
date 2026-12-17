@@ -74,9 +74,9 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	var tokenErr error
 	if !s.relayInfo.IsPlayground {
 		if delta > 0 {
-			tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
+			tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, billingTokenKey(s.relayInfo), delta)
 		} else {
-			tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
+			tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, billingTokenKey(s.relayInfo), -delta)
 		}
 		if tokenErr != nil {
 			// 资金来源已提交，令牌调整失败只能记录日志；标记 settled 防止 Refund 误退资金
@@ -110,7 +110,7 @@ func (s *BillingSession) Refund(c *gin.Context) {
 
 	// 复制需要的值到闭包中
 	tokenId := s.relayInfo.TokenId
-	tokenKey := s.relayInfo.TokenKey
+	tokenKey := billingTokenKey(s.relayInfo)
 	isPlayground := s.relayInfo.IsPlayground
 	tokenConsumed := s.tokenConsumed
 	extraReserved := s.extraReserved
@@ -239,7 +239,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 	if err := s.funding.PreConsume(effectiveQuota); err != nil {
 		// 预扣费失败，回滚令牌额度
 		if s.tokenConsumed > 0 && !s.relayInfo.IsPlayground {
-			if rollbackErr := model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed); rollbackErr != nil {
+			if rollbackErr := model.IncreaseTokenQuota(s.relayInfo.TokenId, billingTokenKey(s.relayInfo), s.tokenConsumed); rollbackErr != nil {
 				common.SysLog(fmt.Sprintf("error rolling back token quota (userId=%d, tokenId=%d, amount=%d, fundingErr=%s): %s",
 					s.relayInfo.UserId, s.relayInfo.TokenId, s.tokenConsumed, err.Error(), rollbackErr.Error()))
 			}
@@ -261,9 +261,13 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 	return nil
 }
 
+func billingTokenKey(info *relaycommon.RelayInfo) string {
+	return model.TokenQuotaKey(info.TokenId, info.TokenKey, info.ManagedToken)
+}
+
 func (s *BillingSession) taskQuotaAccount() model.TaskQuotaAccount {
 	return model.TaskQuotaAccount{
-		UserID: s.relayInfo.UserId, TokenID: s.relayInfo.TokenId, TokenKey: s.relayInfo.TokenKey,
+		UserID: s.relayInfo.UserId, TokenID: s.relayInfo.TokenId, TokenKey: billingTokenKey(s.relayInfo),
 		IsPlayground: s.relayInfo.IsPlayground, SubscriptionID: s.relayInfo.SubscriptionId,
 	}
 }
@@ -283,6 +287,13 @@ func preConsumeTokenQuotaError(err error) *types.NewAPIError {
 		err = errors.New(localTokenQuotaInsufficientMessage)
 	}
 	return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+}
+
+// 令牌预扣还可能因查库或写库失败，只有明确不足时才能向任务网关报告余额不足。
+func IsInsufficientQuota(err *types.NewAPIError) bool {
+	return err.GetErrorCode() == types.ErrorCodeInsufficientUserQuota ||
+		err.GetErrorCode() == types.ErrorCodePreConsumeTokenQuotaFailed &&
+			(strings.HasPrefix(err.Error(), localTokenQuotaInsufficientPrefix) || err.Error() == localTokenQuotaInsufficientMessage)
 }
 
 // shouldTrust 统一信任额度检查，适用于钱包和订阅。

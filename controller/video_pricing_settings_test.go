@@ -23,6 +23,7 @@ func TestVideoPricingSettingsRejectInvalidReplacements(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&model.Option{}))
 	const modeKey = "billing_setting.billing_mode"
 	const exprKey = "billing_setting.billing_expr"
+	const ratioKey = "billing_setting.video_reference_ratio"
 	optionMap := common.OptionMap
 	common.OptionMap = make(map[string]string)
 	t.Cleanup(func() { common.OptionMap = optionMap })
@@ -37,14 +38,20 @@ func TestVideoPricingSettingsRejectInvalidReplacements(t *testing.T) {
 	valid := map[string]string{
 		modeKey:      `{"video":"video_seconds"}`,
 		exprKey:      `{"tiered":"p * 2"}`,
+		ratioKey:     `{"video":0,"tiered":3,"per-call":0.5}`,
 		"ModelPrice": `{"video":0}`,
 	}
 	require.NoError(t, model.UpdateOptionsBulk(valid))
+	assert.Equal(t, 0.0, billing_setting.GetVideoReferenceRatio("video"))
+	assert.Equal(t, 1.0, billing_setting.GetVideoReferenceRatio("tiered"))
+	assert.Equal(t, 1.0, billing_setting.GetVideoReferenceRatio("per-call"))
 
 	for _, tc := range []struct{ key, value string }{
 		{modeKey, "{"}, {modeKey, "null"}, {modeKey, `{"video":null}`},
 		{modeKey, `{"video":"unknown"}`}, {modeKey, `{"per-call":"video_seconds"}`},
 		{exprKey, `{"tiered":"not_defined"}`}, {exprKey, `{"tiered":"-1"}`},
+		{ratioKey, `{"video":null}`}, {ratioKey, `{"video":-1}`}, {ratioKey, `{"video":"0"}`},
+		{ratioKey, `{"video":1e999}`}, {ratioKey, `{" ":1}`}, {ratioKey, "null"},
 		{"ModelPrice", `{"video":null}`}, {"ModelPrice", `{"video":-0.5}`},
 		{"ModelPrice", "null"}, {"billing_setting.unknown", "{}"},
 	} {

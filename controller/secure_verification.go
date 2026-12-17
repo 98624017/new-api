@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -26,8 +28,9 @@ const (
 )
 
 type UniversalVerifyRequest struct {
-	Method string `json:"method"` // "2fa" 或 "passkey"
-	Code   string `json:"code,omitempty"`
+	Method    string          `json:"method"` // "2fa" 或 "passkey"
+	Code      string          `json:"code,omitempty"`
+	ChannelID json.RawMessage `json:"channel_id,omitempty"`
 }
 
 type VerificationStatusResponse struct {
@@ -35,56 +38,41 @@ type VerificationStatusResponse struct {
 	ExpiresAt int64 `json:"expires_at,omitempty"`
 }
 
-// UniversalVerify 通用验证接口
-// 支持 2FA 和 Passkey 验证，验证成功后在 session 中记录时间戳
+// UniversalVerify records profile verification or issues a channel-specific 2FA proof.
 func UniversalVerify(c *gin.Context) {
-	userId := c.GetInt("id")
-	if userId == 0 {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"success": false,
-			"message": "未登录",
-		})
+	user := requireSessionUser(c)
+	if user == nil {
 		return
 	}
 
 	var req UniversalVerifyRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		common.ApiError(c, fmt.Errorf("参数错误: %v", err))
+		common.ApiErrorMsg(c, "验证请求格式无效")
 		return
 	}
-
-	// 获取用户信息
-	user := &model.User{Id: userId}
-	if err := user.FillUserById(); err != nil {
-		common.ApiError(c, fmt.Errorf("获取用户信息失败: %v", err))
-		return
+	var channelID int
+	if req.ChannelID != nil {
+		if err := common.Unmarshal(req.ChannelID, &channelID); err != nil || channelID <= 0 {
+			common.ApiErrorMsg(c, "渠道 ID 必须是正整数")
+			return
+		}
+		if !requireChannelKeyRoot(c, user) {
+			return
+		}
+		if req.Method != secureVerificationMethod2FA {
+			common.ApiErrorMsg(c, "请通过该渠道的 Passkey 验证或输入验证码")
+			return
+		}
 	}
-
-	if user.Status != common.UserStatusEnabled {
-		common.ApiError(c, fmt.Errorf("该用户已被禁用"))
-		return
-	}
-
-	// 检查用户的验证方式
-	twoFA, _ := model.GetTwoFAByUserId(userId)
-	has2FA := twoFA != nil && twoFA.IsEnabled
-
-	passkey, passkeyErr := model.GetPasskeyByUserID(userId)
-	hasPasskey := passkeyErr == nil && passkey != nil
-
-	if !has2FA && !hasPasskey {
-		common.ApiError(c, fmt.Errorf("用户未启用2FA或Passkey"))
-		return
-	}
-
-	// 根据验证方式进行验证
-	var verified bool
-	var verifyMethod string
-	var err error
 
 	switch req.Method {
-	case "2fa":
-		if !has2FA {
+	case secureVerificationMethod2FA:
+		twoFA, err := model.GetTwoFAByUserId(user.Id)
+		if err != nil {
+			common.ApiErrorMsg(c, "无法读取安全验证设置")
+			return
+		}
+		if twoFA == nil || !twoFA.IsEnabled || twoFA.Secret == "" {
 			common.ApiError(c, fmt.Errorf("用户未启用2FA"))
 			return
 		}
@@ -92,16 +80,33 @@ func UniversalVerify(c *gin.Context) {
 			common.ApiError(c, fmt.Errorf("验证码不能为空"))
 			return
 		}
-		verified = validateTwoFactorAuth(twoFA, req.Code)
-		verifyMethod = "2FA"
-
-	case "passkey":
-		if !hasPasskey {
-			common.ApiError(c, fmt.Errorf("用户未启用Passkey"))
+		if channelID != 0 {
+			sessionID, err := channelKeySessionID(c, true)
+			if err == nil {
+				err = sessions.Default(c).Save()
+			}
+			if err != nil {
+				channelKeyVerificationError(c, err)
+				return
+			}
+			proof, err := twoFA.VerifyChannelKeyCode(channelID, sessionID, req.Code)
+			sendChannelKeyProof(c, channelID, secureVerificationMethod2FA, proof, err)
 			return
 		}
-		// Passkey branch only trusts the short-lived marker written by PasskeyVerifyFinish.
-		verified, err = consumePasskeyReady(c)
+		if !validProfileTwoFactorCode(twoFA, req.Code) {
+			common.ApiErrorMsg(c, "验证失败，请检查验证码")
+			return
+		}
+	case secureVerificationMethodPasskey:
+		if _, err := model.GetPasskeyByUserID(user.Id); err != nil {
+			if errors.Is(err, model.ErrPasskeyNotFound) {
+				common.ApiErrorMsg(c, "用户未启用Passkey")
+			} else {
+				common.ApiError(c, err)
+			}
+			return
+		}
+		verified, err := consumePasskeyReady(c)
 		if err != nil {
 			common.ApiError(c, fmt.Errorf("Passkey 验证状态异常: %v", err))
 			return
@@ -110,19 +115,11 @@ func UniversalVerify(c *gin.Context) {
 			common.ApiError(c, fmt.Errorf("请先完成 Passkey 验证"))
 			return
 		}
-		verifyMethod = "Passkey"
-
 	default:
-		common.ApiError(c, fmt.Errorf("不支持的验证方式: %s", req.Method))
+		common.ApiErrorMsg(c, "不支持的验证方式")
 		return
 	}
 
-	if !verified {
-		common.ApiError(c, fmt.Errorf("验证失败，请检查验证码"))
-		return
-	}
-
-	// 验证成功，在 session 中记录时间戳
 	now, err := setSecureVerificationSession(c, req.Method)
 	if err != nil {
 		common.ApiError(c, fmt.Errorf("保存验证状态失败: %v", err))
@@ -130,7 +127,7 @@ func UniversalVerify(c *gin.Context) {
 	}
 
 	// 记录日志
-	model.RecordLog(userId, model.LogTypeSystem, fmt.Sprintf("通用安全验证成功 (验证方式: %s)", verifyMethod))
+	model.RecordLog(user.Id, model.LogTypeSystem, fmt.Sprintf("通用安全验证成功 (验证方式: %s)", req.Method))
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -140,6 +137,15 @@ func UniversalVerify(c *gin.Context) {
 			"expires_at": now + SecureVerificationTimeout,
 		},
 	})
+}
+
+func validProfileTwoFactorCode(twoFA *model.TwoFA, code string) bool {
+	if cleanCode, err := common.ValidateNumericCode(code); err == nil {
+		valid, err := twoFA.ValidateTOTPAndUpdateUsage(cleanCode)
+		return err == nil && valid
+	}
+	valid, err := twoFA.ValidateBackupCodeAndUpdateUsage(code)
+	return err == nil && valid
 }
 
 func setSecureVerificationSession(c *gin.Context, method string) (int64, error) {

@@ -96,3 +96,22 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 	}
 	return nil
 }
+
+// 同步消费的日志和统计按资金方实际扣款记录。钱包或订阅已结算后，
+// 若仅 Token 调整失败，不能把已提交的差额从账目中抹掉。
+func settleUsageQuota(ctx *gin.Context, info *relaycommon.RelayInfo, expected int) int {
+	err := SettleBilling(ctx, info, expected)
+	if err == nil {
+		return expected
+	}
+	charged := info.FinalPreConsumedQuota
+	if session, ok := info.Billing.(*BillingSession); ok {
+		session.mu.Lock()
+		if session.fundingSettled {
+			charged = expected
+		}
+		session.mu.Unlock()
+	}
+	logger.LogError(ctx, fmt.Sprintf("billing settlement failed (expected=%d charged=%d): %v", expected, charged, err))
+	return charged
+}

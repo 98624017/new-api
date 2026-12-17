@@ -769,6 +769,7 @@ export const calculateModelPrice = ({
     return {
       price: displayVal,
       perSecond: getModelBillingUnit(record) === 'second',
+      videoReferenceRatio: record.video_reference_ratio ?? 1,
       isPerToken: false,
       isTokensDisplay: false,
       usedGroup,
@@ -907,6 +908,11 @@ export const getModelPriceItems = (
       label: t('模型价格'),
       value: priceData.price,
       suffix: ` / ${priceData.perSecond ? t('秒') : t('次')}`,
+    },
+    {
+      key: 'videoReferenceRatio',
+      label: t('参考视频系数'),
+      value: priceData.perSecond ? `× ${priceData.videoReferenceRatio}` : null,
     },
   ].filter((item) => item.value !== null && item.value !== undefined && item.value !== '');
 };

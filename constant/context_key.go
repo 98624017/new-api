@@ -13,6 +13,8 @@ const (
 	/* token related keys */
 	ContextKeyTokenUnlimited         ContextKey = "token_unlimited_quota"
 	ContextKeyTokenKey               ContextKey = "token_key"
+	ContextKeyManagedToken           ContextKey = "managed_token"
+	ContextKeyManagedGrantID         ContextKey = "managed_grant_id"
 	ContextKeyTokenId                ContextKey = "token_id"
 	ContextKeyTokenGroup             ContextKey = "token_group"
 	ContextKeyTokenSpecificChannelId ContextKey = "specific_channel_id"

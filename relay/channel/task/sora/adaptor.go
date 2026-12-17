@@ -150,7 +150,7 @@ func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInf
 	}
 
 	if info.VideoSeconds != nil {
-		return map[string]float64{"seconds": float64(info.VideoSeconds.Total())}
+		return map[string]float64{"seconds": info.VideoSeconds.Total()}
 	}
 	seconds, _ := strconv.Atoi(req.Seconds)
 	if seconds == 0 {

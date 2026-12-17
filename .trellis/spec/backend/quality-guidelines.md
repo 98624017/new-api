@@ -59,6 +59,7 @@ Questions to answer:
 - Two valid tokens with the same `user_id` and client IP -> independent request budgets.
 - Repeated requests from one token past its configured budget -> HTTP 429 for that token only.
 - Log time range with no matching current-token rows -> successful empty array.
+- For managed keys, reject malformed, negative or reversed timestamp ranges with HTTP 400. An omitted or zero bound remains open. Equal timestamps are valid. Keep invalid credentials and storage failures distinct from invalid query parameters.
 
 #### 5. Good/Base/Bad Cases
 
@@ -280,7 +281,7 @@ if (validPage !== page) {
 
 #### 1. Scope / Trigger
 
-- Trigger: a local customization changes code, tests, frontend dependencies, embedded frontend assets, or cache initialization.
+- Follow [Verification Baselines](../../../AGENTS.md#verification-baselines) for local changes and reviews. Use [incremental replay](../../../patches/README.md#选择验证基线) to check changed patches. The full gate below applies when full verification is due.
 - Applies to `patches/*.patch`, `scripts/verify_patches.sh`, `web/default`, `web/classic`, `web/shared`, and Go builds that embed frontend `dist` directories.
 
 #### 2. Signatures
@@ -293,7 +294,7 @@ if (validPage !== page) {
 
 #### 3. Contracts
 
-- Applying `patches/001-*.patch` through `patches/012-*.patch` to `PATCH_BASE_REF` must reproduce every patch-owned path byte for byte from the integration tree.
+- Full replay applies all numbered patches in order to `PATCH_BASE_REF` and must reproduce every patch-owned path byte for byte from the integration tree.
 - Patch application alone is not success. The replay tree must install locked Bun dependencies, test shared frontend state, build both frontends, compile Go, and run customization regressions.
 - `web/classic` must explicitly pin `date-fns@2.30.0` and `date-fns-tz@1.3.8` while `web/default` uses its newer dependency line. Do not rely on Bun workspace hoisting to select a compatible transitive version.
 - Build `web/default` and `web/classic` in sequence to limit peak memory. Run `go build ./...` after both builds succeed because Go `embed` consumes both output trees.

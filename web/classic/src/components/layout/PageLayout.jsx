@@ -55,6 +55,7 @@ const PageLayout = () => {
     '/console/log',
     '/console/redemption',
     '/console/user',
+    '/console/parent-accounts',
     '/console/token',
     '/console/midjourney',
     '/console/task',

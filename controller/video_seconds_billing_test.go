@@ -42,20 +42,21 @@ func TestReferenceVideoBillingUsesPublicPriceAndRefundsRecordedCharge(t *testing
 	require.NoError(t, db.Create(&token).Error)
 	groupConfig := ratio_setting.GroupRatio2JSONString()
 	prices := ratio_setting.ModelPrice2JSONString()
-	billing := config.GlobalConfig.ExportAllConfigs()["billing_setting.billing_mode"]
+	withTieredBillingConfig(t, map[string]string{"custom-video": "video_seconds"}, map[string]string{})
 	settings := system_setting.GetFetchSetting()
 	protect := settings.EnableSSRFProtection
 	t.Cleanup(func() {
 		settings.EnableSSRFProtection = protect
 		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(groupConfig))
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
-		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": billing}))
 	})
 	settings.EnableSSRFProtection = false
 	service.InitHttpClient()
 	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"custom-video":0.1}`))
-	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{"custom-video":"video_seconds"}`}))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.video_reference_ratio": `{"custom-video":0.25,"provider-model":3}`,
+	}))
 
 	// 独立编码的 2 秒、25 fps H.264 素材，含普通编辑列表和 50 个样本。
 	clip, err := os.ReadFile("testdata/reference-2s.mp4")
@@ -129,13 +130,15 @@ func TestReferenceVideoBillingUsesPublicPriceAndRefundsRecordedCharge(t *testing
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var task model.Task
 	require.NoError(t, db.First(&task).Error)
-	want := common.QuotaFromFloat(0.1 * common.QuotaPerUnit * 5)
+	want := common.QuotaFromFloat(0.1 * common.QuotaPerUnit * 3.5)
 	require.Equal(t, want, task.Quota)
 	require.NotNil(t, task.PrivateData.BillingContext)
 	seconds := task.PrivateData.BillingContext.VideoSeconds
 	require.NotNil(t, seconds)
 	assert.Equal(t, 3, seconds.Generation)
 	assert.Equal(t, 2, seconds.Reference)
+	assert.Equal(t, 0.25, seconds.Ratio())
+	assert.Equal(t, 3.5, task.PrivateData.BillingContext.OtherRatios["seconds"])
 	require.NoError(t, db.First(&user, user.Id).Error)
 	assert.Equal(t, initialQuota-want, user.Quota)
 	require.NoError(t, db.First(&token, token.Id).Error)
@@ -149,6 +152,8 @@ func TestReferenceVideoBillingUsesPublicPriceAndRefundsRecordedCharge(t *testing
 			VideoSeconds relaycommon.VideoSeconds `json:"video_seconds"`
 		}
 		require.NoError(t, common.UnmarshalJsonStr(entry.Other, &other))
+		assert.Equal(t, 0.25, other.VideoSeconds.Ratio())
+		assert.Equal(t, 3.5, other.VideoSeconds.Total())
 		assert.Equal(t, []relaycommon.ReferenceVideoProbe{
 			{Method: relaycommon.ReferenceVideoHeaderProbe, DurationSeconds: 2},
 		}, other.VideoSeconds.ReferenceProbes)
@@ -161,6 +166,17 @@ func TestReferenceVideoBillingUsesPublicPriceAndRefundsRecordedCharge(t *testing
 	rec = submit("/ref.mp4")
 	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	assert.EqualValues(t, 1, creates.Load())
+
+	// 关闭按秒模式后，即使仍有系数，也不探测或计入参考视频。
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": "{}"}))
+	rec = submit("/no-chunk-map.mp4")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.EqualValues(t, 2, creates.Load())
+	var ordinary model.Task
+	require.NoError(t, db.Last(&ordinary).Error)
+	require.NotNil(t, ordinary.PrivateData.BillingContext)
+	assert.Nil(t, ordinary.PrivateData.BillingContext.VideoSeconds)
+	assert.Equal(t, common.QuotaFromFloat(0.1 * common.QuotaPerUnit * 3), ordinary.Quota)
 }
 
 func TestReferenceVideoRetryReservesBeforeUpstream(t *testing.T) {

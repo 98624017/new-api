@@ -17,6 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { getGroups as getUserGroups } from '@/features/users/api'
+import { t } from 'i18next'
+
 import { api, type ApiRequestConfig } from '@/lib/api'
 
 import type {
@@ -291,19 +293,27 @@ export async function deleteDisabledChannels(): Promise<{
 }
 
 /**
- * Get channel key (requires 2FA verification)
+ * Read a channel key with the proof issued for this action.
  */
 export async function getChannelKey(
   id: number,
-  code?: string
-): Promise<{ success: boolean; message?: string; data?: { key: string } }> {
-  const payload = code ? { code } : undefined
-  const res = await api.post(
+  proof: string,
+  signal: AbortSignal
+): Promise<string> {
+  if (!proof?.trim()) throw new Error(t('Verification failed'))
+  const res = await api.post<{
+    success: boolean
+    message?: string
+    data?: { key?: unknown }
+  }>(
     `/api/channel/${id}/key`,
-    payload,
-    channelActionConfig()
+    undefined,
+    channelActionConfig({ headers: { 'X-Security-Proof': proof }, signal })
   )
-  return res.data
+  if (!res.data?.success || typeof res.data.data?.key !== 'string') {
+    throw new Error(res.data?.message || t('Failed to fetch channel key'))
+  }
+  return res.data.data.key
 }
 
 // ============================================================================

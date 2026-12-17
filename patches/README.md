@@ -13,7 +13,20 @@
 
 ## 使用方法
 
-### 校验补丁（每次合并前必须执行）
+### 选择验证基线
+
+日常开发、审查和本地提交按[仓库规则](../AGENTS.md#verification-baselines)核对本次差异，运行受影响功能和调用方的测试。需要验证补丁时，按以下步骤选择起点。
+
+1. 对照改动前的快照，找出本次新增、修改、删除或调序涉及的最早编号。包含暂存、未暂存和相关未跟踪文件。已验证且未变化的工作区补丁可以复用。
+2. 取该编号之前最近的已验证项目树，核对锁定上游、已应用补丁的顺序和内容。仅凭 `HEAD`、分支名或最大补丁编号无法确认边界。
+3. 缺少对应快照时，可在独立 Git 索引或临时工作树中，从已验证的改动前集成树按倒序撤出**旧版**后续补丁。也可从更早的可信快照顺序补齐。都不可用时，才从锁定上游重建前序补丁并复用结果。
+4. 从选定基线按序应用剩余补丁，核对与集成树的差异，包括本次新增和删除的文件。记录基线提交或树 ID、补丁范围及定向测试结果。增量通过与完整验证分别记录。
+
+例如补丁链到 028 时，改 026 用 025 后的树重放 026 至 028，只改 028 用 027 后的树重放 028。若 024 也有未经验证的改动，就退到 023 后的可信树。
+
+### 完整校验（合并前必须通过）
+
+`make verify-patches` 始终从 001 开始，适用于合并、推送、提 PR、发布、上游换基、重放工具变更或明确要求全量验证的场景。输入与验证环境相同可复用通过记录。下文各补丁中的该命令均为完整校验入口。
 
 ```bash
 make verify-patches
@@ -47,7 +60,7 @@ git apply --3way patches/001-api-key-self-service.patch
 PATCH_BASE_REF=upstream/main make verify-patches
 ```
 
-覆盖基准只用于验证已经针对该提交重建的补丁，不能用来跳过补丁重建。
+覆盖基准只用于验证已经针对该上游提交重建的补丁。`PATCH_BASE_REF` 不会跳过旧补丁，传入已应用补丁的项目树会重复应用。
 
 ### 冲突时手动恢复
 
@@ -807,6 +820,32 @@ OpenAI 图片生成请求在关闭请求体透传时也支持显式 `aspect_rati
 ## 023-video-reference-seconds.patch
 
 在 004、007 等历史补丁后重放本补丁，移除旧运行时计费策略并恢复按公开模型设置的按秒计费。涉及异步视频提交、模型设置、定价展示与回归用例。详见 [023 文档](../docs/customizations/023-video-reference-seconds.md)。
+
+## 024-channel-key-read-proof.patch
+
+回移渠道密钥的逐次验证机制。重放时一并恢复主库凭证模型及迁移、root 会话与因子验证、取钥入口的原子消费，以及两个管理界面的调用和测试。详见 [024 验证及升级说明](../docs/customizations/024-channel-key-read-proof.md)。
+
+## 025-task-submit-rejection.patch
+
+恢复 `controller/relay.go`、`relay/relay_task.go` 和各自的 `relay_task_error_test.go`。保留重选渠道前的上游错误及结构化拒绝码。见 [025 验证说明](../docs/customizations/025-task-submit-rejection.md)。
+
+## 026-unified-parent-account.patch
+
+客户 Key 管理以 025 后源码为对照。管理订单支持超管代办、单把重置和逐次验密复制。个人看板不再提供恢复凭据和候选换钥，历史挂失先重置为停用，再单独恢复。
+
+部署时在各 New API 副本和配套 Worker 同步设置唯一的 `PARENT_MANAGE_ORIGIN`。超管从后端读取地址，保留原入口表、受众、服务标识与启停版本。换域前先停用并解绑旧入口。
+
+在 025 后重放。手动恢复时先核对 `model/parent_*.go`、原生用户和 Token、额度列及迁移，再恢复身份、账本和任务路由、中间件、控制器及扣费和恢复服务。最后恢复 `web/shared/parent-accounts` 与两主题的入口、权限和翻译。运行 `make verify-patches` 并按 [026 联调说明](../docs/customizations/026-unified-parent-account.md) 核验外部依赖。
+
+本补丁还包含普通与受管兑换的增量缓存、视频私有缓存及归档。`/v1/realtime` 保留原生转发和计量。普通与受管任务的终态扣退和旧单恢复由 028 提供。升级后复核 `model/native_credit.go`、`service/quota.go`、`controller/video_proxy.go` 以及任务控制接口的独立限流，避免旧处理与新结算同时运行。
+
+## 027-verify-new-api.patch
+
+恢复 `.agents/skills/verify-new-api/` 下的 `SKILL.md`、`features/`、`verify` 和 `drive.py`，保留两个脚本的执行权限。按 [027 验证说明](../docs/customizations/027-verify-new-api.md) 核对 HTTP 路由并运行四条路径。
+
+## 028-async-task-settlement.patch
+
+在 027 后重放。恢复 `model/task_settlement.go`、`model/task.go`、订阅金额更新及缓存增量，再恢复 `service/task_billing.go`、`service/task_polling.go` 和 026 的已知终态重试修正。同步测试及 `scripts/verify_patches.sh`，按[结算验证](../docs/customizations/028-async-task-settlement.md)核对开关、PostgreSQL 与 SQLite 事务、同名任务和缓存。
 
 ## 补丁维护规范
 

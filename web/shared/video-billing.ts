@@ -23,6 +23,16 @@ export function parseVideoSecondPrice(draft: string | undefined): number | null 
   return Number.isFinite(price) && price >= 0 ? price : null
 }
 
+export function videoPricingExample(price: number, ratio: number) {
+  const seconds = 3 + 5 * ratio
+  return {
+    price: String(price),
+    ratio: String(ratio),
+    seconds: String(seconds),
+    total: String(Number((seconds * price).toPrecision(12))),
+  }
+}
+
 export function getModelBillingUnit(model: {
   quota_type: number
   billing_mode?: string
@@ -63,7 +73,11 @@ export function getVideoCharge(other: {
     return null
   }
 
-  return { generation, reference, total: generation + reference, price }
+  const ratio = 'reference_ratio' in seconds ? seconds.reference_ratio : 1
+  if (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio < 0) return null
+  const total = generation + reference * ratio
+  if (!Number.isFinite(total)) return null
+  return { generation, reference, ratio, total, price }
 }
 
 export function getVideoProbeRows(

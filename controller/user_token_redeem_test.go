@@ -27,11 +27,11 @@ func TestMain(m *testing.M) {
 	common.BatchUpdateEnabled = false
 	common.LogConsumeEnabled = true
 	common.IsMasterNode = true
-	common.SQLitePath = filepath.Join(os.TempDir(), "new-api-controller-token-redeem-test.db")
-
-	if err := os.Remove(common.SQLitePath); err != nil && !os.IsNotExist(err) {
-		panic("failed to clean test db: " + err.Error())
+	dir, err := os.MkdirTemp("", "new-api-controller-test-*")
+	if err != nil {
+		panic(err)
 	}
+	common.SQLitePath = filepath.Join(dir, "token-redeem.db")
 	if err := model.InitDB(); err != nil {
 		panic("failed to init test db: " + err.Error())
 	}
@@ -44,7 +44,9 @@ func TestMain(m *testing.M) {
 
 	code := m.Run()
 	_ = model.CloseDB()
-	_ = os.Remove(common.SQLitePath)
+	if err := os.RemoveAll(dir); err != nil {
+		panic(err)
+	}
 	os.Exit(code)
 }
 
@@ -106,7 +108,7 @@ func seedRedemptionCode(t *testing.T, id int, key string, quota int) {
 
 func makeTokenRedeemRouter() *gin.Engine {
 	router := gin.New()
-	router.POST("/api/token/redeem", middleware.TokenAuthAttemptRateLimit(), middleware.TokenAuthReadOnly(), middleware.TokenCriticalRateLimit(), controller.TokenRedeem)
+	router.POST("/api/token/redeem", middleware.TokenAuthAttemptRateLimit(), middleware.TokenRedeemAuth(), middleware.TokenCriticalRateLimit(), controller.TokenRedeem)
 	return router
 }
 
@@ -234,6 +236,38 @@ func TestTokenRedeem_InvalidToken(t *testing.T) {
 	require.NoError(t, common.Unmarshal([]byte(w.Body.String()), &resp))
 	assert.False(t, resp.Success)
 	assert.Equal(t, "无效的令牌", resp.Message)
+}
+
+func TestTokenRedeemAttemptBindsTargetAndCode(t *testing.T) {
+	truncateTables(t)
+	seedRedeemUser(t, 1, 0)
+	seedRedeemToken(t, 1, 1, "testfirst", 0, 0)
+	seedRedeemToken(t, 2, 1, "testsecond", 0, 0)
+	seedRedemptionCode(t, 1, "attempt-code-a", 150)
+	seedRedemptionCode(t, 2, "attempt-code-b", 250)
+	router := makeTokenRedeemRouter()
+	attempt := common.GetUUID()
+	send := func(token, code string) bool {
+		body, err := common.Marshal(gin.H{"key": code, "attempt_id": attempt})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/api/token/redeem", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer sk-"+token)
+		out := httptest.NewRecorder()
+		router.ServeHTTP(out, req)
+		var response struct {
+			Success bool `json:"success"`
+		}
+		require.NoError(t, common.Unmarshal(out.Body.Bytes(), &response))
+		return response.Success
+	}
+	require.True(t, send("testfirst", "attempt-code-a"))
+	assert.True(t, send("testfirst", "attempt-code-a"))
+	assert.False(t, send("testsecond", "attempt-code-a"))
+	assert.False(t, send("testfirst", "attempt-code-b"))
+	assert.Equal(t, 150, getUserQuotaForTest(t, 1))
+	assert.Equal(t, 150, getTokenRemainQuotaForTest(t, 1))
+	assert.Zero(t, getTokenRemainQuotaForTest(t, 2))
 }
 
 func TestTokenRedeem_InvalidRedemption(t *testing.T) {

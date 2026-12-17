@@ -161,6 +161,10 @@ func RecordLog(userId int, logType int, content string) {
 		return
 	}
 	username, _ := GetUsernameById(userId, false)
+	recordNamedLog(userId, username, logType, content)
+}
+
+func recordNamedLog(userId int, username string, logType int, content string) {
 	log := &Log{
 		UserId:    userId,
 		Username:  username,
@@ -341,6 +345,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 }
 
 type RecordConsumeLogParams struct {
+	ManagedOrderID   string                 `json:"-"`
 	ChannelId        int                    `json:"channel_id"`
 	PromptTokens     int                    `json:"prompt_tokens"`
 	CompletionTokens int                    `json:"completion_tokens"`
@@ -362,6 +367,9 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	logger.LogInfo(c, fmt.Sprintf("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
+	if params.ManagedOrderID != "" {
+		requestId = params.ManagedOrderID
+	}
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
 	createdAt := common.GetTimestamp()
 	otherStr := common.MapToJsonStr(params.Other)
@@ -419,16 +427,17 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 }
 
 type RecordTaskBillingLogParams struct {
-	UserId    int
-	LogType   int
-	Content   string
-	ChannelId int
-	ModelName string
-	Quota     int
-	TokenId   int
-	Group     string
-	Other     map[string]interface{}
-	NodeName  string // 任务发起节点；为空时回退当前节点
+	ManagedOrderID string
+	UserId         int
+	LogType        int
+	Content        string
+	ChannelId      int
+	ModelName      string
+	Quota          int
+	TokenId        int
+	Group          string
+	Other          map[string]interface{}
+	NodeName       string // 任务发起节点；为空时回退当前节点
 }
 
 func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
@@ -448,6 +457,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		Username:  username,
 		CreatedAt: createdAt,
 		Type:      params.LogType,
+		RequestId: params.ManagedOrderID,
 		Content:   params.Content,
 		TokenName: tokenName,
 		ModelName: params.ModelName,

@@ -20,15 +20,23 @@ type Token struct {
 	CreatedTime        int64          `json:"created_time" gorm:"bigint"`
 	AccessedTime       int64          `json:"accessed_time" gorm:"bigint"`
 	ExpiredTime        int64          `json:"expired_time" gorm:"bigint;default:-1"` // -1 means never expired
-	RemainQuota        int            `json:"remain_quota" gorm:"default:0"`
+	RemainQuota        int            `json:"remain_quota" gorm:"type:bigint;default:0"`
 	UnlimitedQuota     bool           `json:"unlimited_quota"`
 	ModelLimitsEnabled bool           `json:"model_limits_enabled"`
 	ModelLimits        string         `json:"model_limits" gorm:"type:text"`
 	AllowIps           *string        `json:"allow_ips" gorm:"default:''"`
-	UsedQuota          int            `json:"used_quota" gorm:"default:0"` // used quota
+	UsedQuota          int            `json:"used_quota" gorm:"type:bigint;default:0"` // used quota
 	Group              string         `json:"group" gorm:"default:''"`
 	CrossGroupRetry    bool           `json:"cross_group_retry"` // 跨分组重试，仅auto分组有效
 	DeletedAt          gorm.DeletedAt `gorm:"index"`
+	ParentID           int            `json:"-" gorm:"index;default:0"`
+	CredentialVersion  int            `json:"-" gorm:"default:0"`
+	ManagedStatus      string         `json:"-" gorm:"size:16"`
+	ManagedMask        string         `json:"-" gorm:"size:32"`
+	ManagedGroup       string         `json:"-" gorm:"size:64"`
+	ManagedOrder       string         `json:"-" gorm:"size:64;index"`
+	LowPoints          string         `json:"-" gorm:"size:20"`
+	Archived           bool           `json:"-"`
 }
 
 func (token *Token) Clean() {
@@ -204,7 +212,7 @@ func ValidateUserToken(key string) (token *Token, err error) {
 			return token, ErrTokenInvalid
 		}
 		if token.ExpiredTime != -1 && token.ExpiredTime < common.GetTimestamp() {
-			if !common.RedisEnabled {
+			if !common.RedisEnabled && token.ParentID == 0 {
 				token.Status = common.TokenStatusExpired
 				err := token.SelectUpdate()
 				if err != nil {
@@ -214,7 +222,7 @@ func ValidateUserToken(key string) (token *Token, err error) {
 			return token, ErrTokenInvalid
 		}
 		if !token.UnlimitedQuota && token.RemainQuota <= 0 {
-			if !common.RedisEnabled {
+			if !common.RedisEnabled && token.ParentID == 0 {
 				token.Status = common.TokenStatusExhausted
 				err := token.SelectUpdate()
 				if err != nil {
@@ -246,40 +254,47 @@ func GetTokenById(id int) (*Token, error) {
 	if id == 0 {
 		return nil, errors.New("id 为空！")
 	}
+	// 按 ID 查询时读库前不知道 Key，无法核对入账版本，不回填按 Key 缓存的余额。
 	token := Token{Id: id}
-	var err error = nil
-	err = DB.First(&token, "id = ?", id).Error
-	if shouldUpdateRedis(true, err) {
-		gopool.Go(func() {
-			if err := cacheSetToken(token); err != nil {
-				common.SysLog("failed to update user status cache: " + err.Error())
-			}
-		})
-	}
+	err := DB.First(&token, "id = ?", id).Error
 	return &token, err
 }
 
 func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
-	defer func() {
-		// Update Redis cache asynchronously on successful DB read
-		if shouldUpdateRedis(fromDB, err) && token != nil {
-			gopool.Go(func() {
-				if err := cacheSetToken(*token); err != nil {
-					common.SysLog("failed to update user status cache: " + err.Error())
-				}
-			})
-		}
-	}()
 	if !fromDB && common.RedisEnabled {
 		// Try Redis first
 		token, err := cacheGetTokenByKey(key)
-		if err == nil {
+		if err == nil && token.ParentID == 0 {
 			return token, nil
 		}
 		// Don't return error - fall through to DB
 	}
-	fromDB = true
-	err = DB.Where(commonKeyCol+" = ?", key).First(&token).Error
+	if !common.RedisEnabled {
+		return GetTokenByKeyUncached(key)
+	}
+	cacheKey := "token:" + common.GenerateHMAC(key)
+	revision := common.RedisCreditRevision(cacheKey)
+	token, err = GetTokenByKeyUncached(key)
+	if err == nil && token.ParentID > 0 && !fromDB {
+		return managedTokenBalance(token)
+	}
+	if err == nil && token.ParentID == 0 && token.Key == key {
+		snapshot := *token
+		gopool.Go(func() {
+			if err := cacheSetTokenAtRevision(snapshot, cacheKey, revision); err != nil {
+				common.SysLog("failed to update token cache: " + err.Error())
+			}
+		})
+	}
+	return token, err
+}
+
+// 入账前核验凭据只读主库，不能让异步水合覆盖缓存中的批量扣款。
+func GetTokenByKeyUncached(key string) (token *Token, err error) {
+	err = parentDB().Where(map[string]any{"key": key}).First(&token).Error
+	if err == nil && token.ParentID != 0 && token.Key != key {
+		return nil, gorm.ErrRecordNotFound
+	}
 	return token, err
 }
 
@@ -291,6 +306,9 @@ func (token *Token) Insert() error {
 
 // Update Make sure your token's fields is completed, because this will update non-zero values
 func (token *Token) Update() (err error) {
+	if token.ParentID != 0 {
+		return ErrParentAsset
+	}
 	defer func() {
 		if shouldUpdateRedis(true, err) {
 			gopool.Go(func() {
@@ -301,12 +319,15 @@ func (token *Token) Update() (err error) {
 			})
 		}
 	}()
-	err = DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
+	err = DB.Model(token).Where("parent_id = 0").Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
 		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry").Updates(token).Error
 	return err
 }
 
 func (token *Token) SelectUpdate() (err error) {
+	if token.ParentID != 0 {
+		return ErrParentAsset
+	}
 	defer func() {
 		if shouldUpdateRedis(true, err) {
 			gopool.Go(func() {
@@ -318,10 +339,17 @@ func (token *Token) SelectUpdate() (err error) {
 		}
 	}()
 	// This can update zero values
-	return DB.Model(token).Select("accessed_time", "status").Updates(token).Error
+	query := DB.Model(token).Where("parent_id = 0")
+	if token.Status == common.TokenStatusExhausted {
+		query = query.Where("remain_quota <= 0 AND status = ?", common.TokenStatusEnabled)
+	}
+	return query.Select("accessed_time", "status").Updates(token).Error
 }
 
 func (token *Token) Delete() (err error) {
+	if token.ParentID != 0 {
+		return ErrParentAsset
+	}
 	defer func() {
 		if shouldUpdateRedis(true, err) {
 			gopool.Go(func() {
@@ -332,7 +360,7 @@ func (token *Token) Delete() (err error) {
 			})
 		}
 	}()
-	err = DB.Delete(token).Error
+	err = DB.Where("parent_id = 0").Delete(token).Error
 	return err
 }
 
@@ -383,6 +411,10 @@ func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
+	if common.BatchUpdateEnabled {
+		queueNativeQuota(BatchUpdateTypeTokenQuota, tokenId, key, quota)
+		return nil
+	}
 	if common.RedisEnabled {
 		gopool.Go(func() {
 			err := cacheIncrTokenQuota(key, int64(quota))
@@ -390,10 +422,6 @@ func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
 				common.SysLog("failed to increase token quota: " + err.Error())
 			}
 		})
-	}
-	if common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeTokenQuota, tokenId, quota)
-		return nil
 	}
 	return increaseTokenQuota(tokenId, quota)
 }
@@ -413,6 +441,10 @@ func DecreaseTokenQuota(id int, key string, quota int) (err error) {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
+	if common.BatchUpdateEnabled {
+		queueNativeQuota(BatchUpdateTypeTokenQuota, id, key, -quota)
+		return nil
+	}
 	if common.RedisEnabled {
 		gopool.Go(func() {
 			err := cacheDecrTokenQuota(key, int64(quota))
@@ -420,10 +452,6 @@ func DecreaseTokenQuota(id int, key string, quota int) (err error) {
 				common.SysLog("failed to decrease token quota: " + err.Error())
 			}
 		})
-	}
-	if common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)
-		return nil
 	}
 	return decreaseTokenQuota(id, quota)
 }
@@ -459,6 +487,12 @@ func BatchDeleteTokens(ids []int, userId int) (int, error) {
 		tx.Rollback()
 		return 0, err
 	}
+	for _, token := range tokens {
+		if token.ParentID != 0 {
+			tx.Rollback()
+			return 0, ErrParentAsset
+		}
+	}
 
 	if err := tx.Where("user_id = ? AND id IN (?)", userId, ids).Delete(&Token{}).Error; err != nil {
 		tx.Rollback()
@@ -483,7 +517,7 @@ func BatchDeleteTokens(ids []int, userId int) (int, error) {
 func GetTokenKeysByIds(ids []int, userId int) ([]Token, error) {
 	var tokens []Token
 	err := DB.Select("id", commonKeyCol).
-		Where("user_id = ? AND id IN (?)", userId, ids).
+		Where("user_id = ? AND id IN (?) AND parent_id = 0", userId, ids).
 		Find(&tokens).Error
 	return tokens, err
 }

@@ -7,24 +7,29 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
-	"github.com/bytedance/gopkg/util/gopool"
 
 	"gorm.io/gorm"
 )
 
 type Redemption struct {
-	Id           int            `json:"id"`
-	UserId       int            `json:"user_id"`
-	Key          string         `json:"key" gorm:"type:char(32);uniqueIndex"`
-	Status       int            `json:"status" gorm:"default:1"`
-	Name         string         `json:"name" gorm:"index"`
-	Quota        int            `json:"quota" gorm:"default:100"`
-	CreatedTime  int64          `json:"created_time" gorm:"bigint"`
-	RedeemedTime int64          `json:"redeemed_time" gorm:"bigint"`
-	Count        int            `json:"count" gorm:"-:all"` // only for api request
-	UsedUserId   int            `json:"used_user_id"`
-	DeletedAt    gorm.DeletedAt `gorm:"index"`
-	ExpiredTime  int64          `json:"expired_time" gorm:"bigint"` // 过期时间，0 表示不过期
+	Id            int            `json:"id"`
+	UserId        int            `json:"user_id"`
+	Key           string         `json:"key" gorm:"type:char(32);uniqueIndex"`
+	Status        int            `json:"status" gorm:"default:1"`
+	Name          string         `json:"name" gorm:"index"`
+	Quota         int            `json:"quota" gorm:"type:bigint;default:100"`
+	CreatedTime   int64          `json:"created_time" gorm:"bigint"`
+	RedeemedTime  int64          `json:"redeemed_time" gorm:"bigint"`
+	Count         int            `json:"count" gorm:"-:all"` // only for api request
+	UsedUserId    int            `json:"used_user_id"`
+	DeletedAt     gorm.DeletedAt `gorm:"index"`
+	ExpiredTime   int64          `json:"expired_time" gorm:"bigint"` // 过期时间，0 表示不过期
+	ParentID      int            `json:"-" gorm:"index;default:0"`
+	ManagedOrder  string         `json:"-" gorm:"size:64;index"`
+	ManagedGroup  string         `json:"-" gorm:"size:64"`
+	TargetTokenID int            `json:"-" gorm:"index;default:0"`
+	ExtractedAt   int64          `json:"-" gorm:"type:bigint;default:0"`
+	ReleaseReason string         `json:"-" gorm:"size:16"`
 }
 
 func GetAllRedemptions(startIdx int, num int) (redemptions []*Redemption, total int64, err error) {
@@ -40,14 +45,14 @@ func GetAllRedemptions(startIdx int, num int) (redemptions []*Redemption, total 
 	}()
 
 	// 获取总数
-	err = tx.Model(&Redemption{}).Count(&total).Error
+	err = tx.Model(&Redemption{}).Where("parent_id = 0").Count(&total).Error
 	if err != nil {
 		tx.Rollback()
 		return nil, 0, err
 	}
 
 	// 获取分页数据
-	err = tx.Order("id desc").Limit(num).Offset(startIdx).Find(&redemptions).Error
+	err = tx.Where("parent_id = 0").Order("id desc").Limit(num).Offset(startIdx).Find(&redemptions).Error
 	if err != nil {
 		tx.Rollback()
 		return nil, 0, err
@@ -72,7 +77,7 @@ func SearchRedemptions(keyword string, status string, startIdx int, num int) (re
 		}
 	}()
 
-	query := tx.Model(&Redemption{})
+	query := tx.Model(&Redemption{}).Where("parent_id = 0")
 
 	if keyword != "" {
 		if id, err := strconv.Atoi(keyword); err == nil {
@@ -131,7 +136,7 @@ func GetRedemptionById(id int) (*Redemption, error) {
 	}
 	redemption := Redemption{Id: id}
 	var err error = nil
-	err = DB.First(&redemption, "id = ?", id).Error
+	err = DB.First(&redemption, "id = ? AND parent_id = 0", id).Error
 	return &redemption, err
 }
 
@@ -139,7 +144,7 @@ func defaultRedemptionLogContent(redemption *Redemption) string {
 	return fmt.Sprintf("通过兑换码充值 %s，兑换码ID %d", logger.LogQuota(redemption.Quota), redemption.Id)
 }
 
-func redeem(key string, userId int, apply func(tx *gorm.DB, redemption *Redemption) (logContent string, err error)) (quota int, err error) {
+func Redeem(key string, userId int) (quota int, err error) {
 	if key == "" {
 		return 0, errors.New("未提供兑换码")
 	}
@@ -147,15 +152,17 @@ func redeem(key string, userId int, apply func(tx *gorm.DB, redemption *Redempti
 		return 0, errors.New("无效的 user id")
 	}
 	redemption := &Redemption{}
-	logContent := ""
 
+	var user User
+	snapshot := captureNativeCredit(userId, "")
+	defer snapshot.release()
 	keyCol := "`key`"
 	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
 		keyCol = `"key"`
 	}
 	common.RandomSleep()
-	err = DB.Transaction(func(tx *gorm.DB) error {
-		err := lockForUpdate(tx).Where(keyCol+" = ?", key).First(redemption).Error
+	err = parentDB().Transaction(func(tx *gorm.DB) error {
+		err := lockForUpdate(tx).Where(keyCol+" = ? AND parent_id = 0", key).First(redemption).Error
 		if err != nil {
 			return errors.New("无效的兑换码")
 		}
@@ -181,71 +188,22 @@ func redeem(key string, userId int, apply func(tx *gorm.DB, redemption *Redempti
 		if result.RowsAffected == 0 {
 			return errors.New("该兑换码已被使用")
 		}
-		if err := tx.Model(&User{}).Where("id = ?", userId).Update("quota", gorm.Expr("quota + ?", redemption.Quota)).Error; err != nil {
+		if err := creditNativeWallet(tx, userId, int64(redemption.Quota)); err != nil {
 			return err
 		}
-		if apply != nil {
-			logContent, err = apply(tx, redemption)
-			if err != nil {
-				return err
-			}
-		}
-		return nil
+		return tx.Select("username").First(&user, userId).Error
 	})
 	if err != nil {
 		common.SysError("redemption failed: " + err.Error())
 		return 0, ErrRedeemFailed
 	}
-	if logContent == "" {
-		logContent = defaultRedemptionLogContent(redemption)
-	}
-	RecordLog(userId, LogTypeTopup, logContent)
+	snapshot.sync(userId, int64(redemption.Quota), nil)
+	recordNamedLog(userId, user.Username, LogTypeTopup, defaultRedemptionLogContent(redemption))
 	return redemption.Quota, nil
 }
 
-func Redeem(key string, userId int) (quota int, err error) {
-	return redeem(key, userId, nil)
-}
-
 func RedeemByToken(key string, userId int, tokenId int, tokenKey string) (quota int, err error) {
-	if tokenId == 0 || tokenKey == "" {
-		return 0, errors.New("无效的令牌")
-	}
-	quota, err = redeem(key, userId, func(tx *gorm.DB, redemption *Redemption) (string, error) {
-		token := &Token{}
-		if err := tx.Select("name").Where("id = ? AND user_id = ?", tokenId, userId).First(token).Error; err != nil {
-			return "", err
-		}
-		result := tx.Model(&Token{}).Where("id = ? AND user_id = ?", tokenId, userId).Updates(
-			map[string]interface{}{
-				"remain_quota":  gorm.Expr("remain_quota + ?", redemption.Quota),
-				"accessed_time": common.GetTimestamp(),
-			},
-		)
-		if result.Error != nil {
-			return "", result.Error
-		}
-		if result.RowsAffected == 0 {
-			return "", errors.New("无效的令牌")
-		}
-		return fmt.Sprintf("%s，兑换到令牌「%s」", defaultRedemptionLogContent(redemption), token.Name), nil
-	})
-	if err != nil {
-		return 0, err
-	}
-	if common.RedisEnabled {
-		gopool.Go(func() {
-			if err := cacheIncrUserQuota(userId, int64(quota)); err != nil {
-				common.SysLog("failed to increase user quota cache after token redeem: " + err.Error())
-			}
-		})
-		gopool.Go(func() {
-			if err := cacheIncrTokenQuota(tokenKey, int64(quota)); err != nil {
-				common.SysLog("failed to increase token quota cache after token redeem: " + err.Error())
-			}
-		})
-	}
-	return quota, nil
+	return RedeemByTokenAttempt(key, userId, tokenId, tokenKey, "")
 }
 
 func (redemption *Redemption) Insert() error {
@@ -254,22 +212,52 @@ func (redemption *Redemption) Insert() error {
 	return err
 }
 
+// 平台旧码兑入受管 Key 后也是来源凭证。条件随写入执行，防止核销前打开的运营页面重新启用旧码。
+func mutableRedemptions() *gorm.DB {
+	managedTarget := DB.Model(&Token{}).Select("1").Where("tokens.id = redemptions.target_token_id AND tokens.parent_id > 0")
+	return DB.Where("parent_id = 0 AND NOT EXISTS (?)", managedTarget)
+}
+
+func (redemption *Redemption) updateNative(fields ...string) error {
+	if redemption.Id <= 0 || redemption.ParentID != 0 {
+		return ErrParentAsset
+	}
+	result := mutableRedemptions().Model(redemption).Select(fields).Updates(redemption)
+	if result.Error != nil || result.RowsAffected != 0 {
+		return result.Error
+	}
+	// MySQL 对值未变化的更新也可返回 0 行，只有已不在可编辑范围内时才拒绝。
+	var count int64
+	if err := mutableRedemptions().Model(&Redemption{}).Where("id = ?", redemption.Id).Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrParentAsset
+	}
+	return nil
+}
+
 func (redemption *Redemption) SelectUpdate() error {
-	// This can update zero values
-	return DB.Model(redemption).Select("redeemed_time", "status").Updates(redemption).Error
+	return redemption.updateNative("redeemed_time", "status")
 }
 
 // Update Make sure your token's fields is completed, because this will update non-zero values
 func (redemption *Redemption) Update() error {
-	var err error
-	err = DB.Model(redemption).Select("name", "status", "quota", "redeemed_time", "expired_time").Updates(redemption).Error
-	return err
+	return redemption.updateNative("name", "status", "quota", "redeemed_time", "expired_time")
 }
 
 func (redemption *Redemption) Delete() error {
-	var err error
-	err = DB.Delete(redemption).Error
-	return err
+	if redemption.Id <= 0 || redemption.ParentID != 0 {
+		return ErrParentAsset
+	}
+	result := mutableRedemptions().Delete(redemption)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrParentAsset
+	}
+	return nil
 }
 
 func DeleteRedemptionById(id int) (err error) {
@@ -286,6 +274,6 @@ func DeleteRedemptionById(id int) (err error) {
 
 func DeleteInvalidRedemptions() (int64, error) {
 	now := common.GetTimestamp()
-	result := DB.Where("status IN ? OR (status = ? AND expired_time != 0 AND expired_time < ?)", []int{common.RedemptionCodeStatusUsed, common.RedemptionCodeStatusDisabled}, common.RedemptionCodeStatusEnabled, now).Delete(&Redemption{})
+	result := mutableRedemptions().Where("status IN ? OR (status = ? AND expired_time != 0 AND expired_time < ?)", []int{common.RedemptionCodeStatusUsed, common.RedemptionCodeStatusDisabled}, common.RedemptionCodeStatusEnabled, now).Delete(&Redemption{})
 	return result.RowsAffected, result.Error
 }

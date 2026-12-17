@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/base64"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -30,7 +31,11 @@ func attachQuotaSaturationToOther(other map[string]interface{}, clamp *common.Qu
 		adminInfo = map[string]interface{}{}
 		other["admin_info"] = adminInfo
 	}
-	adminInfo["quota_saturation"] = clamp.AuditMap()
+	marker := clamp.AuditMap()
+	if math.IsInf(clamp.Original, 0) || math.IsNaN(clamp.Original) {
+		marker["original"] = fmt.Sprint(clamp.Original)
+	}
+	adminInfo["quota_saturation"] = marker
 }
 
 // attachQuotaSaturation records the request's quota clamp (if any) onto the
@@ -94,6 +99,9 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 
 	adminInfo := make(map[string]interface{})
 	adminInfo["use_channel"] = ctx.GetStringSlice("use_channel")
+	if id := relayInfo.ManagedOrderID(); id != "" && id != relayInfo.RequestId {
+		adminInfo["http_request_id"] = relayInfo.RequestId
+	}
 	isMultiKey := common.GetContextKeyBool(ctx, constant.ContextKeyChannelIsMultiKey)
 	if isMultiKey {
 		adminInfo["is_multi_key"] = true

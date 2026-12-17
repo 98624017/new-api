@@ -27,6 +27,8 @@ func TestVideoProxyUsesStoredResultURLForSoraTask(t *testing.T) {
 	resultServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		resultHit = true
 		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("CDN-Cache-Control", "public")
 		_, _ = w.Write([]byte("video-bytes"))
 	}))
 	defer resultServer.Close()
@@ -81,9 +83,41 @@ func TestVideoProxyUsesStoredResultURLForSoraTask(t *testing.T) {
 	router.ServeHTTP(w, req)
 
 	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, []string{"private, no-store"}, w.Header().Values("Cache-Control"))
+	require.Empty(t, w.Header().Get("CDN-Cache-Control"))
 	require.Equal(t, "video-bytes", w.Body.String())
 	require.True(t, resultHit, "expected stored result url to be fetched")
 	require.False(t, upstreamHit, "expected upstream /content not to be fetched when result url is stored")
+}
+
+func TestVideoProxyManagedDataURLRequiresCurrentToken(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, model.DB.Create(&model.Channel{
+		Id: 9202, Type: constant.ChannelTypeSora, Key: "sora-test", Status: common.ChannelStatusEnabled,
+	}).Error)
+	task := &model.Task{
+		TaskID: "task_data", UserId: 9201, TokenId: 9203, ChannelId: 9202,
+		Status: model.TaskStatusSuccess, Progress: "100%",
+		PrivateData: model.TaskPrivateData{ManagedToken: true, ResultURL: "data:video/mp4;base64,dmlkZW8="},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+	for _, tokenID := range []int{9203, 9204} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/videos/task_data/content", nil)
+		c.Params = gin.Params{{Key: "task_id", Value: task.TaskID}}
+		c.Set("id", task.UserId)
+		c.Set("token_id", tokenID)
+		common.SetContextKey(c, constant.ContextKeyManagedToken, true)
+		controller.VideoProxy(c)
+		if tokenID != task.TokenId {
+			require.Equal(t, http.StatusNotFound, w.Code)
+			continue
+		}
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Equal(t, "private, no-store", w.Header().Get("Cache-Control"))
+		require.Equal(t, "video", w.Body.String())
+	}
 }
 
 func allowControllerLocalVideoServers(t *testing.T) {

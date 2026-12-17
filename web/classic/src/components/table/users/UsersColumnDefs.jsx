@@ -29,7 +29,9 @@ import {
   Dropdown,
 } from '@douyinfe/semi-ui';
 import { IconMore } from '@douyinfe/semi-icons';
+import { Link } from 'react-router-dom';
 import {
+  isRoot,
   renderGroup,
   renderNumber,
   renderQuota,
@@ -373,18 +375,28 @@ export const getUsersColumns = ({
       fixed: 'right',
       width: 200,
       render: (text, record, index) =>
-        renderOperations(text, record, {
-          setEditingUser,
-          setShowEditUser,
-          showPromoteModal,
-          showDemoteModal,
-          showEnableDisableModal,
-          showDeleteModal,
-          showResetPasskeyModal,
-          showResetTwoFAModal,
-          showUserSubscriptionsModal,
-          t,
-        }),
+        record.parent_id ? (
+          isRoot() ? (
+            <Link to={`/console/parent-accounts?id=${record.parent_id}`}>
+              {t('Managed billing user')} #{record.parent_id}
+            </Link>
+          ) : (
+            t('Managed billing user')
+          )
+        ) : (
+          renderOperations(text, record, {
+            setEditingUser,
+            setShowEditUser,
+            showPromoteModal,
+            showDemoteModal,
+            showEnableDisableModal,
+            showDeleteModal,
+            showResetPasskeyModal,
+            showResetTwoFAModal,
+            showUserSubscriptionsModal,
+            t,
+          })
+        ),
     },
   ];
 };

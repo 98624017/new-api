@@ -128,7 +128,8 @@ func (t *TwoFA) IncrementFailedAttempts() error {
 		t.LockedUntil = &lockUntil
 	}
 
-	return t.Update()
+	// Concurrent verification may already have recorded successful usage.
+	return DB.Model(t).Select("failed_attempts", "locked_until").Updates(t).Error
 }
 
 // IsLocked 检查账户是否被锁定
@@ -171,8 +172,16 @@ func CreateBackupCodes(userId int, codes []string) error {
 
 // ValidateBackupCode 验证并使用备用码
 func ValidateBackupCode(userId int, code string) (bool, error) {
+	matched, err := findUnusedBackupCode(userId, code)
+	if err != nil || matched == nil {
+		return false, err
+	}
+	return matched.consume(DB)
+}
+
+func findUnusedBackupCode(userId int, code string) (*TwoFABackupCode, error) {
 	if !common.ValidateBackupCode(code) {
-		return false, errors.New("验证码或备用码不正确")
+		return nil, errors.New("验证码或备用码不正确")
 	}
 
 	normalizedCode := common.NormalizeBackupCode(code)
@@ -180,26 +189,23 @@ func ValidateBackupCode(userId int, code string) (bool, error) {
 	// 查找未使用的备用码
 	var backupCodes []TwoFABackupCode
 	if err := DB.Where("user_id = ? AND is_used = false", userId).Find(&backupCodes).Error; err != nil {
-		return false, err
+		return nil, err
 	}
 
 	// 验证备用码
 	for _, bc := range backupCodes {
 		if common.ValidatePasswordAndHash(normalizedCode, bc.CodeHash) {
-			// 标记为已使用
-			now := time.Now()
-			bc.IsUsed = true
-			bc.UsedAt = &now
-
-			if err := DB.Save(&bc).Error; err != nil {
-				return false, err
-			}
-
-			return true, nil
+			return &bc, nil
 		}
 	}
+	return nil, nil
+}
 
-	return false, nil
+func (bc *TwoFABackupCode) consume(db *gorm.DB) (bool, error) {
+	result := db.Model(&TwoFABackupCode{}).
+		Where("id = ? AND user_id = ? AND is_used = ?", bc.Id, bc.UserId, false).
+		Updates(map[string]any{"is_used": true, "used_at": time.Now()})
+	return result.RowsAffected == 1, result.Error
 }
 
 // GetUnusedBackupCodeCount 获取未使用的备用码数量

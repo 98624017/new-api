@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
-import React, { useEffect, useState, useRef, useMemo } from 'react';
+import React, {
+  useEffect,
+  useLayoutEffect,
+  useState,
+  useRef,
+  useMemo,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   API,
@@ -453,30 +459,14 @@ const EditChannelModal = (props) => {
     isModalVisible,
     verificationMethods,
     verificationState,
-    withVerification,
+    startVerification,
     executeVerification,
     cancelVerification,
     setVerificationCode,
     switchVerificationMethod,
   } = useSecureVerification({
-    onSuccess: (result) => {
-      // 验证成功后显示密钥
-      console.log('Verification success, result:', result);
-      if (result && result.success && result.data?.key) {
-        showSuccess(t('密钥获取成功'));
-        setKeyDisplayState({
-          showModal: true,
-          keyData: result.data.key,
-        });
-      } else if (result && result.key) {
-        // 直接返回了 key（没有包装在 data 中）
-        showSuccess(t('密钥获取成功'));
-        setKeyDisplayState({
-          showModal: true,
-          keyData: result.key,
-        });
-      }
-    },
+    onSuccess: (keyData) => setKeyDisplayState({ showModal: true, keyData }),
+    successMessage: t('密钥获取成功'),
   });
 
   // 重置密钥显示状态
@@ -486,6 +476,11 @@ const EditChannelModal = (props) => {
       keyData: '',
     });
   };
+
+  useLayoutEffect(() => {
+    cancelVerification();
+    resetKeyDisplayState();
+  }, [props.visible, channelId, cancelVerification]);
 
   // 重置2FA验证状态
   const reset2FAVerifyState = () => {
@@ -1198,31 +1193,14 @@ const EditChannelModal = (props) => {
     }
   };
 
-  // 查看渠道密钥（透明验证）
+  // 每次查看都验证本次选中的渠道。
   const handleShow2FAModal = async () => {
-    try {
-      // 使用 withVerification 包装，会自动处理需要验证的情况
-      const result = await withVerification(
-        createApiCalls.viewChannelKey(channelId),
-        {
-          title: t('查看渠道密钥'),
-          description: t('为了保护账户安全，请验证您的身份。'),
-          preferredMethod: 'passkey', // 优先使用 Passkey
-        },
-      );
-
-      // 如果直接返回了结果（已验证），显示密钥
-      if (result && result.success && result.data?.key) {
-        showSuccess(t('密钥获取成功'));
-        setKeyDisplayState({
-          showModal: true,
-          keyData: result.data.key,
-        });
-      }
-    } catch (error) {
-      console.error('Failed to view channel key:', error);
-      showError(error.message || t('获取密钥失败'));
-    }
+    if (!channelId) return;
+    resetKeyDisplayState();
+    await startVerification(createApiCalls.viewChannelKey(channelId), {
+      title: t('查看渠道密钥'),
+      description: t('为了保护账户安全，请验证您的身份。'),
+    });
   };
 
   const handleRefreshCodexCredential = async () => {

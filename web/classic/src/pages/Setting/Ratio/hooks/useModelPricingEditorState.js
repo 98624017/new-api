@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useEffect, useMemo, useState } from 'react';
-import { parseVideoSecondPrice } from '../../../../../../shared/video-billing';
+import { parseVideoSecondPrice, videoPricingExample } from '../../../../../../shared/video-billing';
 import { API, showError, showSuccess } from '../../../../helpers';
 import {
   combineBillingExpr,
@@ -32,6 +32,7 @@ const EMPTY_MODEL = {
   name: '',
   billingMode: 'per-token',
   fixedPrice: '',
+  videoReferenceRatio: '1',
   inputPrice: '',
   completionPrice: '',
   lockedCompletionRatio: '',
@@ -169,6 +170,9 @@ const buildModelState = (name, sourceMaps) => {
           ? 'per-request'
           : 'per-token',
     fixedPrice,
+    videoReferenceRatio: billingMode === 'video_seconds'
+      ? toNumericString(sourceMaps.VideoReferenceRatio[name] ?? 1)
+      : '1',
     inputPrice,
     completionRatioLocked: completionRatioMeta.locked,
     lockedCompletionRatio: completionRatioMeta.ratio,
@@ -312,7 +316,7 @@ export const buildSummaryText = (model, t) => {
 
   if (model.billingMode === 'video_seconds') {
     return hasValue(model.fixedPrice)
-      ? `$${model.fixedPrice} / ${t('秒')}`
+      ? `$${model.fixedPrice} / ${t('秒')} · ${t('参考视频系数')} × ${model.videoReferenceRatio}`
       : t('未设置价格');
   }
   if (model.billingMode === 'per-request' && hasValue(model.fixedPrice)) {
@@ -517,13 +521,14 @@ export const buildPreviewRows = (model, t) => {
       },
     ];
     const price = parseVideoSecondPrice(model.fixedPrice);
-    if (model.billingMode === 'video_seconds' && price !== null) {
+    const ratio = parseVideoSecondPrice(model.videoReferenceRatio);
+    if (model.billingMode === 'video_seconds' && price !== null && ratio !== null) {
       rows.push({
         key: 'example',
         label: t('示例'),
         value: t(
-          '生成 3 秒，参考片段分别向上取整（1.2 秒 → 2 秒，2.2 秒 → 3 秒），共 8 秒。按每秒 ${{price}} 计，费用为 ${{total}}。',
-          { price, total: 8 * price },
+          '生成 3 秒 + 参考片段逐段取整（1.2 秒 → 2 秒，2.2 秒 → 3 秒）× {{ratio}} = {{seconds}} 秒。按每秒 ${{price}} 计，费用为 ${{total}}。',
+          videoPricingExample(price, ratio),
         ),
       });
     }
@@ -670,6 +675,7 @@ export function useModelPricingEditorState({
   useEffect(() => {
     const sourceMaps = {
       ModelPrice: parseOptionJSON(options.ModelPrice),
+      VideoReferenceRatio: parseOptionJSON(options['billing_setting.video_reference_ratio']),
       ModelRatio: parseOptionJSON(options.ModelRatio),
       CompletionRatio: parseOptionJSON(options.CompletionRatio),
       CompletionRatioMeta: parseOptionJSON(options.CompletionRatioMeta),
@@ -1000,6 +1006,7 @@ export function useModelPricingEditorState({
           ...model,
           billingMode: selectedModel.billingMode,
           fixedPrice: selectedModel.fixedPrice,
+          videoReferenceRatio: selectedModel.videoReferenceRatio,
           inputPrice: selectedModel.inputPrice,
           completionPrice: selectedModel.completionPrice,
           cachePrice: selectedModel.cachePrice,
@@ -1071,14 +1078,21 @@ export function useModelPricingEditorState({
       };
 
       const tieredOutput = {
+        'billing_setting.video_reference_ratio': {},
         'billing_setting.billing_mode': {},
         'billing_setting.billing_expr': {},
       };
 
       for (const model of models) {
-        if (model.billingMode === 'video_seconds')
+        if (model.billingMode === 'video_seconds') {
+          const ratio = parseVideoSecondPrice(model.videoReferenceRatio);
+          if (ratio === null) throw new Error(t('请输入大于或等于 0 的系数。'));
+          if (ratio !== 1) {
+            tieredOutput['billing_setting.video_reference_ratio'][model.name] = ratio;
+          }
           tieredOutput['billing_setting.billing_mode'][model.name] =
             'video_seconds';
+        }
         if (model.billingMode === 'tiered_expr') {
           const finalBillingExpr = combineBillingExpr(
             model.billingExpr,

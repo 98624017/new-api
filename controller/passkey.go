@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/go-webauthn/webauthn/protocol"
 	webauthnlib "github.com/go-webauthn/webauthn/webauthn"
+	"gorm.io/gorm"
 )
 
 func PasskeyRegisterBegin(c *gin.Context) {
@@ -27,12 +28,8 @@ func PasskeyRegisterBegin(c *gin.Context) {
 		return
 	}
 
-	user, err := getSessionUser(c)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+	user := requireSessionUser(c)
+	if user == nil {
 		return
 	}
 
@@ -91,12 +88,8 @@ func PasskeyRegisterFinish(c *gin.Context) {
 		return
 	}
 
-	user, err := getSessionUser(c)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+	user := requireSessionUser(c)
+	if user == nil {
 		return
 	}
 
@@ -151,12 +144,8 @@ func PasskeyRegisterFinish(c *gin.Context) {
 }
 
 func PasskeyDelete(c *gin.Context) {
-	user, err := getSessionUser(c)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+	user := requireSessionUser(c)
+	if user == nil {
 		return
 	}
 
@@ -177,12 +166,8 @@ func PasskeyDelete(c *gin.Context) {
 }
 
 func PasskeyStatus(c *gin.Context) {
-	user, err := getSessionUser(c)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+	user := requireSessionUser(c)
+	if user == nil {
 		return
 	}
 
@@ -393,15 +378,15 @@ func PasskeyVerifyBegin(c *gin.Context) {
 		return
 	}
 
-	user, err := getSessionUser(c)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+	user := requireSessionUser(c)
+	if user == nil {
 		return
 	}
 
+	channelID, ok := passkeyVerificationTarget(c, user)
+	if !ok {
+		return
+	}
 	credential, err := model.GetPasskeyByUserID(user.Id)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -424,7 +409,19 @@ func PasskeyVerifyBegin(c *gin.Context) {
 		return
 	}
 
-	if err := passkeysvc.SaveSessionData(c, passkeysvc.VerifySessionKey, sessionData); err != nil {
+	sessionKey := passkeysvc.VerifySessionKey
+	if channelID != 0 {
+		sessionID, err := channelKeySessionID(c, true)
+		if err == nil {
+			err = model.RegisterChannelKeyChallenge(user.Id, channelID, sessionID, sessionData.Challenge)
+		}
+		if err != nil {
+			channelKeyVerificationError(c, err)
+			return
+		}
+		sessionKey = channelKeyPasskeySessionKey
+	}
+	if err := passkeysvc.SaveSessionData(c, sessionKey, sessionData); err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -447,15 +444,15 @@ func PasskeyVerifyFinish(c *gin.Context) {
 		return
 	}
 
-	user, err := getSessionUser(c)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+	user := requireSessionUser(c)
+	if user == nil {
 		return
 	}
 
+	channelID, ok := passkeyVerificationTarget(c, user)
+	if !ok {
+		return
+	}
 	wa, err := passkeysvc.BuildWebAuthn(c.Request)
 	if err != nil {
 		common.ApiError(c, err)
@@ -471,20 +468,37 @@ func PasskeyVerifyFinish(c *gin.Context) {
 		return
 	}
 
-	sessionData, err := passkeysvc.PopSessionData(c, passkeysvc.VerifySessionKey)
+	sessionKey := passkeysvc.VerifySessionKey
+	var sessionID string
+	if channelID != 0 {
+		sessionID, err = channelKeySessionID(c, false)
+		if err != nil {
+			channelKeyVerificationError(c, err)
+			return
+		}
+		sessionKey = channelKeyPasskeySessionKey
+	}
+	sessionData, err := passkeysvc.PopSessionData(c, sessionKey)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 
 	waUser := passkeysvc.NewWebAuthnUser(user, credential)
-	_, err = wa.FinishLogin(waUser, *sessionData, c.Request)
+	validated, err := wa.FinishLogin(waUser, *sessionData, c.Request)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	if channelID != 0 {
+		if err := model.ConsumeChannelKeyChallenge(user.Id, channelID, sessionID, sessionData.Challenge); err != nil {
+			channelKeyVerificationError(c, err)
+			return
+		}
+	}
 
 	// 更新凭证的最后使用时间
+	credential.ApplyValidatedCredential(validated)
 	now := time.Now()
 	credential.LastUsedAt = &now
 	if err := model.UpsertPasskeyCredential(credential); err != nil {
@@ -492,6 +506,11 @@ func PasskeyVerifyFinish(c *gin.Context) {
 		return
 	}
 
+	if channelID != 0 {
+		proof, err := model.IssueChannelKeyProof(user.Id, channelID, sessionID, "")
+		sendChannelKeyProof(c, channelID, secureVerificationMethodPasskey, proof, err)
+		return
+	}
 	session := sessions.Default(c)
 	// Mark passkey as ready; /api/verify will convert this into the final secure verification session.
 	session.Set(PasskeyReadySessionKey, time.Now().Unix())
@@ -508,24 +527,27 @@ func PasskeyVerifyFinish(c *gin.Context) {
 	})
 }
 
-func getSessionUser(c *gin.Context) (*model.User, error) {
+func requireSessionUser(c *gin.Context) *model.User {
 	session := sessions.Default(c)
-	idRaw := session.Get("id")
-	if idRaw == nil {
-		return nil, errors.New("未登录")
+	id, ok := session.Get("id").(int)
+	name, _ := session.Get("username").(string)
+	if !ok || id <= 0 || id != c.GetInt("id") || name == "" || c.GetBool("use_access_token") {
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "请使用浏览器登录后重试"})
+		return nil
 	}
-	id, ok := idRaw.(int)
-	if !ok {
-		return nil, errors.New("无效的会话信息")
+	user, err := model.GetUserById(id, false)
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "当前登录用户不存在，请重新登录"})
+	case err != nil:
+		common.SysError(fmt.Sprintf("failed to load session user %d: %v", id, err))
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "暂时无法确认当前登录用户，请稍后重试"})
+	case user.Status != common.UserStatusEnabled:
+		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "该用户已被禁用"})
+	default:
+		return user
 	}
-	user := &model.User{Id: id}
-	if err := user.FillUserById(); err != nil {
-		return nil, err
-	}
-	if user.Status != common.UserStatusEnabled {
-		return nil, errors.New("该用户已被禁用")
-	}
-	return user, nil
+	return nil
 }
 
 func requirePasskeyRegistrationVerification(c *gin.Context, userID int) bool {

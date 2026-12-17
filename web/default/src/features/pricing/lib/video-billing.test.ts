@@ -41,10 +41,15 @@ test('uses the submitted duration snapshot for paid and zero-price log entries',
   const video_seconds = { generation_seconds: 3, reference_seconds: 5 }
   for (const price of [0.1, 0]) {
     assert.deepEqual(getVideoCharge({ model_price: price, video_seconds }), {
-      generation: 3, reference: 5, total: 8, price,
+      generation: 3, reference: 5, ratio: 1, total: 8, price,
     })
   }
 
+  for (const [ratio, total] of [[0, 3], [0.5, 5.5], [2, 13]]) {
+    assert.deepEqual(getVideoCharge({
+      model_price: 0.1, video_seconds: { ...video_seconds, reference_ratio: ratio },
+    }), { generation: 3, reference: 5, ratio, total, price: 0.1 })
+  }
   assert.equal(getVideoCharge({ model_price: 0.1 }), null)
   assert.equal(getVideoCharge({ model_price: 0.1, video_seconds: { generation_seconds: 3 } }), null)
 })

@@ -31,12 +31,14 @@ export type ModelPricingSnapshotInput = {
   audioRatio: string
   audioCompletionRatio: string
   billingMode: string
+  videoReferenceRatio: string
   billingExpr: string
 }
 
 export type ModelPricingSnapshot = {
   name: string
   price?: string
+  videoReferenceRatio?: string
   ratio?: string
   cacheRatio?: string
   createCacheRatio?: string
@@ -146,9 +148,7 @@ export const getPriceDetail = (
       : t('Expression based')
   }
   if (row.billingMode === 'video_seconds') {
-    return t(
-      'Generated seconds plus each reference clip rounded up to a whole second.'
-    )
+    return `${t('Reference video multiplier')} × ${row.videoReferenceRatio ?? '1'}`
   }
   if (row.billingMode === 'per-request') {
     return t('Fixed request price')
@@ -181,6 +181,7 @@ export const buildModelSnapshots = ({
   audioRatio,
   audioCompletionRatio,
   billingMode,
+  videoReferenceRatio,
   billingExpr,
 }: ModelPricingSnapshotInput): ModelPricingSnapshot[] => {
   const priceMap = safeJsonParse<Record<string, number>>(modelPrice, {
@@ -215,6 +216,10 @@ export const buildModelSnapshots = ({
     audioCompletionRatio,
     { fallback: {}, context: 'audio completion ratios' }
   )
+  const videoReferenceMap = safeJsonParse<Record<string, number>>(videoReferenceRatio, {
+    fallback: {},
+    silent: true,
+  })
   const billingModeMap = safeJsonParse<Record<string, string>>(billingMode, {
     fallback: {},
     context: 'billing mode',
@@ -281,6 +286,7 @@ export const buildModelSnapshots = ({
       audioRatio: audio,
       audioCompletionRatio: audioCompletion,
       billingMode: modeForModel === 'video_seconds' ? modeForModel : baseMode,
+      videoReferenceRatio: modeForModel === 'video_seconds' ? String(videoReferenceMap[name] ?? 1) : undefined,
       hasConflict:
         price !== '' &&
         (ratio !== '' ||
@@ -298,6 +304,7 @@ export const getSnapshotSignature = (snapshot?: ModelPricingSnapshot) => {
   if (!snapshot) return ''
   return JSON.stringify({
     price: snapshot.price || '',
+    videoReferenceRatio: snapshot.videoReferenceRatio,
     ratio: snapshot.ratio || '',
     cacheRatio: snapshot.cacheRatio || '',
     createCacheRatio: snapshot.createCacheRatio || '',

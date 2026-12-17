@@ -49,6 +49,7 @@
         "sse.js": "catalog:",
         "unist-util-visit": "^5.0.0",
         "use-debounce": "^10.0.4",
+        "zod": "^4.4.3",
       },
       "devDependencies": {
         "@rsbuild/core": "catalog:",

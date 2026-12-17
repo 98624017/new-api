@@ -711,7 +711,8 @@ func TestReferenceVideoSecondsAcrossRequestFormats(t *testing.T) {
 		a := &TaskAdaptor{}
 		require.Nil(t, a.ValidateRequestAndSetAction(c, info))
 		require.Nil(t, a.PrepareVideoSecondBilling(c, info))
-		assert.Equal(t, &common.VideoSeconds{Generation: 3, Reference: 5, ReferenceProbes: []common.ReferenceVideoProbe{
+		ratio := 1.0
+		assert.Equal(t, &common.VideoSeconds{Generation: 3, Reference: 5, ReferenceRatio: &ratio, ReferenceProbes: []common.ReferenceVideoProbe{
 			{Method: common.ReferenceVideoHeaderProbe, DurationSeconds: 1.2},
 			{Method: common.ReferenceVideoHeaderProbe, DurationSeconds: 2.2},
 		}}, info.VideoSeconds)
@@ -729,6 +730,25 @@ func TestReferenceVideoSecondsAcrossRequestFormats(t *testing.T) {
 				map[string]any{"type": "video_url", "video_url": map[string]any{"url": second.URL}},
 			}, forwarded["content"])
 		}
+	}
+}
+
+func TestReferenceVideoRatioFrozenOnRetry(t *testing.T) {
+	enableVideoSecondsTestModel(t, "movie")
+	allowLocalVideoServers(t)
+	video := newRangeVideoServer(t, referenceMovieMetadata(t, 1200))
+	t.Cleanup(video.Close)
+	for _, tc := range []struct{ ratio, want float64 }{{0, 3}, {0.25, 3.5}, {1.5, 6}} {
+		const key = "billing_setting.video_reference_ratio"
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{key: fmt.Sprintf(`{"movie":%g}`, tc.ratio)}))
+		c := newTaskContext(t, fmt.Sprintf(`{"model":"movie","prompt":"p","duration":3,"reference_videos":[%q]}`, video.URL))
+		info := &common.RelayInfo{OriginModelName: "movie", TaskRelayInfo: &common.TaskRelayInfo{}}
+		a := &TaskAdaptor{}
+		require.Nil(t, validateVideoBillingFixture(c, info, a))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{key: `{"movie":9}`}))
+		require.Nil(t, a.PrepareVideoSecondBilling(c, info))
+		assert.Equal(t, tc.want, a.EstimateBilling(c, info)["seconds"])
+		assert.Equal(t, 2, info.VideoSeconds.Reference)
 	}
 }
 
@@ -759,7 +779,7 @@ func TestReferenceVideoSecondsGenerationAndInputContract(t *testing.T) {
 				return
 			}
 			require.Nil(t, err)
-			assert.Equal(t, &common.VideoSeconds{Generation: tc.want}, info.VideoSeconds)
+			assert.Equal(t, float64(tc.want), info.VideoSeconds.Total())
 			body, buildErr := a.BuildRequestBody(c, info)
 			require.NoError(t, buildErr)
 			var forwarded map[string]any

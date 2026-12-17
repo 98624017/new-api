@@ -223,7 +223,7 @@ function BillingBreakdown(props: {
       { label: t('Billing Mode'), value: t('Video seconds') },
       {
         label: t('Duration'),
-        value: t('{{generation}} s generated + {{reference}} s reference = {{total}} s', video),
+        value: t('{{generation}} s generated + {{reference}} s reference × {{ratio}} = {{total}} s', video),
       },
       {
         label: t('Billing Process'),

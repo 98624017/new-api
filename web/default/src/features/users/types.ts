@@ -34,6 +34,7 @@ export type UserRole = z.infer<typeof userRoleSchema>
 
 export const userSchema = z.object({
   id: z.number(),
+  parent_id: z.number().int().positive().optional(),
   username: z.string(),
   display_name: z.string(),
   password: z.string().optional(),

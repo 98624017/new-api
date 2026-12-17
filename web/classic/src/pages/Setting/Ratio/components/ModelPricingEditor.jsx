@@ -443,13 +443,22 @@ export default function ModelPricingEditor({
                 ) : null}
 
                 {selectedModel.billingMode === 'video_seconds' ? (
-                  <PriceInput
-                    label={t('请输入每秒价格')}
-                    value={selectedModel.fixedPrice}
-                    suffix={`$/${t('秒')}`}
-                    onChange={(value) => handleNumericFieldChange('fixedPrice', value)}
-                    extraText={t('生成秒数加上每段参考视频向上取整后的秒数。')}
-                  />
+                  <>
+                    <PriceInput
+                      label={t('请输入每秒价格')}
+                      value={selectedModel.fixedPrice}
+                      suffix={`$/${t('秒')}`}
+                      onChange={(value) => handleNumericFieldChange('fixedPrice', value)}
+                      extraText={t('每段参考视频先向上取整到秒，再乘以系数。')}
+                    />
+                    <PriceInput
+                      label={t('参考视频系数')}
+                      value={selectedModel.videoReferenceRatio}
+                      suffix='×'
+                      onChange={(value) => handleNumericFieldChange('videoReferenceRatio', value)}
+                      extraText={t('1 表示原价，0.5 表示半价，0 表示参考视频免费。')}
+                    />
+                  </>
                 ) : selectedModel.billingMode === 'per-request' ? (
                   <PriceInput
                     label={t('固定价格')}

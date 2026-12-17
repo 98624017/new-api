@@ -47,6 +47,8 @@ TASK_REFUND_RESTORE_TOKEN_QUOTA=false
 
 ## 4. 业务规则
 
+当前集成树在 002 基础上叠加 [028 异步任务终态结算](028-async-task-settlement.md)。以下为 002 初始约定。028 区分 Token 已删除和临时读写失败，后者会回滚本次结算。同一退款入口也处理符合条件的超时和普通 Suno 失败。生产计划显式设置 `TASK_REFUND_RESTORE_TOKEN_QUOTA=true`，其他环境默认值不变。
+
 - 仅对走 `videos` 异步轮询链路的任务生效
 - 仅对进入失败终态的任务生效
 - 成功终态不触发额外 token 恢复

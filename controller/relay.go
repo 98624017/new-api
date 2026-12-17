@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -163,6 +164,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	} else {
 		newAPIError = service.PreConsumeBilling(c, priceData.QuotaToPreConsume, relayInfo)
 		if newAPIError != nil {
+			if relayInfo.ManagedGrantID != "" && service.IsInsufficientQuota(newAPIError) {
+				c.Header("X-Banana-Result", "rejected")
+				newAPIError = types.NewErrorWithStatusCode(model.ErrParentShortfall, types.ErrorCodeInsufficientUserQuota,
+					http.StatusPaymentRequired, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+			}
 			return
 		}
 	}
@@ -187,6 +193,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
+	grantID := relayInfo.ManagedGrantID
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.RetryIndex = retryParam.GetRetry()
@@ -209,6 +216,23 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
+
+		// 一次网关派发只消费一次授权。免费、免预扣和渠道重试都沿用同一份报价。
+		if grantID != "" {
+			if err := model.DispatchParentGrant(grantID, relayInfo.TokenId, priceData.QuotaToPreConsume); err != nil {
+				if model.IsParentGrantDenied(err) || errors.Is(err, model.ErrParentGrantExpired) {
+					c.Header("X-Banana-Result", "rejected")
+					newAPIError = types.NewErrorWithStatusCode(errors.New("任务授权或计费条件已更改，请重新核对"), types.ErrorCodeInvalidRequest,
+						http.StatusConflict, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+				} else {
+					logger.LogError(c, fmt.Sprintf("dispatch image task %s: %v", grantID, err))
+					newAPIError = types.NewErrorWithStatusCode(errors.New("暂时无法确认派发授权"), types.ErrorCodeUpdateDataError,
+						http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+				}
+				return
+			}
+			grantID = ""
+		}
 
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
@@ -522,7 +546,7 @@ func RelayTask(c *gin.Context) {
 			channel = lockedCh
 			if retryParam.GetRetry() > 0 {
 				if setupErr := middleware.SetupContextForSelectedChannel(c, channel, relayInfo.OriginModelName); setupErr != nil {
-					taskErr = service.TaskErrorWrapperLocal(setupErr.Err, "setup_locked_channel_failed", http.StatusInternalServerError)
+					logger.LogError(c, "setup_locked_channel_failed: "+setupErr.Error())
 					break
 				}
 			}
@@ -531,7 +555,10 @@ func RelayTask(c *gin.Context) {
 			channel, channelErr = getChannel(c, relayInfo, retryParam)
 			if channelErr != nil {
 				logger.LogError(c, channelErr.Error())
-				taskErr = service.TaskErrorWrapperLocal(channelErr.Err, "get_channel_failed", http.StatusInternalServerError)
+				// 重选渠道失败不能掩盖前一次提交结果：上游可能已受理任务。
+				if taskErr == nil {
+					taskErr = taskChannelSelectionError(channelErr)
+				}
 				break
 			}
 		}
@@ -578,6 +605,20 @@ func RelayTask(c *gin.Context) {
 	recordSubmittedTask(c, relayInfo, result)
 }
 
+func taskChannelSelectionError(channelErr *types.NewAPIError) *dto.TaskError {
+	code := string(channelErr.GetErrorCode())
+	if code == "" {
+		code = string(types.ErrorCodeGetChannelFailed)
+	}
+	statusCode := channelErr.StatusCode
+	if statusCode < http.StatusBadRequest || statusCode > 599 {
+		statusCode = http.StatusInternalServerError
+	}
+	return service.TaskErrorWrapperLocal(channelErr.Err, code, statusCode)
+}
+
+var taskAuditID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,512}$`)
+
 func recordSubmittedTask(c *gin.Context, relayInfo *relaycommon.RelayInfo, result *relay.TaskSubmitResult) {
 	chargedQuota := result.Quota
 	if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
@@ -585,7 +626,6 @@ func recordSubmittedTask(c *gin.Context, relayInfo *relaycommon.RelayInfo, resul
 		logger.LogError(c, fmt.Sprintf("task %s settlement failed (quoted=%d, charged=%d): %s", relayInfo.PublicTaskID, result.Quota, chargedQuota, settleErr))
 	}
 	relayInfo.PriceData.Quota = chargedQuota
-	service.LogTaskConsumption(c, relayInfo)
 
 	task := model.InitTask(result.Platform, relayInfo)
 	task.PrivateData.UpstreamTaskID = result.UpstreamTaskID
@@ -607,8 +647,24 @@ func recordSubmittedTask(c *gin.Context, relayInfo *relaycommon.RelayInfo, resul
 	task.Data = result.TaskData
 	task.Action = relayInfo.Action
 	if insertErr := task.Insert(); insertErr != nil {
-		common.SysError("insert task error: " + insertErr.Error())
+		// 上游已受理。插入结果不确定时只留核对依据，禁止重提或自动退款。
+		fingerprint := fmt.Sprintf("%x", common.Sha256Raw([]byte(result.UpstreamTaskID)))
+		logger.LogError(c, fmt.Sprintf("task %s needs reconciliation after submission (channel=%d token=%d charged=%d upstream_sha256=%s insert=%T)",
+			task.TaskID, task.ChannelId, task.TokenId, chargedQuota, fingerprint, insertErr))
+		admin := map[string]any{
+			"task_id": task.TaskID, "http_request_id": relayInfo.RequestId, "upstream_sha256": fingerprint,
+			"charged_quota": chargedQuota, "billing_source": relayInfo.BillingSource, "subscription_id": relayInfo.SubscriptionId,
+		}
+		if taskAuditID.MatchString(result.UpstreamTaskID) {
+			admin["upstream_task_id"] = result.UpstreamTaskID
+		}
+		model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
+			ManagedOrderID: task.TaskID, UserId: task.UserId, TokenId: task.TokenId, ChannelId: task.ChannelId,
+			ModelName: relayInfo.OriginModelName, LogType: model.LogTypeSystem, Content: "任务已受理，入库结果待核对",
+			Other: map[string]any{"admin_info": admin},
+		})
 	}
+	service.LogTaskConsumption(c, relayInfo)
 }
 
 // respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）

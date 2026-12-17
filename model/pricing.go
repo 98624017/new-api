@@ -34,6 +34,7 @@ type Pricing struct {
 	EnableGroup            []string                `json:"enable_groups"`
 	SupportedEndpointTypes []constant.EndpointType `json:"supported_endpoint_types"`
 	BillingMode            string                  `json:"billing_mode,omitempty"`
+	VideoReferenceRatio    *float64                `json:"video_reference_ratio,omitempty"`
 	BillingExpr            string                  `json:"billing_expr,omitempty"`
 	PricingVersion         string                  `json:"pricing_version,omitempty"`
 }
@@ -402,6 +403,8 @@ func updatePricing() {
 		}
 		if billingMode := billing_setting.GetBillingMode(model); billingMode == billing_setting.BillingModeVideoSeconds {
 			pricing.BillingMode = billingMode
+			ratio := billing_setting.GetVideoReferenceRatio(model)
+			pricing.VideoReferenceRatio = &ratio
 		} else if billingMode == billing_setting.BillingModeTieredExpr {
 			if expr, ok := billing_setting.GetBillingExpr(model); ok && strings.TrimSpace(expr) != "" {
 				pricing.BillingMode = billingMode

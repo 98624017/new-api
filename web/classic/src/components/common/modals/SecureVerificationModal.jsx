@@ -71,9 +71,17 @@ const SecureVerificationModal = ({
     }
   }, [visible]);
 
+  const handleVerify = async () => {
+    try {
+      await onVerify(method, code);
+    } catch {
+      // 验证错误已由 hook 显示。
+    }
+  };
+
   const handleKeyDown = (e) => {
     if (e.key === 'Enter' && code.trim() && !loading && method === '2fa') {
-      onVerify(method, code);
+      handleVerify();
     }
     if (e.key === 'Escape' && !loading) {
       onCancel();
@@ -168,7 +176,8 @@ const SecureVerificationModal = ({
                     value={code}
                     onChange={onCodeChange}
                     size='large'
-                    maxLength={8}
+                    autoComplete='one-time-code'
+                    maxLength={9}
                     onKeyDown={handleKeyDown}
                     autoFocus={method === '2fa'}
                     disabled={loading}
@@ -223,7 +232,7 @@ const SecureVerificationModal = ({
                     type='primary'
                     loading={loading}
                     disabled={!code.trim() || loading}
-                    onClick={() => onVerify(method, code)}
+                    onClick={handleVerify}
                   >
                     {t('验证')}
                   </Button>
@@ -305,7 +314,7 @@ const SecureVerificationModal = ({
                     type='primary'
                     loading={loading}
                     disabled={loading}
-                    onClick={() => onVerify(method)}
+                    onClick={handleVerify}
                   >
                     {t('验证 Passkey')}
                   </Button>

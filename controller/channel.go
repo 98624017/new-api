@@ -409,12 +409,31 @@ func GetChannel(c *gin.Context) {
 	return
 }
 
-// GetChannelKey 获取渠道密钥（需要通过安全验证中间件）
-// 此函数依赖 SecureVerificationRequired 中间件，确保用户已通过安全验证
+// GetChannelKey consumes a proof for this channel before reading the secret.
 func GetChannelKey(c *gin.Context) {
 	channelId, err := strconv.Atoi(c.Param("id"))
+	if err != nil || channelId <= 0 {
+		common.ApiErrorMsg(c, "渠道 ID 必须是正整数")
+		return
+	}
+	user := requireSessionUser(c)
+	if user == nil {
+		return
+	}
+	if !requireChannelKeyRoot(c, user) {
+		return
+	}
+	proof := c.GetHeader("X-Security-Proof")
+	if proof == "" {
+		c.JSON(http.StatusForbidden, gin.H{"success": false, "code": "VERIFICATION_REQUIRED", "message": "需要安全验证"})
+		return
+	}
+	sessionID, err := channelKeySessionID(c, false)
+	if err == nil {
+		err = model.ConsumeChannelKeyProof(user.Id, channelId, sessionID, proof)
+	}
 	if err != nil {
-		common.ApiError(c, fmt.Errorf("渠道ID格式错误: %v", err))
+		channelKeyVerificationError(c, err)
 		return
 	}
 
@@ -444,23 +463,6 @@ func GetChannelKey(c *gin.Context) {
 			"key": channel.Key,
 		},
 	})
-}
-
-// validateTwoFactorAuth 统一的2FA验证函数
-func validateTwoFactorAuth(twoFA *model.TwoFA, code string) bool {
-	// 尝试验证TOTP
-	if cleanCode, err := common.ValidateNumericCode(code); err == nil {
-		if isValid, _ := twoFA.ValidateTOTPAndUpdateUsage(cleanCode); isValid {
-			return true
-		}
-	}
-
-	// 尝试验证备用码
-	if isValid, err := twoFA.ValidateBackupCodeAndUpdateUsage(code); err == nil && isValid {
-		return true
-	}
-
-	return false
 }
 
 // validateChannel 通用的渠道校验函数

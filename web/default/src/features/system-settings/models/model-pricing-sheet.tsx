@@ -165,6 +165,7 @@ export const ModelPricingEditorPanel = forwardRef<
     defaultValues: {
       name: '',
       price: '',
+      videoReferenceRatio: '1',
       ratio: '',
       cacheRatio: '',
       createCacheRatio: '',
@@ -182,6 +183,7 @@ export const ModelPricingEditorPanel = forwardRef<
       form.reset({
         name: editData.name,
         price: editData.price || '',
+        videoReferenceRatio: editData.videoReferenceRatio ?? '1',
         ratio: editData.ratio || '',
         cacheRatio: editData.cacheRatio || '',
         createCacheRatio: editData.createCacheRatio || '',
@@ -198,6 +200,7 @@ export const ModelPricingEditorPanel = forwardRef<
       form.reset({
         name: '',
         price: '',
+        videoReferenceRatio: '1',
         ratio: '',
         cacheRatio: '',
         createCacheRatio: '',
@@ -416,6 +419,15 @@ export const ModelPricingEditorPanel = forwardRef<
       return false
     }
     if (
+      pricingMode === 'video_seconds' &&
+      parseVideoSecondPrice(form.getValues('videoReferenceRatio')) === null
+    ) {
+      form.setError('videoReferenceRatio', {
+        message: t('Enter a multiplier of 0 or more.'),
+      })
+      return false
+    }
+    if (
       pricingMode === 'per-token' &&
       toNumberOrNull(promptPrice) === null &&
       laneConfigs.some(
@@ -629,7 +641,7 @@ export const ModelPricingEditorPanel = forwardRef<
                               <FieldDescription>
                                 {pricingMode === 'video_seconds'
                                   ? t(
-                                      'Generated seconds plus each reference clip rounded up to a whole second.'
+                                      'Each reference clip is rounded up to whole seconds before applying the multiplier.'
                                     )
                                   : t(
                                       'Cost in USD per request, regardless of tokens used.'
@@ -640,6 +652,33 @@ export const ModelPricingEditorPanel = forwardRef<
                           </FormItem>
                         )}
                       />
+                      {pricingMode === 'video_seconds' && (
+                        <FormField
+                          control={form.control}
+                          name='videoReferenceRatio'
+                          render={({ field }) => (
+                            <FormItem>
+                              <FieldLabel htmlFor='video-reference-ratio'>
+                                {t('Reference video multiplier')}
+                              </FieldLabel>
+                              <FormControl>
+                                <Input
+                                  {...field}
+                                  id='video-reference-ratio'
+                                  type='number'
+                                  min={0}
+                                  step='any'
+                                  inputMode='decimal'
+                                />
+                              </FormControl>
+                              <FieldDescription>
+                                {t('1 charges the full rate, 0.5 charges half, and 0 makes references free.')}
+                              </FieldDescription>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
+                      )}
                     </FieldGroup>
                   </TabsContent>
 

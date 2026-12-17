@@ -270,6 +270,7 @@ func migrateDB() error {
 
 	err := DB.AutoMigrate(
 		&Channel{},
+		&ChannelKeyProof{},
 		&Token{},
 		&User{},
 		&PasskeyCredential{},
@@ -312,7 +313,13 @@ func migrateDB() error {
 			return err
 		}
 	}
-	return nil
+	return migrateParentModels()
+}
+
+func migrateParentModels() error {
+	models := append(ParentAccessModels(), ParentLedgerModels()...)
+	models = append(models, ParentTaskModels()...)
+	return DB.AutoMigrate(models...)
 }
 
 func migrateDBFast() error {
@@ -324,6 +331,7 @@ func migrateDBFast() error {
 		name  string
 	}{
 		{&Channel{}, "Channel"},
+		{&ChannelKeyProof{}, "ChannelKeyProof"},
 		{&Token{}, "Token"},
 		{&User{}, "User"},
 		{&PasskeyCredential{}, "PasskeyCredential"},
@@ -383,6 +391,9 @@ func migrateDBFast() error {
 		if err := DB.AutoMigrate(&SubscriptionPlan{}); err != nil {
 			return err
 		}
+	}
+	if err := migrateParentModels(); err != nil {
+		return err
 	}
 	common.SysLog("database migrated")
 	return nil

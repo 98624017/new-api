@@ -146,8 +146,30 @@
 
 ### 023-video-reference-seconds
 
-- 在模型定价中为指定模型启用生成和参考时长计费，按生成秒数加逐段向上取整的参考视频秒数收费。替代 004 和 007 的环境变量双倍策略。
+- 在模型定价中为指定模型启用生成和参考时长计费，按生成秒数加逐段向上取整的参考视频秒数乘以该模型的参考系数收费。系数默认 1。替代 004 和 007 的环境变量双倍策略。
 - 覆盖模型设置、异步任务、账单明细和退款快照。见 [使用与迁移](023-video-reference-seconds.md)。
+
+### 024-channel-key-read-proof
+
+- root 管理员在 Default 和 Classic 中查看渠道密钥时，每次均针对选中的渠道完成二次验证。各副本通过主数据库共享一次性凭证状态。
+- 对应补丁及升级说明见 [逐渠道取钥验证](024-channel-key-read-proof.md)。
+
+### 025-task-submit-rejection
+
+- [保留任务提交错误分类](025-task-submit-rejection.md)，避免重选渠道失败掩盖首次提交结果。
+
+### 026-unified-parent-account
+
+- 统一母账号与独立计费用户，支持批量开 Key、追加、发码、归档、单把验密复制、原 Token 重置与超管代办。受管消费沿用原生计费与重试。
+- [接线、升级和验证](026-unified-parent-account.md)覆盖主库、Worker、网关及个人看板。
+
+### 027-verify-new-api
+
+- [网关 HTTP 验证技能](027-verify-new-api.md)用独立的 SQLite 实例验证会话、令牌、模型目录和聊天消费，保留脱敏证据。
+
+### 028-async-task-settlement
+
+- [异步任务终态结算](028-async-task-settlement.md)将普通任务终态、资金来源和对应 Key 的变动同事务提交，隔离不同渠道复用的上游任务号，保留受管任务已知结果的恢复能力。
 
 ## 上游同步标准流程
 
@@ -165,7 +187,9 @@
 4. 补充最小回归测试
 5. 更新本文件的二开清单
 
-## 推荐验证命令
+## 验证范围
+
+本地开发和审查按[验证基线规则](../../AGENTS.md#verification-baselines)运行定向检查。增量重放复用最早受影响补丁之前的已验证项目树，见[基线选择示例](../../patches/README.md#选择验证基线)。合并前须通过以下完整验证。
 
 ```bash
 make verify-patches

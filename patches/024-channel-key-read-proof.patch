@@ -1,0 +1,3432 @@
+diff --git a/controller/audit.go b/controller/audit.go
+index 4de0c500dc103045aab98607e27a85f34f4939bc..964e2416dd13e84c95c7154d02b91c7e797ffab4 100644
+--- a/controller/audit.go
++++ b/controller/audit.go
+@@ -36,6 +36,7 @@ var auditContentTemplates = map[string]string{
+ 	"channel.delete_batch":       "Batch deleted ${count} channels",
+ 	"channel.delete_disabled":    "Deleted all disabled channels (${count})",
+ 	"channel.key_view":           "Viewed channel key ${name} (ID: ${id})",
++	"channel.key_verification":   "Verified channel key read (ID: ${id}) using ${method}",
+ 	"channel.tag_disable":        "Disabled channels with tag ${tag}",
+ 	"channel.tag_enable":         "Enabled channels with tag ${tag}",
+ 	"channel.tag_edit":           "Edited channels with tag ${tag}",
+diff --git a/controller/channel.go b/controller/channel.go
+index a2b5687ab31954fde30019b6b8cbc18738290acd..807251b2bc8c652f26ddedc27698cbda6e3ca507 100644
+--- a/controller/channel.go
++++ b/controller/channel.go
+@@ -409,12 +409,31 @@ func GetChannel(c *gin.Context) {
+ 	return
+ }
+ 
+-// GetChannelKey 获取渠道密钥（需要通过安全验证中间件）
+-// 此函数依赖 SecureVerificationRequired 中间件，确保用户已通过安全验证
++// GetChannelKey consumes a proof for this channel before reading the secret.
+ func GetChannelKey(c *gin.Context) {
+ 	channelId, err := strconv.Atoi(c.Param("id"))
++	if err != nil || channelId <= 0 {
++		common.ApiErrorMsg(c, "渠道 ID 必须是正整数")
++		return
++	}
++	user := requireSessionUser(c)
++	if user == nil {
++		return
++	}
++	if !requireChannelKeyRoot(c, user) {
++		return
++	}
++	proof := c.GetHeader("X-Security-Proof")
++	if proof == "" {
++		c.JSON(http.StatusForbidden, gin.H{"success": false, "code": "VERIFICATION_REQUIRED", "message": "需要安全验证"})
++		return
++	}
++	sessionID, err := channelKeySessionID(c, false)
++	if err == nil {
++		err = model.ConsumeChannelKeyProof(user.Id, channelId, sessionID, proof)
++	}
+ 	if err != nil {
+-		common.ApiError(c, fmt.Errorf("渠道ID格式错误: %v", err))
++		channelKeyVerificationError(c, err)
+ 		return
+ 	}
+ 
+@@ -446,23 +465,6 @@ func GetChannelKey(c *gin.Context) {
+ 	})
+ }
+ 
+-// validateTwoFactorAuth 统一的2FA验证函数
+-func validateTwoFactorAuth(twoFA *model.TwoFA, code string) bool {
+-	// 尝试验证TOTP
+-	if cleanCode, err := common.ValidateNumericCode(code); err == nil {
+-		if isValid, _ := twoFA.ValidateTOTPAndUpdateUsage(cleanCode); isValid {
+-			return true
+-		}
+-	}
+-
+-	// 尝试验证备用码
+-	if isValid, err := twoFA.ValidateBackupCodeAndUpdateUsage(code); err == nil && isValid {
+-		return true
+-	}
+-
+-	return false
+-}
+-
+ // validateChannel 通用的渠道校验函数
+ func validateChannel(channel *model.Channel, isAdd bool) error {
+ 	// 校验 channel settings
+diff --git a/controller/channel_key_passkey_integration_test.go b/controller/channel_key_passkey_integration_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb9363d2dc254b71e4fd921e9071b4cc2a7e768d
+--- /dev/null
++++ b/controller/channel_key_passkey_integration_test.go
+@@ -0,0 +1,143 @@
++package controller
++
++import (
++	"bytes"
++	"crypto/ed25519"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/binary"
++	"net/http"
++	"net/http/cookiejar"
++	"net/http/httptest"
++	"net/url"
++	"strconv"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/middleware"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/QuantumNous/new-api/setting/system_setting"
++	"github.com/gin-contrib/sessions"
++	"github.com/gin-contrib/sessions/cookie"
++	"github.com/gin-gonic/gin"
++	"github.com/go-webauthn/webauthn/protocol"
++	"github.com/go-webauthn/webauthn/protocol/webauthncbor"
++	"github.com/go-webauthn/webauthn/protocol/webauthncose"
++	"github.com/stretchr/testify/require"
++)
++
++// A test authenticator signs the challenge returned by the real begin handler.
++func signChannelReadAssertion(t *testing.T, privateKey ed25519.PrivateKey, credentialID []byte, rpID string, challenge string) []byte {
++	t.Helper()
++	clientData, err := common.Marshal(protocol.CollectedClientData{
++		Type: protocol.AssertCeremony, Challenge: challenge, Origin: "https://" + rpID,
++	})
++	require.NoError(t, err)
++
++	rpHash := sha256.Sum256([]byte(rpID))
++	flags := protocol.FlagUserPresent | protocol.FlagUserVerified
++	authData := append(rpHash[:], byte(flags))
++	authData = binary.BigEndian.AppendUint32(authData, 1)
++	clientHash := sha256.Sum256(clientData)
++	signature := ed25519.Sign(privateKey, append(bytes.Clone(authData), clientHash[:]...))
++
++	id := base64.RawURLEncoding.EncodeToString(credentialID)
++	body, err := common.Marshal(gin.H{
++		"id": id, "rawId": id, "type": "public-key",
++		"response": protocol.AuthenticatorAssertionResponse{
++			AuthenticatorResponse: protocol.AuthenticatorResponse{ClientDataJSON: clientData},
++			AuthenticatorData:     authData, Signature: signature,
++		},
++	})
++	require.NoError(t, err)
++	return body
++}
++
++func TestChannelKeyPasskeyAuthorizesOneRead(t *testing.T) {
++	db := setupModelListControllerTestDB(t)
++	require.NoError(t, db.AutoMigrate(&model.PasskeyCredential{}, &model.ChannelKeyProof{}, &model.Log{}))
++	root := &model.User{Username: "channel-key-test", Role: common.RoleRootUser, Status: common.UserStatusEnabled}
++	require.NoError(t, db.Create(root).Error)
++	channel := &model.Channel{Id: 42, Name: "fixture", Key: "fixture-channel-secret"}
++	require.NoError(t, db.Create(channel).Error)
++
++	const rpID = "new-api.test"
++	const origin = "https://" + rpID
++	settings := system_setting.GetPasskeySettings()
++	previous := *settings
++	t.Cleanup(func() { *settings = previous })
++	*settings = system_setting.PasskeySettings{Enabled: true, RPDisplayName: "New API test", RPID: rpID, Origins: origin, UserVerification: "required"}
++
++	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
++	require.NoError(t, err)
++	coseKey, err := webauthncbor.Marshal(map[int]any{
++		1: webauthncose.OctetKey, 3: webauthncose.AlgEdDSA, -1: 6, -2: []byte(publicKey),
++	})
++	require.NoError(t, err)
++	credentialID := []byte("registered-test-authenticator")
++	require.NoError(t, db.Create(&model.PasskeyCredential{
++		UserID: root.Id, CredentialID: base64.StdEncoding.EncodeToString(credentialID),
++		PublicKey: base64.StdEncoding.EncodeToString(coseKey),
++	}).Error)
++
++	router := gin.New()
++	router.Use(sessions.Sessions("session", cookie.NewStore([]byte("local-passkey-test-signing-key"))))
++	router.POST("/login", func(c *gin.Context) { setupLogin(root, c) })
++	router.POST("/begin", middleware.UserAuth(), PasskeyVerifyBegin)
++	router.POST("/finish", middleware.UserAuth(), PasskeyVerifyFinish)
++	router.POST("/channel/:id/key", middleware.RootAuth(), GetChannelKey)
++	jar, err := cookiejar.New(nil)
++	require.NoError(t, err)
++	post := func(path string, payload []byte, proof string) *httptest.ResponseRecorder {
++		req := httptest.NewRequest(http.MethodPost, origin+path, bytes.NewReader(payload))
++		req.Header.Set("Content-Type", "application/json")
++		req.Header.Set("New-Api-User", strconv.Itoa(root.Id))
++		if proof != "" {
++			req.Header.Set("X-Security-Proof", proof)
++		}
++		for _, sessionCookie := range jar.Cookies(req.URL) {
++			req.AddCookie(sessionCookie)
++		}
++		out := httptest.NewRecorder()
++		router.ServeHTTP(out, req)
++		jar.SetCookies(req.URL, out.Result().Cookies())
++		return out
++	}
++
++	require.Equal(t, http.StatusOK, post("/login", nil, "").Code)
++	begin := post("/begin?channel_id=42", nil, "")
++	var started struct {
++		Data struct{ Options protocol.CredentialAssertion }
++	}
++	require.NoError(t, common.Unmarshal(begin.Body.Bytes(), &started))
++	challenge := started.Data.Options.Response.Challenge.String()
++	require.NotEmpty(t, challenge)
++	assertion := signChannelReadAssertion(t, privateKey, credentialID, rpID, challenge)
++	finish := post("/finish?channel_id=42", assertion, "")
++	var verified struct {
++		Success bool
++		Data    struct{ Proof string }
++	}
++	require.NoError(t, common.Unmarshal(finish.Body.Bytes(), &verified))
++	require.True(t, verified.Success, finish.Body.String())
++	require.NotEmpty(t, verified.Data.Proof)
++
++	read := post("/channel/42/key", nil, verified.Data.Proof)
++	var result struct {
++		Success bool
++		Data    struct{ Key string }
++	}
++	require.NoError(t, common.Unmarshal(read.Body.Bytes(), &result))
++	require.True(t, result.Success)
++	require.Equal(t, channel.Key, result.Data.Key)
++	repeated := post("/channel/42/key", nil, verified.Data.Proof)
++	require.Equal(t, http.StatusForbidden, repeated.Code)
++	require.NotContains(t, repeated.Body.String(), channel.Key)
++
++	// A browser retry with the original ceremony cookie can never issue a second proof.
++	jar.SetCookies(&url.URL{Scheme: "https", Host: rpID}, begin.Result().Cookies())
++	repeatedFinish := post("/finish?channel_id=42", assertion, "")
++	require.Equal(t, http.StatusForbidden, repeatedFinish.Code)
++	require.NotContains(t, repeatedFinish.Body.String(), `"proof"`)
++}
+diff --git a/controller/channel_key_session_error_test.go b/controller/channel_key_session_error_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e96fdef764f670f3e79af7a30aaa2e7440ffc3eb
+--- /dev/null
++++ b/controller/channel_key_session_error_test.go
+@@ -0,0 +1,46 @@
++package controller
++
++import (
++	"net/http"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestChannelKeySessionUserErrors(t *testing.T) {
++	router, root := channelKeyTwoFactorFixture(t)
++	browser := newChannelKeyTestBrowser(t, router, root.Id)
++	checkDenial := func(t *testing.T, wantStatus int) {
++		t.Helper()
++		verification := browser.verify("123456", 41)
++		assert.Equal(t, wantStatus, verification.status)
++		assert.False(t, verification.Success)
++		assert.Empty(t, verification.Data.Proof)
++
++		read := browser.post("/channel/41/key", nil, "")
++		assert.Equal(t, wantStatus, read.status)
++		assert.False(t, read.Success)
++		assert.Empty(t, read.Data.Key)
++	}
++
++	checkDenial(t, http.StatusUnauthorized)
++	require.True(t, browser.post("/login", nil, "").Success)
++	t.Run("unavailable user database", func(t *testing.T) {
++		db := openTokenControllerTestDB(t)
++		sqlDB, err := db.DB()
++		require.NoError(t, err)
++		require.NoError(t, sqlDB.Close())
++		checkDenial(t, http.StatusServiceUnavailable)
++	})
++	// The same browser can resume verification once the user database is back.
++	require.Equal(t, "VERIFICATION_REQUIRED", browser.post("/channel/41/key", nil, "").Code)
++
++	require.NoError(t, model.DB.Model(root).Update("status", common.UserStatusDisabled).Error)
++	checkDenial(t, http.StatusForbidden)
++
++	require.NoError(t, model.DB.Delete(root).Error)
++	checkDenial(t, http.StatusUnauthorized)
++}
+diff --git a/controller/channel_key_verification.go b/controller/channel_key_verification.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..cad73d564a8b3d385cc3ad99264bf0e2d5030748
+--- /dev/null
++++ b/controller/channel_key_verification.go
+@@ -0,0 +1,88 @@
++package controller
++
++import (
++	"crypto/rand"
++	"encoding/base64"
++	"errors"
++	"net/http"
++	"strconv"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/gin-contrib/sessions"
++	"github.com/gin-gonic/gin"
++)
++
++const (
++	channelKeySessionKey        = "channel_key_login_nonce"
++	channelKeyPasskeySessionKey = "channel_key_passkey_session"
++)
++
++func rotateChannelKeySession(session sessions.Session) (string, error) {
++	var nonce [32]byte
++	if _, err := rand.Read(nonce[:]); err != nil {
++		return "", err
++	}
++	id := base64.RawURLEncoding.EncodeToString(nonce[:])
++	session.Set(channelKeySessionKey, id)
++	return id, nil
++}
++
++// Existing signed-in browsers receive a nonce when starting an authenticated
++// verification. The caller persists the session before consuming a factor.
++func channelKeySessionID(c *gin.Context, allowCreate bool) (string, error) {
++	session := sessions.Default(c)
++	if id, ok := session.Get(channelKeySessionKey).(string); ok && id != "" {
++		return id, nil
++	}
++	if !allowCreate {
++		return "", model.ErrChannelKeyProofInvalid
++	}
++	return rotateChannelKeySession(session)
++}
++
++func requireChannelKeyRoot(c *gin.Context, user *model.User) bool {
++	if user.Role != common.RoleRootUser || c.GetInt("role") != common.RoleRootUser ||
++		sessions.Default(c).Get("role") != common.RoleRootUser {
++		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "需要超级管理员权限"})
++		return false
++	}
++	return true
++}
++
++func sendChannelKeyProof(c *gin.Context, channelID int, method, proof string, err error) {
++	if err != nil {
++		channelKeyVerificationError(c, err)
++		return
++	}
++	recordManageAudit(c, "channel.key_verification", map[string]any{"id": channelID, "method": method})
++	c.Header("Cache-Control", "no-store")
++	common.ApiSuccess(c, gin.H{"proof": proof})
++}
++
++func channelKeyVerificationError(c *gin.Context, err error) {
++	switch {
++	case errors.Is(err, model.ErrChannelKeyCodeInvalid):
++		common.ApiErrorMsg(c, "验证失败，请检查验证码")
++	case errors.Is(err, model.ErrChannelKeyProofInvalid):
++		c.JSON(http.StatusForbidden, gin.H{"success": false, "code": "VERIFICATION_INVALID", "message": "安全验证已失效，请重新验证"})
++	case errors.Is(err, model.ErrChannelKeyFactorUsed):
++		c.JSON(http.StatusForbidden, gin.H{"success": false, "code": "VERIFICATION_INVALID", "message": "此验证码已使用，请使用新的验证码"})
++	default:
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "安全验证暂不可用，请稍后重试"})
++	}
++}
++
++func passkeyVerificationTarget(c *gin.Context, user *model.User) (int, bool) {
++	values, present := c.Request.URL.Query()["channel_id"]
++	if !present {
++		return 0, true
++	}
++	if len(values) == 1 {
++		if id, err := strconv.Atoi(values[0]); err == nil && id > 0 {
++			return id, requireChannelKeyRoot(c, user)
++		}
++	}
++	common.ApiErrorMsg(c, "渠道 ID 必须是正整数")
++	return 0, false
++}
+diff --git a/controller/channel_key_verification_test.go b/controller/channel_key_verification_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..dfa9cc81ec2fa31897df2bfb54143efacec8d40f
+--- /dev/null
++++ b/controller/channel_key_verification_test.go
+@@ -0,0 +1,216 @@
++package controller
++
++import (
++	"bytes"
++	"net/http"
++	"net/http/cookiejar"
++	"net/http/httptest"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/middleware"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/gin-contrib/sessions"
++	"github.com/gin-contrib/sessions/cookie"
++	"github.com/gin-gonic/gin"
++	"github.com/pquerna/otp/totp"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++const channelKeyTestSeed = "JBSWY3DPEHPK3PXP"
++
++type channelKeyTestResponse struct {
++	status  int
++	Success bool
++	Code    string
++	Data    struct {
++		Key      string
++		Proof    string
++		Verified bool
++	}
++}
++
++type channelKeyTestBrowser struct {
++	t       *testing.T
++	router  *gin.Engine
++	userID  int
++	cookies *cookiejar.Jar
++	token   string
++}
++
++func newChannelKeyTestBrowser(t *testing.T, router *gin.Engine, userID int) *channelKeyTestBrowser {
++	t.Helper()
++	jar, err := cookiejar.New(nil)
++	require.NoError(t, err)
++	return &channelKeyTestBrowser{t: t, router: router, userID: userID, cookies: jar}
++}
++
++func (b *channelKeyTestBrowser) post(path string, payload gin.H, proof string) channelKeyTestResponse {
++	b.t.Helper()
++	body, err := common.Marshal(payload)
++	require.NoError(b.t, err)
++	req := httptest.NewRequest(http.MethodPost, "https://new-api.test"+path, bytes.NewReader(body))
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("New-Api-User", strconv.Itoa(b.userID))
++	req.Header.Set("X-Security-Proof", proof)
++	req.Header.Set("Authorization", b.token)
++	for _, cookie := range b.cookies.Cookies(req.URL) {
++		req.AddCookie(cookie)
++	}
++	out := httptest.NewRecorder()
++	b.router.ServeHTTP(out, req)
++	b.cookies.SetCookies(req.URL, out.Result().Cookies())
++	resp := channelKeyTestResponse{status: out.Code}
++	require.NoError(b.t, common.Unmarshal(out.Body.Bytes(), &resp))
++	return resp
++}
++
++func (b *channelKeyTestBrowser) verify(code string, channelID int) channelKeyTestResponse {
++	b.t.Helper()
++	return b.post("/verify", gin.H{"method": "2fa", "code": code, "channel_id": channelID}, "")
++}
++
++func channelKeyTwoFactorFixture(t *testing.T) (*gin.Engine, *model.User) {
++	t.Helper()
++	db := openTokenControllerTestDB(t)
++	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TwoFA{}, &model.TwoFABackupCode{},
++		&model.PasskeyCredential{}, &model.ChannelKeyProof{}, &model.Channel{}, &model.Log{}))
++	root := &model.User{Username: "channel-key-fixture", Role: common.RoleRootUser, Status: common.UserStatusEnabled}
++	root.SetAccessToken("synthetic-management-token")
++	require.NoError(t, db.Create(root).Error)
++	require.NoError(t, db.Create(&model.TwoFA{UserId: root.Id, Secret: channelKeyTestSeed, IsEnabled: true}).Error)
++	require.NoError(t, db.Create(&model.PasskeyCredential{UserID: root.Id, CredentialID: "dGVzdA==", PublicKey: "dGVzdA=="}).Error)
++	require.NoError(t, db.Create(&model.Channel{Id: 41, Name: "fixture", Key: "fixture-secret-one"}).Error)
++	require.NoError(t, db.Create(&model.Channel{Id: 42, Name: "second", Key: "fixture-secret-two"}).Error)
++
++	router := gin.New()
++	router.Use(sessions.Sessions("session", cookie.NewStore([]byte("local-fixture-signing-key"))))
++	router.POST("/login", func(c *gin.Context) { setupLogin(root, c) })
++	router.POST("/old-login", func(c *gin.Context) {
++		s := sessions.Default(c)
++		s.Set("id", root.Id)
++		s.Set("username", root.Username)
++		s.Set("role", root.Role)
++		s.Set("status", root.Status)
++		s.Set(SecureVerificationSessionKey, time.Now().Unix())
++		s.Set(secureVerificationMethodSessionKey, secureVerificationMethod2FA)
++		s.Set(PasskeyReadySessionKey, time.Now().Unix())
++		require.NoError(t, s.Save())
++		common.ApiSuccess(c, nil)
++	})
++	router.POST("/verify", middleware.UserAuth(), UniversalVerify)
++	router.POST("/channel/:id/key", middleware.UserAuth(), GetChannelKey)
++	return router, root
++}
++
++func TestChannelKeyTwoFactorProofScope(t *testing.T) {
++	router, root := channelKeyTwoFactorFixture(t)
++	browser := newChannelKeyTestBrowser(t, router, root.Id)
++	require.True(t, browser.post("/old-login", nil, "").Success)
++	require.Equal(t, "VERIFICATION_REQUIRED", browser.post("/channel/41/key", nil, "").Code)
++	assert.False(t, browser.post("/verify", gin.H{"method": "passkey", "channel_id": 41}, "").Success)
++	profile := browser.post("/verify", gin.H{"method": "passkey"}, "")
++	require.True(t, profile.Data.Verified)
++	assert.Empty(t, profile.Data.Proof)
++	assert.Equal(t, "VERIFICATION_REQUIRED", browser.post("/channel/41/key", nil, "").Code)
++
++	code, err := totp.GenerateCode(channelKeyTestSeed, time.Now())
++	require.NoError(t, err)
++	for _, invalidID := range []any{nil, 0, -5, 1.5, "41"} {
++		resp := browser.post("/verify", gin.H{"method": "2fa", "channel_id": invalidID, "code": code}, "")
++		assert.False(t, resp.Success)
++		assert.Empty(t, resp.Data.Proof)
++	}
++	proof := browser.verify(code, 41).Data.Proof
++	require.NotEmpty(t, proof)
++	assert.Equal(t, "VERIFICATION_INVALID", browser.verify(code[:3]+" "+code[3:], 42).Code)
++
++	secondLogin := newChannelKeyTestBrowser(t, router, root.Id)
++	require.True(t, secondLogin.post("/login", nil, "").Success)
++	assert.Equal(t, "VERIFICATION_INVALID", secondLogin.verify(code, 42).Code)
++	assert.Equal(t, "VERIFICATION_INVALID", secondLogin.post("/channel/41/key", nil, proof).Code)
++	assert.Equal(t, "VERIFICATION_INVALID", browser.post("/channel/42/key", nil, proof).Code)
++	read := browser.post("/channel/41/key", nil, proof)
++	require.True(t, read.Success)
++	assert.Equal(t, "fixture-secret-one", read.Data.Key)
++	assert.Equal(t, "VERIFICATION_INVALID", browser.post("/channel/41/key", nil, proof).Code)
++
++	var logs []model.Log
++	require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeManage).Order("id").Find(&logs).Error)
++	require.Len(t, logs, 2)
++	for i, action := range []string{"channel.key_verification", "channel.key_view"} {
++		var entry struct {
++			Op struct {
++				Action string
++				Params map[string]any
++			}
++			AdminInfo struct {
++				AuthMethod string `json:"auth_method"`
++			} `json:"admin_info"`
++		}
++		require.NoError(t, common.UnmarshalJsonStr(logs[i].Other, &entry))
++		assert.Equal(t, root.Id, logs[i].UserId)
++		assert.Equal(t, "session", entry.AdminInfo.AuthMethod)
++		assert.Equal(t, action, entry.Op.Action)
++		assert.Equal(t, float64(41), entry.Op.Params["id"])
++		if i == 0 {
++			assert.Equal(t, map[string]any{"id": float64(41), "method": "2fa"}, entry.Op.Params)
++		}
++		for _, sensitive := range []string{code, proof, channelKeyTestSeed, read.Data.Key} {
++			assert.NotContains(t, logs[i].Content+logs[i].Other, sensitive)
++		}
++	}
++}
++
++func TestChannelKeyBackupCodeRequiresCurrentRootLogin(t *testing.T) {
++	router, root := channelKeyTwoFactorFixture(t)
++	const backup = "ABCD-1234"
++	require.NoError(t, model.CreateBackupCodes(root.Id, []string{backup, "WXYZ-4321"}))
++	browser := newChannelKeyTestBrowser(t, router, root.Id)
++	browser.token = root.GetAccessToken()
++	assert.Equal(t, http.StatusUnauthorized, browser.verify(backup, 41).status)
++	assert.Equal(t, http.StatusUnauthorized, browser.post("/channel/41/key", nil, "test").status)
++	browser.token = ""
++
++	require.True(t, browser.post("/old-login", nil, "").Success)
++	require.True(t, browser.post("/login", nil, "").Success)
++	assert.False(t, browser.post("/verify", gin.H{"method": "passkey"}, "").Success)
++	browser.userID++
++	assert.Equal(t, http.StatusUnauthorized, browser.verify(backup, 41).status)
++	browser.userID = root.Id
++	proof := browser.verify(strings.ToLower(strings.ReplaceAll(backup, "-", "")), 41).Data.Proof
++	require.NotEmpty(t, proof)
++	assert.False(t, browser.verify(backup, 42).Success)
++
++	require.True(t, browser.post("/login", nil, "").Success)
++	assert.Equal(t, "VERIFICATION_INVALID", browser.post("/channel/41/key", nil, proof).Code)
++	next := browser.verify("WXYZ-4321", 41).Data.Proof
++	require.NotEmpty(t, next)
++	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", root.Id).Update("role", common.RoleAdminUser).Error)
++	assert.Equal(t, http.StatusForbidden, browser.verify(backup, 42).status)
++	read := browser.post("/channel/41/key", nil, next)
++	assert.Equal(t, http.StatusForbidden, read.status)
++	assert.Empty(t, read.Data.Key)
++}
++
++func TestChannelKeyBackupCodeSurvivesSessionSaveFailure(t *testing.T) {
++	router, root := channelKeyTwoFactorFixture(t)
++	router.POST("/unwritable-session/verify", middleware.UserAuth(), func(c *gin.Context) {
++		sessions.Default(c).Set("unencodable-test-value", func() {})
++		UniversalVerify(c)
++	})
++	const backup = "ABCD-1234"
++	require.NoError(t, model.CreateBackupCodes(root.Id, []string{backup}))
++	browser := newChannelKeyTestBrowser(t, router, root.Id)
++	require.True(t, browser.post("/old-login", nil, "").Success)
++	rejected := browser.post("/unwritable-session/verify", gin.H{"method": "2fa", "code": backup, "channel_id": 41}, "")
++	require.Equal(t, http.StatusInternalServerError, rejected.status)
++	assert.Empty(t, rejected.Data.Proof)
++	proof := browser.verify(backup, 41).Data.Proof
++	require.NotEmpty(t, proof)
++	assert.True(t, browser.post("/channel/41/key", nil, proof).Success)
++}
+diff --git a/controller/model_list_test.go b/controller/model_list_test.go
+index 55334b1bf43c92c8dd4c1c6b505a4b3bca2732e0..821c0d100a627172c7f1cde33d64ff247851a7d8 100644
+--- a/controller/model_list_test.go
++++ b/controller/model_list_test.go
+@@ -40,6 +40,10 @@ func setupModelListControllerTestDB(t *testing.T) *gorm.DB {
+ 	initModelListColumnNames(t)
+ 
+ 	gin.SetMode(gin.TestMode)
++	previousDB := model.DB
++	previousLogDB := model.LOG_DB
++	previousMainDatabaseType := common.MainDatabaseType()
++	previousLogDatabaseType := common.LogDatabaseType()
+ 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+ 	common.RedisEnabled = false
+ 
+@@ -52,6 +56,9 @@ func setupModelListControllerTestDB(t *testing.T) *gorm.DB {
+ 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Channel{}, &model.Ability{}, &model.Model{}, &model.Vendor{}))
+ 
+ 	t.Cleanup(func() {
++		model.DB = previousDB
++		model.LOG_DB = previousLogDB
++		common.SetDatabaseTypes(previousMainDatabaseType, previousLogDatabaseType)
+ 		sqlDB, err := db.DB()
+ 		if err == nil {
+ 			_ = sqlDB.Close()
+@@ -66,12 +73,16 @@ func initModelListColumnNames(t *testing.T) {
+ 
+ 	originalIsMasterNode := common.IsMasterNode
+ 	originalSQLitePath := common.SQLitePath
++	originalDB := model.DB
++	originalLogDB := model.LOG_DB
+ 	originalMainDatabaseType := common.MainDatabaseType()
+ 	originalLogDatabaseType := common.LogDatabaseType()
+ 	originalSQLDSN, hadSQLDSN := os.LookupEnv("SQL_DSN")
+ 	defer func() {
+ 		common.IsMasterNode = originalIsMasterNode
+ 		common.SQLitePath = originalSQLitePath
++		model.DB = originalDB
++		model.LOG_DB = originalLogDB
+ 		common.SetDatabaseTypes(originalMainDatabaseType, originalLogDatabaseType)
+ 		if hadSQLDSN {
+ 			require.NoError(t, os.Setenv("SQL_DSN", originalSQLDSN))
+diff --git a/controller/passkey.go b/controller/passkey.go
+index 6c73b006a777c28b84105f229624375c5e3c6fd9..f3bd337cbc1403c332b77916fa9e07786a5cef51 100644
+--- a/controller/passkey.go
++++ b/controller/passkey.go
+@@ -16,6 +16,7 @@ import (
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/go-webauthn/webauthn/protocol"
+ 	webauthnlib "github.com/go-webauthn/webauthn/webauthn"
++	"gorm.io/gorm"
+ )
+ 
+ func PasskeyRegisterBegin(c *gin.Context) {
+@@ -27,12 +28,8 @@ func PasskeyRegisterBegin(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	user, err := getSessionUser(c)
+-	if err != nil {
+-		c.JSON(http.StatusUnauthorized, gin.H{
+-			"success": false,
+-			"message": err.Error(),
+-		})
++	user := requireSessionUser(c)
++	if user == nil {
+ 		return
+ 	}
+ 
+@@ -91,12 +88,8 @@ func PasskeyRegisterFinish(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	user, err := getSessionUser(c)
+-	if err != nil {
+-		c.JSON(http.StatusUnauthorized, gin.H{
+-			"success": false,
+-			"message": err.Error(),
+-		})
++	user := requireSessionUser(c)
++	if user == nil {
+ 		return
+ 	}
+ 
+@@ -151,12 +144,8 @@ func PasskeyRegisterFinish(c *gin.Context) {
+ }
+ 
+ func PasskeyDelete(c *gin.Context) {
+-	user, err := getSessionUser(c)
+-	if err != nil {
+-		c.JSON(http.StatusUnauthorized, gin.H{
+-			"success": false,
+-			"message": err.Error(),
+-		})
++	user := requireSessionUser(c)
++	if user == nil {
+ 		return
+ 	}
+ 
+@@ -177,12 +166,8 @@ func PasskeyDelete(c *gin.Context) {
+ }
+ 
+ func PasskeyStatus(c *gin.Context) {
+-	user, err := getSessionUser(c)
+-	if err != nil {
+-		c.JSON(http.StatusUnauthorized, gin.H{
+-			"success": false,
+-			"message": err.Error(),
+-		})
++	user := requireSessionUser(c)
++	if user == nil {
+ 		return
+ 	}
+ 
+@@ -393,15 +378,15 @@ func PasskeyVerifyBegin(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	user, err := getSessionUser(c)
+-	if err != nil {
+-		c.JSON(http.StatusUnauthorized, gin.H{
+-			"success": false,
+-			"message": err.Error(),
+-		})
++	user := requireSessionUser(c)
++	if user == nil {
+ 		return
+ 	}
+ 
++	channelID, ok := passkeyVerificationTarget(c, user)
++	if !ok {
++		return
++	}
+ 	credential, err := model.GetPasskeyByUserID(user.Id)
+ 	if err != nil {
+ 		c.JSON(http.StatusOK, gin.H{
+@@ -424,7 +409,19 @@ func PasskeyVerifyBegin(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	if err := passkeysvc.SaveSessionData(c, passkeysvc.VerifySessionKey, sessionData); err != nil {
++	sessionKey := passkeysvc.VerifySessionKey
++	if channelID != 0 {
++		sessionID, err := channelKeySessionID(c, true)
++		if err == nil {
++			err = model.RegisterChannelKeyChallenge(user.Id, channelID, sessionID, sessionData.Challenge)
++		}
++		if err != nil {
++			channelKeyVerificationError(c, err)
++			return
++		}
++		sessionKey = channelKeyPasskeySessionKey
++	}
++	if err := passkeysvc.SaveSessionData(c, sessionKey, sessionData); err != nil {
+ 		common.ApiError(c, err)
+ 		return
+ 	}
+@@ -447,15 +444,15 @@ func PasskeyVerifyFinish(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	user, err := getSessionUser(c)
+-	if err != nil {
+-		c.JSON(http.StatusUnauthorized, gin.H{
+-			"success": false,
+-			"message": err.Error(),
+-		})
++	user := requireSessionUser(c)
++	if user == nil {
+ 		return
+ 	}
+ 
++	channelID, ok := passkeyVerificationTarget(c, user)
++	if !ok {
++		return
++	}
+ 	wa, err := passkeysvc.BuildWebAuthn(c.Request)
+ 	if err != nil {
+ 		common.ApiError(c, err)
+@@ -471,20 +468,37 @@ func PasskeyVerifyFinish(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	sessionData, err := passkeysvc.PopSessionData(c, passkeysvc.VerifySessionKey)
++	sessionKey := passkeysvc.VerifySessionKey
++	var sessionID string
++	if channelID != 0 {
++		sessionID, err = channelKeySessionID(c, false)
++		if err != nil {
++			channelKeyVerificationError(c, err)
++			return
++		}
++		sessionKey = channelKeyPasskeySessionKey
++	}
++	sessionData, err := passkeysvc.PopSessionData(c, sessionKey)
+ 	if err != nil {
+ 		common.ApiError(c, err)
+ 		return
+ 	}
+ 
+ 	waUser := passkeysvc.NewWebAuthnUser(user, credential)
+-	_, err = wa.FinishLogin(waUser, *sessionData, c.Request)
++	validated, err := wa.FinishLogin(waUser, *sessionData, c.Request)
+ 	if err != nil {
+ 		common.ApiError(c, err)
+ 		return
+ 	}
++	if channelID != 0 {
++		if err := model.ConsumeChannelKeyChallenge(user.Id, channelID, sessionID, sessionData.Challenge); err != nil {
++			channelKeyVerificationError(c, err)
++			return
++		}
++	}
+ 
+ 	// 更新凭证的最后使用时间
++	credential.ApplyValidatedCredential(validated)
+ 	now := time.Now()
+ 	credential.LastUsedAt = &now
+ 	if err := model.UpsertPasskeyCredential(credential); err != nil {
+@@ -492,6 +506,11 @@ func PasskeyVerifyFinish(c *gin.Context) {
+ 		return
+ 	}
+ 
++	if channelID != 0 {
++		proof, err := model.IssueChannelKeyProof(user.Id, channelID, sessionID, "")
++		sendChannelKeyProof(c, channelID, secureVerificationMethodPasskey, proof, err)
++		return
++	}
+ 	session := sessions.Default(c)
+ 	// Mark passkey as ready; /api/verify will convert this into the final secure verification session.
+ 	session.Set(PasskeyReadySessionKey, time.Now().Unix())
+@@ -508,24 +527,27 @@ func PasskeyVerifyFinish(c *gin.Context) {
+ 	})
+ }
+ 
+-func getSessionUser(c *gin.Context) (*model.User, error) {
++func requireSessionUser(c *gin.Context) *model.User {
+ 	session := sessions.Default(c)
+-	idRaw := session.Get("id")
+-	if idRaw == nil {
+-		return nil, errors.New("未登录")
+-	}
+-	id, ok := idRaw.(int)
+-	if !ok {
+-		return nil, errors.New("无效的会话信息")
+-	}
+-	user := &model.User{Id: id}
+-	if err := user.FillUserById(); err != nil {
+-		return nil, err
+-	}
+-	if user.Status != common.UserStatusEnabled {
+-		return nil, errors.New("该用户已被禁用")
+-	}
+-	return user, nil
++	id, ok := session.Get("id").(int)
++	name, _ := session.Get("username").(string)
++	if !ok || id <= 0 || id != c.GetInt("id") || name == "" || c.GetBool("use_access_token") {
++		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "请使用浏览器登录后重试"})
++		return nil
++	}
++	user, err := model.GetUserById(id, false)
++	switch {
++	case errors.Is(err, gorm.ErrRecordNotFound):
++		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "当前登录用户不存在，请重新登录"})
++	case err != nil:
++		common.SysError(fmt.Sprintf("failed to load session user %d: %v", id, err))
++		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "暂时无法确认当前登录用户，请稍后重试"})
++	case user.Status != common.UserStatusEnabled:
++		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "该用户已被禁用"})
++	default:
++		return user
++	}
++	return nil
+ }
+ 
+ func requirePasskeyRegistrationVerification(c *gin.Context, userID int) bool {
+diff --git a/controller/secure_verification.go b/controller/secure_verification.go
+index 7640269eb5992d65df14ff6e7df4d54837253f59..1fc748ea13682246d02204f2ee5634b5e421f575 100644
+--- a/controller/secure_verification.go
++++ b/controller/secure_verification.go
+@@ -1,6 +1,8 @@
+ package controller
+ 
+ import (
++	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"net/http"
+ 	"time"
+@@ -26,8 +28,9 @@ const (
+ )
+ 
+ type UniversalVerifyRequest struct {
+-	Method string `json:"method"` // "2fa" 或 "passkey"
+-	Code   string `json:"code,omitempty"`
++	Method    string          `json:"method"` // "2fa" 或 "passkey"
++	Code      string          `json:"code,omitempty"`
++	ChannelID json.RawMessage `json:"channel_id,omitempty"`
+ }
+ 
+ type VerificationStatusResponse struct {
+@@ -35,56 +38,41 @@ type VerificationStatusResponse struct {
+ 	ExpiresAt int64 `json:"expires_at,omitempty"`
+ }
+ 
+-// UniversalVerify 通用验证接口
+-// 支持 2FA 和 Passkey 验证，验证成功后在 session 中记录时间戳
++// UniversalVerify records profile verification or issues a channel-specific 2FA proof.
+ func UniversalVerify(c *gin.Context) {
+-	userId := c.GetInt("id")
+-	if userId == 0 {
+-		c.JSON(http.StatusUnauthorized, gin.H{
+-			"success": false,
+-			"message": "未登录",
+-		})
++	user := requireSessionUser(c)
++	if user == nil {
+ 		return
+ 	}
+ 
+ 	var req UniversalVerifyRequest
+ 	if err := c.ShouldBindJSON(&req); err != nil {
+-		common.ApiError(c, fmt.Errorf("参数错误: %v", err))
++		common.ApiErrorMsg(c, "验证请求格式无效")
+ 		return
+ 	}
+-
+-	// 获取用户信息
+-	user := &model.User{Id: userId}
+-	if err := user.FillUserById(); err != nil {
+-		common.ApiError(c, fmt.Errorf("获取用户信息失败: %v", err))
+-		return
+-	}
+-
+-	if user.Status != common.UserStatusEnabled {
+-		common.ApiError(c, fmt.Errorf("该用户已被禁用"))
+-		return
+-	}
+-
+-	// 检查用户的验证方式
+-	twoFA, _ := model.GetTwoFAByUserId(userId)
+-	has2FA := twoFA != nil && twoFA.IsEnabled
+-
+-	passkey, passkeyErr := model.GetPasskeyByUserID(userId)
+-	hasPasskey := passkeyErr == nil && passkey != nil
+-
+-	if !has2FA && !hasPasskey {
+-		common.ApiError(c, fmt.Errorf("用户未启用2FA或Passkey"))
+-		return
++	var channelID int
++	if req.ChannelID != nil {
++		if err := common.Unmarshal(req.ChannelID, &channelID); err != nil || channelID <= 0 {
++			common.ApiErrorMsg(c, "渠道 ID 必须是正整数")
++			return
++		}
++		if !requireChannelKeyRoot(c, user) {
++			return
++		}
++		if req.Method != secureVerificationMethod2FA {
++			common.ApiErrorMsg(c, "请通过该渠道的 Passkey 验证或输入验证码")
++			return
++		}
+ 	}
+ 
+-	// 根据验证方式进行验证
+-	var verified bool
+-	var verifyMethod string
+-	var err error
+-
+ 	switch req.Method {
+-	case "2fa":
+-		if !has2FA {
++	case secureVerificationMethod2FA:
++		twoFA, err := model.GetTwoFAByUserId(user.Id)
++		if err != nil {
++			common.ApiErrorMsg(c, "无法读取安全验证设置")
++			return
++		}
++		if twoFA == nil || !twoFA.IsEnabled || twoFA.Secret == "" {
+ 			common.ApiError(c, fmt.Errorf("用户未启用2FA"))
+ 			return
+ 		}
+@@ -92,16 +80,33 @@ func UniversalVerify(c *gin.Context) {
+ 			common.ApiError(c, fmt.Errorf("验证码不能为空"))
+ 			return
+ 		}
+-		verified = validateTwoFactorAuth(twoFA, req.Code)
+-		verifyMethod = "2FA"
+-
+-	case "passkey":
+-		if !hasPasskey {
+-			common.ApiError(c, fmt.Errorf("用户未启用Passkey"))
++		if channelID != 0 {
++			sessionID, err := channelKeySessionID(c, true)
++			if err == nil {
++				err = sessions.Default(c).Save()
++			}
++			if err != nil {
++				channelKeyVerificationError(c, err)
++				return
++			}
++			proof, err := twoFA.VerifyChannelKeyCode(channelID, sessionID, req.Code)
++			sendChannelKeyProof(c, channelID, secureVerificationMethod2FA, proof, err)
++			return
++		}
++		if !validProfileTwoFactorCode(twoFA, req.Code) {
++			common.ApiErrorMsg(c, "验证失败，请检查验证码")
++			return
++		}
++	case secureVerificationMethodPasskey:
++		if _, err := model.GetPasskeyByUserID(user.Id); err != nil {
++			if errors.Is(err, model.ErrPasskeyNotFound) {
++				common.ApiErrorMsg(c, "用户未启用Passkey")
++			} else {
++				common.ApiError(c, err)
++			}
+ 			return
+ 		}
+-		// Passkey branch only trusts the short-lived marker written by PasskeyVerifyFinish.
+-		verified, err = consumePasskeyReady(c)
++		verified, err := consumePasskeyReady(c)
+ 		if err != nil {
+ 			common.ApiError(c, fmt.Errorf("Passkey 验证状态异常: %v", err))
+ 			return
+@@ -110,19 +115,11 @@ func UniversalVerify(c *gin.Context) {
+ 			common.ApiError(c, fmt.Errorf("请先完成 Passkey 验证"))
+ 			return
+ 		}
+-		verifyMethod = "Passkey"
+-
+ 	default:
+-		common.ApiError(c, fmt.Errorf("不支持的验证方式: %s", req.Method))
+-		return
+-	}
+-
+-	if !verified {
+-		common.ApiError(c, fmt.Errorf("验证失败，请检查验证码"))
++		common.ApiErrorMsg(c, "不支持的验证方式")
+ 		return
+ 	}
+ 
+-	// 验证成功，在 session 中记录时间戳
+ 	now, err := setSecureVerificationSession(c, req.Method)
+ 	if err != nil {
+ 		common.ApiError(c, fmt.Errorf("保存验证状态失败: %v", err))
+@@ -130,7 +127,7 @@ func UniversalVerify(c *gin.Context) {
+ 	}
+ 
+ 	// 记录日志
+-	model.RecordLog(userId, model.LogTypeSystem, fmt.Sprintf("通用安全验证成功 (验证方式: %s)", verifyMethod))
++	model.RecordLog(user.Id, model.LogTypeSystem, fmt.Sprintf("通用安全验证成功 (验证方式: %s)", req.Method))
+ 
+ 	c.JSON(http.StatusOK, gin.H{
+ 		"success": true,
+@@ -142,6 +139,15 @@ func UniversalVerify(c *gin.Context) {
+ 	})
+ }
+ 
++func validProfileTwoFactorCode(twoFA *model.TwoFA, code string) bool {
++	if cleanCode, err := common.ValidateNumericCode(code); err == nil {
++		valid, err := twoFA.ValidateTOTPAndUpdateUsage(cleanCode)
++		return err == nil && valid
++	}
++	valid, err := twoFA.ValidateBackupCodeAndUpdateUsage(code)
++	return err == nil && valid
++}
++
+ func setSecureVerificationSession(c *gin.Context, method string) (int64, error) {
+ 	session := sessions.Default(c)
+ 	session.Delete(PasskeyReadySessionKey)
+diff --git a/controller/user.go b/controller/user.go
+index 95ce438df855c940a4a06a5334a87ba744df62b4..7284ce02888528ef30e3db137cf680a7710c1caf 100644
+--- a/controller/user.go
++++ b/controller/user.go
+@@ -17,6 +17,7 @@ import (
+ 	"github.com/QuantumNous/new-api/model"
+ 	"github.com/QuantumNous/new-api/service"
+ 	"github.com/QuantumNous/new-api/service/authz"
++	passkeysvc "github.com/QuantumNous/new-api/service/passkey"
+ 	"github.com/QuantumNous/new-api/setting"
+ 	"github.com/QuantumNous/new-api/setting/operation_setting"
+ 
+@@ -138,6 +139,17 @@ func recordLoginAudit(user *model.User, c *gin.Context) {
+ func setupLogin(user *model.User, c *gin.Context) {
+ 	model.UpdateUserLastLoginAt(user.Id)
+ 	session := sessions.Default(c)
++	if _, err := rotateChannelKeySession(session); err != nil {
++		common.ApiErrorI18n(c, i18n.MsgUserSessionSaveFailed)
++		return
++	}
++	for _, key := range []string{
++		SecureVerificationSessionKey, secureVerificationMethodSessionKey, PasskeyReadySessionKey,
++		channelKeyPasskeySessionKey, passkeysvc.VerifySessionKey, passkeysvc.RegistrationSessionKey,
++		passkeysvc.LoginSessionKey, "pending_user_id", "pending_username",
++	} {
++		session.Delete(key)
++	}
+ 	session.Set("id", user.Id)
+ 	session.Set("username", user.Username)
+ 	session.Set("role", user.Role)
+diff --git a/middleware/secure_verification.go b/middleware/secure_verification.go
+index b218f6b1bbe1b6a0ba1f8e1b5e759fdceb45a7a4..0ed057a6fdbf77f55f71ae19939b66231ecef8ed 100644
+--- a/middleware/secure_verification.go
++++ b/middleware/secure_verification.go
+@@ -1,7 +1,6 @@
+ package middleware
+ 
+ import (
+-	"net/http"
+ 	"time"
+ 
+ 	"github.com/gin-contrib/sessions"
+@@ -16,67 +15,6 @@ const (
+ 	SecureVerificationTimeout = 300 // 5分钟
+ )
+ 
+-// SecureVerificationRequired 安全验证中间件
+-// 检查用户是否在有效时间内通过了安全验证
+-// 如果未验证或验证已过期，返回 401 错误
+-func SecureVerificationRequired() gin.HandlerFunc {
+-	return func(c *gin.Context) {
+-		// 检查用户是否已登录
+-		userId := c.GetInt("id")
+-		if userId == 0 {
+-			c.JSON(http.StatusUnauthorized, gin.H{
+-				"success": false,
+-				"message": "未登录",
+-			})
+-			c.Abort()
+-			return
+-		}
+-
+-		// 检查 session 中的验证时间戳
+-		session := sessions.Default(c)
+-		verifiedAtRaw := session.Get(SecureVerificationSessionKey)
+-
+-		if verifiedAtRaw == nil {
+-			c.JSON(http.StatusForbidden, gin.H{
+-				"success": false,
+-				"message": "需要安全验证",
+-				"code":    "VERIFICATION_REQUIRED",
+-			})
+-			c.Abort()
+-			return
+-		}
+-
+-		verifiedAt, ok := verifiedAtRaw.(int64)
+-		if !ok {
+-			// session 数据格式错误
+-			clearSecureVerificationSession(session)
+-			c.JSON(http.StatusForbidden, gin.H{
+-				"success": false,
+-				"message": "验证状态异常，请重新验证",
+-				"code":    "VERIFICATION_INVALID",
+-			})
+-			c.Abort()
+-			return
+-		}
+-
+-		// 检查验证是否过期
+-		elapsed := time.Now().Unix() - verifiedAt
+-		if elapsed >= SecureVerificationTimeout {
+-			// 验证已过期，清除 session
+-			clearSecureVerificationSession(session)
+-			c.JSON(http.StatusForbidden, gin.H{
+-				"success": false,
+-				"message": "验证已过期，请重新验证",
+-				"code":    "VERIFICATION_EXPIRED",
+-			})
+-			c.Abort()
+-			return
+-		}
+-
+-		c.Next()
+-	}
+-}
+-
+ func clearSecureVerificationSession(session sessions.Session) {
+ 	session.Delete(SecureVerificationSessionKey)
+ 	session.Delete(secureVerificationMethodSessionKey)
+diff --git a/model/channel_key_2fa.go b/model/channel_key_2fa.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbade35437ce83f2ffc5672d8de3e5628575ffee
+--- /dev/null
++++ b/model/channel_key_2fa.go
+@@ -0,0 +1,76 @@
++package model
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"gorm.io/gorm"
++)
++
++var ErrChannelKeyCodeInvalid = errors.New("channel key verification code is invalid")
++
++// VerifyChannelKeyCode issues one proof for a valid TOTP or backup code.
++func (t *TwoFA) VerifyChannelKeyCode(channelID int, sessionID, code string) (string, error) {
++	if !t.IsEnabled || t.Secret == "" || t.IsLocked() {
++		return "", ErrChannelKeyCodeInvalid
++	}
++	if numeric, err := common.ValidateNumericCode(code); err == nil {
++		valid, err := t.ValidateTOTPAndUpdateUsage(numeric)
++		if err != nil {
++			return "", err
++		}
++		if !valid {
++			return "", ErrChannelKeyCodeInvalid
++		}
++		return IssueChannelKeyProof(t.UserId, channelID, sessionID, t.channelKeyFactorID("totp:"+numeric))
++	}
++
++	if !common.ValidateBackupCode(code) {
++		return "", ErrChannelKeyCodeInvalid
++	}
++	matched, err := findUnusedBackupCode(t.UserId, code)
++	if err != nil {
++		return "", err
++	}
++	if matched == nil {
++		if err := t.IncrementFailedAttempts(); err != nil {
++			return "", err
++		}
++		return "", ErrChannelKeyCodeInvalid
++	}
++	factorID := t.channelKeyFactorID("backup:" + common.NormalizeBackupCode(code))
++	return issueChannelKeyProof(t.UserId, channelID, sessionID, factorID, func(tx *gorm.DB) error {
++		consumed, err := matched.consume(tx)
++		if err != nil {
++			return err
++		}
++		if !consumed {
++			return ErrChannelKeyCodeInvalid
++		}
++		now := time.Now()
++		err = lockForUpdate(tx).Select("id").
++			Where("id = ? AND is_enabled = ? AND (locked_until IS NULL OR locked_until <= ?)", t.Id, true, now).
++			Take(&TwoFA{}).Error
++		if errors.Is(err, gorm.ErrRecordNotFound) {
++			return ErrChannelKeyCodeInvalid
++		}
++		if err != nil {
++			return err
++		}
++		return tx.Model(&TwoFA{}).Where("id = ?", t.Id).
++			Updates(map[string]any{"failed_attempts": 0, "locked_until": nil, "last_used_at": now}).Error
++	})
++}
++
++// The enrolled secret protects the low-entropy code from offline guessing, and
++// the canonical factor identity stays stable across channels and browser sessions.
++func (t *TwoFA) channelKeyFactorID(normalizedFactor string) string {
++	mac := hmac.New(sha256.New, []byte(t.Secret))
++	fmt.Fprintf(mac, "channel-key:%d:%s", t.UserId, normalizedFactor)
++	return hex.EncodeToString(mac.Sum(nil))
++}
+diff --git a/model/channel_key_proof.go b/model/channel_key_proof.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7e7eea632d1ac2b6a1ce061fa7a494e0b55b08a
+--- /dev/null
++++ b/model/channel_key_proof.go
+@@ -0,0 +1,144 @@
++package model
++
++import (
++	"crypto/rand"
++	"encoding/base64"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"gorm.io/gorm"
++	"gorm.io/gorm/clause"
++)
++
++const (
++	channelKeyNonceBytes   = 32
++	channelKeyProofTTL     = time.Minute
++	channelKeyChallengeTTL = 2 * time.Minute
++	channelKeyFactorTTL    = 5 * time.Minute // Covers the accepted TOTP time steps.
++)
++
++var (
++	ErrChannelKeyProofInvalid = errors.New("channel key verification is invalid or expired")
++	ErrChannelKeyFactorUsed   = errors.New("channel key verification factor already used")
++)
++
++// ChannelKeyProof holds a scoped credential digest and its short-lived replay state.
++type ChannelKeyProof struct {
++	Digest    string `gorm:"type:char(64);primaryKey"`
++	ExpiresAt int64  `gorm:"not null;index"`
++	Used      bool   `gorm:"not null"`
++}
++
++func validChannelKeyNonce(raw string) bool {
++	if len(raw) != base64.RawURLEncoding.EncodedLen(channelKeyNonceBytes) {
++		return false
++	}
++	nonce, err := base64.RawURLEncoding.Strict().DecodeString(raw)
++	return err == nil && len(nonce) == channelKeyNonceBytes
++}
++
++func channelKeyDigest(purpose string, userID, channelID int, sessionID, raw string) string {
++	// The session nonce is base64url and cannot contain the field separator.
++	scoped := fmt.Sprintf("%s/%d/%d/%s/%s", purpose, userID, channelID, sessionID, raw)
++	return hex.EncodeToString(common.Sha256Raw([]byte(scoped)))
++}
++
++func createChannelKeyProof(db *gorm.DB, digest string, ttl time.Duration) error {
++	return db.Model(&ChannelKeyProof{}).Create(map[string]any{
++		"digest":     digest,
++		"expires_at": gorm.Expr(dbUnixTimestampSQL()+" + ?", int64(ttl/time.Second)),
++		"used":       false,
++	}).Error
++}
++
++func pruneChannelKeyProofs() error {
++	return DB.Where("expires_at <= " + dbUnixTimestampSQL()).Delete(&ChannelKeyProof{}).Error
++}
++
++func consumeChannelKeyDigest(db *gorm.DB, digest string, rejected error) error {
++	result := db.Model(&ChannelKeyProof{}).
++		Where("digest = ? AND used = ? AND expires_at > "+dbUnixTimestampSQL(), digest, false).
++		Update("used", true)
++	if result.Error != nil {
++		return result.Error
++	}
++	if result.RowsAffected != 1 {
++		return rejected
++	}
++	return nil
++}
++
++// RegisterChannelKeyChallenge records the challenge generated by WebAuthn for this operation.
++func RegisterChannelKeyChallenge(userID, channelID int, sessionID, challenge string) error {
++	if userID <= 0 || channelID <= 0 || !validChannelKeyNonce(sessionID) || !validChannelKeyNonce(challenge) {
++		return ErrChannelKeyProofInvalid
++	}
++	if err := pruneChannelKeyProofs(); err != nil {
++		return err
++	}
++	return createChannelKeyProof(DB, channelKeyDigest("challenge", userID, channelID, sessionID, challenge), channelKeyChallengeTTL)
++}
++
++func ConsumeChannelKeyChallenge(userID, channelID int, sessionID, challenge string) error {
++	return consumeScopedChannelKeyCredential("challenge", userID, channelID, sessionID, challenge)
++}
++
++// IssueChannelKeyProof takes a verified high-entropy factor ID (such as an HMAC of
++// a normalized OTP), or an empty ID after consuming a server-side WebAuthn challenge.
++func IssueChannelKeyProof(userID, channelID int, sessionID, factorID string) (string, error) {
++	return issueChannelKeyProof(userID, channelID, sessionID, factorID, nil)
++}
++
++func issueChannelKeyProof(userID, channelID int, sessionID, factorID string, consumeFactor func(*gorm.DB) error) (string, error) {
++	if userID <= 0 || channelID <= 0 || !validChannelKeyNonce(sessionID) {
++		return "", ErrChannelKeyProofInvalid
++	}
++	if factorID != "" && (len(factorID) < channelKeyNonceBytes || len(factorID) > 128) {
++		return "", ErrChannelKeyProofInvalid
++	}
++	var secret [channelKeyNonceBytes]byte
++	if _, err := rand.Read(secret[:]); err != nil {
++		return "", err
++	}
++	raw := base64.RawURLEncoding.EncodeToString(secret[:])
++	if err := pruneChannelKeyProofs(); err != nil {
++		return "", err
++	}
++	err := DB.Transaction(func(tx *gorm.DB) error {
++		if consumeFactor != nil {
++			if err := consumeFactor(tx); err != nil {
++				return err
++			}
++		}
++		if factorID != "" {
++			digest := channelKeyDigest("factor", userID, 0, "", factorID)
++			// A conflicting insert preserves the first marker. The conditional update
++			// decides the winner even when MySQL reports matched rows for a no-op insert.
++			if err := createChannelKeyProof(tx.Clauses(clause.OnConflict{DoNothing: true}), digest, channelKeyFactorTTL); err != nil {
++				return err
++			}
++			if err := consumeChannelKeyDigest(tx, digest, ErrChannelKeyFactorUsed); err != nil {
++				return err
++			}
++		}
++		return createChannelKeyProof(tx, channelKeyDigest("read", userID, channelID, sessionID, raw), channelKeyProofTTL)
++	})
++	if err != nil {
++		return "", err
++	}
++	return raw, nil
++}
++
++func ConsumeChannelKeyProof(userID, channelID int, sessionID, raw string) error {
++	return consumeScopedChannelKeyCredential("read", userID, channelID, sessionID, raw)
++}
++
++func consumeScopedChannelKeyCredential(purpose string, userID, channelID int, sessionID, raw string) error {
++	if userID <= 0 || channelID <= 0 || !validChannelKeyNonce(sessionID) || !validChannelKeyNonce(raw) {
++		return ErrChannelKeyProofInvalid
++	}
++	return consumeChannelKeyDigest(DB, channelKeyDigest(purpose, userID, channelID, sessionID, raw), ErrChannelKeyProofInvalid)
++}
+diff --git a/model/channel_key_proof_test.go b/model/channel_key_proof_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b3240be9119f208b48e03530cb34087fa7ae42e
+--- /dev/null
++++ b/model/channel_key_proof_test.go
+@@ -0,0 +1,244 @@
++package model
++
++import (
++	"bytes"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/glebarez/sqlite"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"gorm.io/gorm"
++)
++
++func setupChannelKeyProofDB(t *testing.T) {
++	t.Helper()
++	dsn := filepath.Join(t.TempDir(), "proofs.db") + "?_pragma=busy_timeout(5000)"
++	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
++	require.NoError(t, err)
++	sqlDB, err := db.DB()
++	require.NoError(t, err)
++	previous := DB
++	t.Cleanup(func() {
++		DB = previous
++		assert.NoError(t, sqlDB.Close())
++	})
++	require.NoError(t, db.AutoMigrate(&ChannelKeyProof{}))
++	DB = db
++}
++
++func channelKeyTestNonce(value byte) string {
++	return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{value}, 32))
++}
++
++func TestChannelKeyProofScopeAndPurpose(t *testing.T) {
++	setupChannelKeyProofDB(t)
++	session, challenge := channelKeyTestNonce(1), channelKeyTestNonce(2)
++	factor := strings.Repeat("a7", 32)
++	require.NoError(t, RegisterChannelKeyChallenge(3, 7, session, challenge))
++	proof, err := IssueChannelKeyProof(3, 7, session, factor)
++	require.NoError(t, err)
++	var stored []map[string]any
++	require.NoError(t, DB.Model(&ChannelKeyProof{}).Find(&stored).Error)
++	require.NotEmpty(t, stored)
++	for _, secret := range []string{session, challenge, proof, factor} {
++		assert.NotContains(t, fmt.Sprint(stored), secret)
++	}
++	assert.ErrorIs(t, ConsumeChannelKeyProof(3, 7, session, challenge), ErrChannelKeyProofInvalid)
++	assert.ErrorIs(t, ConsumeChannelKeyChallenge(3, 7, session, proof), ErrChannelKeyProofInvalid)
++	for _, wrong := range []struct {
++		user, channel int
++		session       string
++	}{{4, 7, session}, {3, 8, session}, {3, 7, channelKeyTestNonce(3)}} {
++		assert.ErrorIs(t, ConsumeChannelKeyProof(wrong.user, wrong.channel, wrong.session, proof), ErrChannelKeyProofInvalid)
++		assert.ErrorIs(t, ConsumeChannelKeyChallenge(wrong.user, wrong.channel, wrong.session, challenge), ErrChannelKeyProofInvalid)
++	}
++	require.NoError(t, ConsumeChannelKeyProof(3, 7, session, proof))
++	require.NoError(t, ConsumeChannelKeyChallenge(3, 7, session, challenge))
++	assert.ErrorIs(t, ConsumeChannelKeyProof(3, 7, session, proof), ErrChannelKeyProofInvalid)
++	assert.Error(t, RegisterChannelKeyChallenge(3, 7, session, challenge))
++	assert.ErrorIs(t, ConsumeChannelKeyChallenge(3, 7, session, challenge), ErrChannelKeyProofInvalid)
++}
++
++func TestChannelKeyProofExpiryAndCleanup(t *testing.T) {
++	setupChannelKeyProofDB(t)
++	session, challenge := channelKeyTestNonce(1), channelKeyTestNonce(2)
++	factor := strings.Repeat("a7", 32)
++	require.NoError(t, RegisterChannelKeyChallenge(3, 7, session, challenge))
++	proof, err := IssueChannelKeyProof(3, 7, session, factor)
++	require.NoError(t, err)
++	require.NoError(t, DB.Model(&ChannelKeyProof{}).Where("expires_at > 0").Update("expires_at", 0).Error)
++	assert.ErrorIs(t, ConsumeChannelKeyProof(3, 7, session, proof), ErrChannelKeyProofInvalid)
++	assert.ErrorIs(t, ConsumeChannelKeyChallenge(3, 7, session, challenge), ErrChannelKeyProofInvalid)
++	newProof, err := IssueChannelKeyProof(3, 7, session, factor)
++	require.NoError(t, err)
++	assert.NotEqual(t, proof, newProof)
++	assert.NoError(t, ConsumeChannelKeyProof(3, 7, session, newProof))
++	var expired int64
++	require.NoError(t, DB.Model(&ChannelKeyProof{}).Where("expires_at = 0").Count(&expired).Error)
++	assert.Zero(t, expired)
++}
++
++func TestChannelKeyProofRejectsMissingScopeAndRawFactors(t *testing.T) {
++	setupChannelKeyProofDB(t)
++	session := channelKeyTestNonce(1)
++	for _, request := range []struct {
++		user, channel int
++		session       string
++		factor        string
++	}{{0, 7, session, ""}, {3, 0, session, ""}, {3, 7, "", ""}, {3, 7, session, "012345"}, {3, 7, session, "ABCD-1234"}} {
++		proof, err := IssueChannelKeyProof(request.user, request.channel, request.session, request.factor)
++		assert.Empty(t, proof)
++		assert.ErrorIs(t, err, ErrChannelKeyProofInvalid)
++	}
++	assert.ErrorIs(t, RegisterChannelKeyChallenge(3, 7, session, "invalid"), ErrChannelKeyProofInvalid)
++	assert.ErrorIs(t, ConsumeChannelKeyProof(3, 7, session, ""), ErrChannelKeyProofInvalid)
++}
++
++func raceChannelKeyRequests(t *testing.T, rejected error, request func(int) error) {
++	t.Helper()
++	start := make(chan struct{})
++	results := make(chan error, 2)
++	for i := range 2 {
++		go func() {
++			<-start
++			results <- request(i)
++		}()
++	}
++	close(start)
++	wins, denials := 0, 0
++	for range 2 {
++		err := <-results
++		switch {
++		case err == nil:
++			wins++
++		case errors.Is(err, rejected):
++			denials++
++		default:
++			assert.NoError(t, err)
++		}
++	}
++	assert.Equal(t, 1, wins)
++	assert.Equal(t, 1, denials)
++}
++
++func TestChannelKeyProofConcurrentUse(t *testing.T) {
++	setupChannelKeyProofDB(t)
++	sessions := []string{channelKeyTestNonce(1), channelKeyTestNonce(2)}
++	factor := strings.Repeat("a7", 32)
++	proofs := make([]string, 2)
++	raceChannelKeyRequests(t, ErrChannelKeyFactorUsed, func(i int) error {
++		proof, err := IssueChannelKeyProof(3, 7+i, sessions[i], factor)
++		proofs[i] = proof
++		return err
++	})
++	for i, proof := range proofs {
++		if proof != "" {
++			raceChannelKeyRequests(t, ErrChannelKeyProofInvalid, func(_ int) error {
++				return ConsumeChannelKeyProof(3, 7+i, sessions[i], proof)
++			})
++		}
++	}
++	otherUserProof, err := IssueChannelKeyProof(4, 7, sessions[0], factor)
++	require.NoError(t, err)
++	assert.NoError(t, ConsumeChannelKeyProof(4, 7, sessions[0], otherUserProof))
++	challenge := channelKeyTestNonce(3)
++	require.NoError(t, RegisterChannelKeyChallenge(3, 7, sessions[0], challenge))
++	raceChannelKeyRequests(t, ErrChannelKeyProofInvalid, func(_ int) error {
++		return ConsumeChannelKeyChallenge(3, 7, sessions[0], challenge)
++	})
++}
++
++func TestChannelKeyProofFailedIssuancePreservesFactor(t *testing.T) {
++	setupChannelKeyProofDB(t)
++	session, factor := channelKeyTestNonce(1), strings.Repeat("a7", 32)
++	require.NoError(t, DB.Exec(`CREATE TRIGGER reject_proof BEFORE INSERT ON channel_key_proofs
++		WHEN EXISTS (SELECT 1 FROM channel_key_proofs WHERE used = 1)
++		BEGIN SELECT RAISE(ABORT, 'proof storage unavailable'); END`).Error)
++	proof, err := IssueChannelKeyProof(3, 7, session, factor)
++	require.Error(t, err)
++	assert.Empty(t, proof)
++	require.NoError(t, DB.Exec("DROP TRIGGER reject_proof").Error)
++	proof, err = IssueChannelKeyProof(3, 7, session, factor)
++	require.NoError(t, err)
++	assert.NoError(t, ConsumeChannelKeyProof(3, 7, session, proof))
++}
++
++func channelKeyBackupFactor(t *testing.T) *TwoFA {
++	t.Helper()
++	setupChannelKeyProofDB(t)
++	require.NoError(t, DB.AutoMigrate(&TwoFA{}, &TwoFABackupCode{}))
++	factor := &TwoFA{UserId: 3, IsEnabled: true, Secret: "synthetic-test-factor-secret", FailedAttempts: 2}
++	require.NoError(t, DB.Create(factor).Error)
++	require.NoError(t, CreateBackupCodes(factor.UserId, []string{"ABCD-1234"}))
++	return factor
++}
++
++func TestChannelKeyBackupCodeRollsBackWithFailedProof(t *testing.T) {
++	factor := channelKeyBackupFactor(t)
++	session := channelKeyTestNonce(7)
++	require.NoError(t, DB.Exec(`CREATE TRIGGER reject_backup_proof BEFORE INSERT ON channel_key_proofs
++		WHEN EXISTS (SELECT 1 FROM channel_key_proofs WHERE used = 1)
++		BEGIN SELECT RAISE(ABORT, 'proof storage unavailable'); END`).Error)
++	proof, err := factor.VerifyChannelKeyCode(8, session, "abcd1234")
++	require.ErrorContains(t, err, "proof storage unavailable")
++	assert.Empty(t, proof)
++	unused, err := GetUnusedBackupCodeCount(factor.UserId)
++	require.NoError(t, err)
++	assert.Equal(t, 1, unused)
++	stored, err := GetTwoFAByUserId(factor.UserId)
++	require.NoError(t, err)
++	assert.Nil(t, stored.LastUsedAt)
++	assert.Equal(t, 2, stored.FailedAttempts)
++
++	require.NoError(t, DB.Exec("DROP TRIGGER reject_backup_proof").Error)
++	proof, err = factor.VerifyChannelKeyCode(8, session, "ABCD-1234")
++	require.NoError(t, err)
++	require.NoError(t, ConsumeChannelKeyProof(factor.UserId, 8, session, proof))
++	stored, err = GetTwoFAByUserId(factor.UserId)
++	require.NoError(t, err)
++	assert.NotNil(t, stored.LastUsedAt)
++	assert.Zero(t, stored.FailedAttempts)
++}
++
++func TestChannelKeyBackupCodeOnlyIssuesOneConcurrentProof(t *testing.T) {
++	factor := channelKeyBackupFactor(t)
++	proofs := make([]string, 2)
++	raceChannelKeyRequests(t, ErrChannelKeyCodeInvalid, func(i int) error {
++		requestFactor := *factor
++		proof, err := requestFactor.VerifyChannelKeyCode(8+i, channelKeyTestNonce(byte(i)), "ABCD-1234")
++		proofs[i] = proof
++		return err
++	})
++	for i, proof := range proofs {
++		if proof != "" {
++			assert.NoError(t, ConsumeChannelKeyProof(factor.UserId, 8+i, channelKeyTestNonce(byte(i)), proof))
++		}
++	}
++	unused, err := GetUnusedBackupCodeCount(factor.UserId)
++	require.NoError(t, err)
++	assert.Zero(t, unused)
++}
++
++func TestChannelKeyBackupCodeHonorsFactorLockout(t *testing.T) {
++	factor := channelKeyBackupFactor(t)
++	factor.FailedAttempts = common.MaxFailAttempts - 1
++	require.NoError(t, factor.Update())
++	session := channelKeyTestNonce(7)
++	_, err := factor.VerifyChannelKeyCode(8, session, "WRNG-9999")
++	require.ErrorIs(t, err, ErrChannelKeyCodeInvalid)
++	current, err := GetTwoFAByUserId(factor.UserId)
++	require.NoError(t, err)
++	assert.Equal(t, common.MaxFailAttempts, current.FailedAttempts)
++	require.True(t, current.IsLocked())
++	_, err = current.VerifyChannelKeyCode(8, session, "ABCD-1234")
++	require.ErrorIs(t, err, ErrChannelKeyCodeInvalid)
++	unused, err := GetUnusedBackupCodeCount(factor.UserId)
++	require.NoError(t, err)
++	assert.Equal(t, 1, unused)
++}
+diff --git a/model/db_time.go b/model/db_time.go
+index e0bd1c9397f73e40cfd501a40a144f0e27b1b66d..702500353430dbf4186a83aa70bd5f0099c39521 100644
+--- a/model/db_time.go
++++ b/model/db_time.go
+@@ -2,19 +2,22 @@ package model
+ 
+ import "github.com/QuantumNous/new-api/common"
+ 
+-// GetDBTimestamp returns a UNIX timestamp from database time.
+-// Falls back to application time on error.
+-func GetDBTimestamp() int64 {
+-	var ts int64
+-	var err error
++func dbUnixTimestampSQL() string {
+ 	switch {
+ 	case common.UsingMainDatabase(common.DatabaseTypePostgreSQL):
+-		err = DB.Raw("SELECT EXTRACT(EPOCH FROM NOW())::bigint").Scan(&ts).Error
++		return "EXTRACT(EPOCH FROM NOW())::bigint"
+ 	case common.UsingMainDatabase(common.DatabaseTypeSQLite):
+-		err = DB.Raw("SELECT strftime('%s','now')").Scan(&ts).Error
++		return "CAST(strftime('%s','now') AS INTEGER)"
+ 	default:
+-		err = DB.Raw("SELECT UNIX_TIMESTAMP()").Scan(&ts).Error
++		return "UNIX_TIMESTAMP()"
+ 	}
++}
++
++// GetDBTimestamp returns a UNIX timestamp from database time.
++// Falls back to application time on error.
++func GetDBTimestamp() int64 {
++	var ts int64
++	err := DB.Raw("SELECT " + dbUnixTimestampSQL()).Scan(&ts).Error
+ 	if err != nil || ts <= 0 {
+ 		return common.GetTimestamp()
+ 	}
+diff --git a/model/main.go b/model/main.go
+index 76f98a59c3078a1e5830cb5d764e16240b2f0106..faa0832d7d6a4177da9e1e6406df913a02cba97d 100644
+--- a/model/main.go
++++ b/model/main.go
+@@ -270,6 +270,7 @@ func migrateDB() error {
+ 
+ 	err := DB.AutoMigrate(
+ 		&Channel{},
++		&ChannelKeyProof{},
+ 		&Token{},
+ 		&User{},
+ 		&PasskeyCredential{},
+@@ -324,6 +325,7 @@ func migrateDBFast() error {
+ 		name  string
+ 	}{
+ 		{&Channel{}, "Channel"},
++		{&ChannelKeyProof{}, "ChannelKeyProof"},
+ 		{&Token{}, "Token"},
+ 		{&User{}, "User"},
+ 		{&PasskeyCredential{}, "PasskeyCredential"},
+diff --git a/model/twofa.go b/model/twofa.go
+index a2d0c7e1f685b388b02c86271b2c6b8dbc7fe04b..aa0de788685a1bf660d6374a79a11dcf25086127 100644
+--- a/model/twofa.go
++++ b/model/twofa.go
+@@ -128,7 +128,8 @@ func (t *TwoFA) IncrementFailedAttempts() error {
+ 		t.LockedUntil = &lockUntil
+ 	}
+ 
+-	return t.Update()
++	// Concurrent verification may already have recorded successful usage.
++	return DB.Model(t).Select("failed_attempts", "locked_until").Updates(t).Error
+ }
+ 
+ // IsLocked 检查账户是否被锁定
+@@ -171,8 +172,16 @@ func CreateBackupCodes(userId int, codes []string) error {
+ 
+ // ValidateBackupCode 验证并使用备用码
+ func ValidateBackupCode(userId int, code string) (bool, error) {
++	matched, err := findUnusedBackupCode(userId, code)
++	if err != nil || matched == nil {
++		return false, err
++	}
++	return matched.consume(DB)
++}
++
++func findUnusedBackupCode(userId int, code string) (*TwoFABackupCode, error) {
+ 	if !common.ValidateBackupCode(code) {
+-		return false, errors.New("验证码或备用码不正确")
++		return nil, errors.New("验证码或备用码不正确")
+ 	}
+ 
+ 	normalizedCode := common.NormalizeBackupCode(code)
+@@ -180,26 +189,23 @@ func ValidateBackupCode(userId int, code string) (bool, error) {
+ 	// 查找未使用的备用码
+ 	var backupCodes []TwoFABackupCode
+ 	if err := DB.Where("user_id = ? AND is_used = false", userId).Find(&backupCodes).Error; err != nil {
+-		return false, err
++		return nil, err
+ 	}
+ 
+ 	// 验证备用码
+ 	for _, bc := range backupCodes {
+ 		if common.ValidatePasswordAndHash(normalizedCode, bc.CodeHash) {
+-			// 标记为已使用
+-			now := time.Now()
+-			bc.IsUsed = true
+-			bc.UsedAt = &now
+-
+-			if err := DB.Save(&bc).Error; err != nil {
+-				return false, err
+-			}
+-
+-			return true, nil
++			return &bc, nil
+ 		}
+ 	}
++	return nil, nil
++}
+ 
+-	return false, nil
++func (bc *TwoFABackupCode) consume(db *gorm.DB) (bool, error) {
++	result := db.Model(&TwoFABackupCode{}).
++		Where("id = ? AND user_id = ? AND is_used = ?", bc.Id, bc.UserId, false).
++		Updates(map[string]any{"is_used": true, "used_at": time.Now()})
++	return result.RowsAffected == 1, result.Error
+ }
+ 
+ // GetUnusedBackupCodeCount 获取未使用的备用码数量
+diff --git a/router/channel-router.go b/router/channel-router.go
+index b85cbd884b77216accac125b3cdef9287b3717c5..ca75ec4463d7227f971c78c784af02a19a55fcaf 100644
+--- a/router/channel-router.go
++++ b/router/channel-router.go
+@@ -24,7 +24,6 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
+ 		middleware.RootAuth(),
+ 		middleware.CriticalRateLimit(),
+ 		middleware.DisableCache(),
+-		middleware.SecureVerificationRequired(),
+ 		controller.GetChannelKey,
+ 	)
+ 
+diff --git a/scripts/verify_patches.sh b/scripts/verify_patches.sh
+index 48fe9093be8d01fbdd6fa612e5559d6c1574d736..d3fe0954a90f02856208fcb29cfc6bed4c21d2b5 100644
+--- a/scripts/verify_patches.sh
++++ b/scripts/verify_patches.sh
+@@ -158,14 +158,19 @@ run_replay_check "验证 006/010/011/023 前端定制逻辑" bun test \
+   web/default/src/features/usage-logs/lib/task-details.test.ts \
+   web/classic/src/hooks/channels/channelPagination.test.js \
+   web/classic/src/services/channel.test.js
++run_replay_check "验证 024 Default 逐渠道取钥" bun test web/default/src/features/auth/secure-verification/channel-key.test.ts
++run_replay_check "验证 024 Classic 逐渠道取钥" bun test web/classic/src/services/secureVerification.test.js
+ 
+ run_replay_check "编译 default 前端" bun run --cwd web/default build:check
+ run_replay_check "编译 classic 前端" bun run --cwd web/classic build
+ run_replay_check "编译 patch 重放后的 Go 项目" go build ./...
+ 
+ test_pids=()
+-run_replay_check "验证 001/008/020/021/023 API Key 自助、任务计费、设置与日志" \
+-  go test ./controller -run '(TokenRedeem|GetUserTokenTask|GetLogByKey|DeleteUserTokenAsset|ReferenceVideo|FailedTaskSettlement|VideoPricingSettings|VideoSecondsRequiresExactPublicPrice|SyncReportsVideoUnitChanges|Seedance|Asset|Unknown|MissingVideoStatus|MissingStatus|StoredResultURL|ManageUserQuotaAdditionInPersonalLogs|AdminLogsDisplayCurrentRootUsername)' -count=1 &
++run_replay_check "验证 001/008/020/021/023/024 API Key 自助、任务、日志与渠道取钥" \
++  go test ./controller -run '(TokenRedeem|GetUserTokenTask|GetLogByKey|DeleteUserTokenAsset|ReferenceVideo|FailedTaskSettlement|VideoPricingSettings|VideoSecondsRequiresExactPublicPrice|SyncReportsVideoUnitChanges|Seedance|Asset|Unknown|MissingVideoStatus|MissingStatus|StoredResultURL|ManageUserQuotaAdditionInPersonalLogs|AdminLogsDisplayCurrentRootUsername|ChannelKey)' -count=1 &
++test_pids+=("$!")
++run_replay_check "验证 024 逐渠道凭证的绑定、过期与原子消费" \
++  go test ./model -run 'ChannelKey' -count=1 &
+ test_pids+=("$!")
+ run_replay_check "验证 002/003/012/016 退款、金额脱敏、备用码、响应头超时与 Ali 轮询" \
+   go test ./common ./service ./types ./relay/channel/ali -run '(RefundTaskQuota|CASGuarded|UpdateVideoTasks_FailureRefund|MaskBillingAmounts|MasksBillingAmounts|GenerateBackupCodes|RelayResponseHeaderTimeout|AsyncImagePolling)' -count=1 &
+diff --git a/web/classic/src/components/common/examples/ChannelKeyViewExample.jsx b/web/classic/src/components/common/examples/ChannelKeyViewExample.jsx
+index 1bb2998b208bce6d6fc127abac47881e84122a2a..5cd3f941edeb5cc21d0029e98fa71c38a3fe92f5 100644
+--- a/web/classic/src/components/common/examples/ChannelKeyViewExample.jsx
++++ b/web/classic/src/components/common/examples/ChannelKeyViewExample.jsx
+@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ For commercial licensing, please contact support@quantumnous.com
+ */
+ 
+-import React, { useState } from 'react';
++import React, { useLayoutEffect, useState } from 'react';
+ import { useTranslation } from 'react-i18next';
+ import { Button, Modal } from '@douyinfe/semi-ui';
+ import { useSecureVerification } from '../../../hooks/common/useSecureVerification';
+@@ -32,7 +32,6 @@ import ChannelKeyDisplay from '../ui/ChannelKeyDisplay';
+ const ChannelKeyViewExample = ({ channelId }) => {
+   const { t } = useTranslation();
+   const [keyData, setKeyData] = useState('');
+-  const [showKeyModal, setShowKeyModal] = useState(false);
+ 
+   // 使用通用安全验证 Hook
+   const {
+@@ -45,24 +44,21 @@ const ChannelKeyViewExample = ({ channelId }) => {
+     setVerificationCode,
+     switchVerificationMethod,
+   } = useSecureVerification({
+-    onSuccess: (result) => {
+-      // 验证成功后处理结果
+-      if (result.success && result.data?.key) {
+-        setKeyData(result.data.key);
+-        setShowKeyModal(true);
+-      }
+-    },
++    onSuccess: setKeyData,
+     successMessage: t('密钥获取成功'),
+   });
+ 
+-  // 开始查看密钥流程
+-  const handleViewKey = async () => {
+-    const apiCall = createApiCalls.viewChannelKey(channelId);
++  useLayoutEffect(() => {
++    setKeyData('');
++    cancelVerification();
++  }, [channelId, cancelVerification]);
+ 
+-    await startVerification(apiCall, {
++  const handleViewKey = async () => {
++    if (!channelId) return;
++    setKeyData('');
++    await startVerification(createApiCalls.viewChannelKey(channelId), {
+       title: t('查看渠道密钥'),
+       description: t('为了保护账户安全，请验证您的身份。'),
+-      preferredMethod: 'passkey', // 可以指定首选验证方式
+     });
+   };
+ 
+@@ -89,10 +85,10 @@ const ChannelKeyViewExample = ({ channelId }) => {
+       {/* 密钥显示模态框 */}
+       <Modal
+         title={t('渠道密钥信息')}
+-        visible={showKeyModal}
+-        onCancel={() => setShowKeyModal(false)}
++        visible={Boolean(keyData)}
++        onCancel={() => setKeyData('')}
+         footer={
+-          <Button type='primary' onClick={() => setShowKeyModal(false)}>
++          <Button type='primary' onClick={() => setKeyData('')}>
+             {t('完成')}
+           </Button>
+         }
+diff --git a/web/classic/src/components/common/modals/SecureVerificationModal.jsx b/web/classic/src/components/common/modals/SecureVerificationModal.jsx
+index 6c61c291d1d67f97f1d681ffdb08cbba4d1463f2..9c36b2398c2afd29da344fa67488e4ebc5070f81 100644
+--- a/web/classic/src/components/common/modals/SecureVerificationModal.jsx
++++ b/web/classic/src/components/common/modals/SecureVerificationModal.jsx
+@@ -71,9 +71,17 @@ const SecureVerificationModal = ({
+     }
+   }, [visible]);
+ 
++  const handleVerify = async () => {
++    try {
++      await onVerify(method, code);
++    } catch {
++      // 验证错误已由 hook 显示。
++    }
++  };
++
+   const handleKeyDown = (e) => {
+     if (e.key === 'Enter' && code.trim() && !loading && method === '2fa') {
+-      onVerify(method, code);
++      handleVerify();
+     }
+     if (e.key === 'Escape' && !loading) {
+       onCancel();
+@@ -168,7 +176,8 @@ const SecureVerificationModal = ({
+                     value={code}
+                     onChange={onCodeChange}
+                     size='large'
+-                    maxLength={8}
++                    autoComplete='one-time-code'
++                    maxLength={9}
+                     onKeyDown={handleKeyDown}
+                     autoFocus={method === '2fa'}
+                     disabled={loading}
+@@ -223,7 +232,7 @@ const SecureVerificationModal = ({
+                     type='primary'
+                     loading={loading}
+                     disabled={!code.trim() || loading}
+-                    onClick={() => onVerify(method, code)}
++                    onClick={handleVerify}
+                   >
+                     {t('验证')}
+                   </Button>
+@@ -305,7 +314,7 @@ const SecureVerificationModal = ({
+                     type='primary'
+                     loading={loading}
+                     disabled={loading}
+-                    onClick={() => onVerify(method)}
++                    onClick={handleVerify}
+                   >
+                     {t('验证 Passkey')}
+                   </Button>
+diff --git a/web/classic/src/components/table/channels/modals/EditChannelModal.jsx b/web/classic/src/components/table/channels/modals/EditChannelModal.jsx
+index 2b07e1f8775b062c1416cf28d3dc621082f792d5..9e69174f9970677ae961ec52c3f718cc8a2bc82c 100644
+--- a/web/classic/src/components/table/channels/modals/EditChannelModal.jsx
++++ b/web/classic/src/components/table/channels/modals/EditChannelModal.jsx
+@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ For commercial licensing, please contact support@quantumnous.com
+ */
+ 
+-import React, { useEffect, useState, useRef, useMemo } from 'react';
++import React, {
++  useEffect,
++  useLayoutEffect,
++  useState,
++  useRef,
++  useMemo,
++} from 'react';
+ import { useTranslation } from 'react-i18next';
+ import {
+   API,
+@@ -453,30 +459,14 @@ const EditChannelModal = (props) => {
+     isModalVisible,
+     verificationMethods,
+     verificationState,
+-    withVerification,
++    startVerification,
+     executeVerification,
+     cancelVerification,
+     setVerificationCode,
+     switchVerificationMethod,
+   } = useSecureVerification({
+-    onSuccess: (result) => {
+-      // 验证成功后显示密钥
+-      console.log('Verification success, result:', result);
+-      if (result && result.success && result.data?.key) {
+-        showSuccess(t('密钥获取成功'));
+-        setKeyDisplayState({
+-          showModal: true,
+-          keyData: result.data.key,
+-        });
+-      } else if (result && result.key) {
+-        // 直接返回了 key（没有包装在 data 中）
+-        showSuccess(t('密钥获取成功'));
+-        setKeyDisplayState({
+-          showModal: true,
+-          keyData: result.key,
+-        });
+-      }
+-    },
++    onSuccess: (keyData) => setKeyDisplayState({ showModal: true, keyData }),
++    successMessage: t('密钥获取成功'),
+   });
+ 
+   // 重置密钥显示状态
+@@ -487,6 +477,11 @@ const EditChannelModal = (props) => {
+     });
+   };
+ 
++  useLayoutEffect(() => {
++    cancelVerification();
++    resetKeyDisplayState();
++  }, [props.visible, channelId, cancelVerification]);
++
+   // 重置2FA验证状态
+   const reset2FAVerifyState = () => {
+     setShow2FAVerifyModal(false);
+@@ -1198,31 +1193,14 @@ const EditChannelModal = (props) => {
+     }
+   };
+ 
+-  // 查看渠道密钥（透明验证）
++  // 每次查看都验证本次选中的渠道。
+   const handleShow2FAModal = async () => {
+-    try {
+-      // 使用 withVerification 包装，会自动处理需要验证的情况
+-      const result = await withVerification(
+-        createApiCalls.viewChannelKey(channelId),
+-        {
+-          title: t('查看渠道密钥'),
+-          description: t('为了保护账户安全，请验证您的身份。'),
+-          preferredMethod: 'passkey', // 优先使用 Passkey
+-        },
+-      );
+-
+-      // 如果直接返回了结果（已验证），显示密钥
+-      if (result && result.success && result.data?.key) {
+-        showSuccess(t('密钥获取成功'));
+-        setKeyDisplayState({
+-          showModal: true,
+-          keyData: result.data.key,
+-        });
+-      }
+-    } catch (error) {
+-      console.error('Failed to view channel key:', error);
+-      showError(error.message || t('获取密钥失败'));
+-    }
++    if (!channelId) return;
++    resetKeyDisplayState();
++    await startVerification(createApiCalls.viewChannelKey(channelId), {
++      title: t('查看渠道密钥'),
++      description: t('为了保护账户安全，请验证您的身份。'),
++    });
+   };
+ 
+   const handleRefreshCodexCredential = async () => {
+diff --git a/web/classic/src/hooks/common/useSecureVerification.jsx b/web/classic/src/hooks/common/useSecureVerification.jsx
+index 9109ec7d77876caf40e8fac52b9f6d346313bd7f..f2885cad7c1b46fc68df238cf17d7b7a4ba5e6cf 100644
+--- a/web/classic/src/hooks/common/useSecureVerification.jsx
++++ b/web/classic/src/hooks/common/useSecureVerification.jsx
+@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ For commercial licensing, please contact support@quantumnous.com
+ */
+ 
+-import { useState, useEffect, useCallback } from 'react';
++import {
++  useState,
++  useEffect,
++  useLayoutEffect,
++  useRef,
++  useCallback,
++} from 'react';
+ import { useTranslation } from 'react-i18next';
+ import { SecureVerificationService } from '../../services/secureVerification';
+ import { showError, showSuccess } from '../../helpers';
+@@ -54,8 +60,9 @@ export const useSecureVerification = ({
+     method: null, // '2fa' | 'passkey'
+     loading: false,
+     code: '',
+-    apiCall: null,
+   });
++  const pending = useRef(null);
++  useLayoutEffect(() => () => pending.current?.controller.abort(), []);
+ 
+   // 检查可用的验证方式
+   const checkVerificationMethods = useCallback(async () => {
+@@ -72,24 +79,30 @@ export const useSecureVerification = ({
+ 
+   // 重置状态
+   const resetState = useCallback(() => {
++    pending.current?.controller.abort();
++    pending.current = null;
+     setVerificationState({
+       method: null,
+       loading: false,
+       code: '',
+-      apiCall: null,
+     });
+     setIsModalVisible(false);
+   }, []);
+ 
+   // 开始验证流程
+   const startVerification = useCallback(
+-    async (apiCall, options = {}) => {
++    async (action, options = {}) => {
+       const { preferredMethod, title, description } = options;
++      resetState();
++      const controller = new AbortController();
++      pending.current = { action, controller, executing: false };
+ 
+       // 检查验证方式
+       const methods = await checkVerificationMethods();
++      if (controller.signal.aborted) return false;
+ 
+       if (!methods.has2FA && !methods.hasPasskey) {
++        resetState();
+         const errorMessage = t('您需要先启用两步验证或 Passkey 才能执行此操作');
+         showError(errorMessage);
+         onError?.(new Error(errorMessage));
+@@ -109,7 +122,6 @@ export const useSecureVerification = ({
+       setVerificationState((prev) => ({
+         ...prev,
+         method: defaultMethod,
+-        apiCall,
+         title,
+         description,
+       }));
+@@ -117,25 +129,31 @@ export const useSecureVerification = ({
+ 
+       return true;
+     },
+-    [checkVerificationMethods, onError, t],
++    [checkVerificationMethods, onError, resetState, t],
+   );
+ 
+   // 执行验证
+   const executeVerification = useCallback(
+     async (method, code = '') => {
+-      if (!verificationState.apiCall) {
++      const request = pending.current;
++      if (!request) {
+         showError(t('验证配置错误'));
+         return;
+       }
++      if (request.executing) return;
+ 
++      request.executing = true;
++      const { signal } = request.controller;
+       setVerificationState((prev) => ({ ...prev, loading: true }));
+ 
+       try {
+-        // 先调用验证 API，成功后后端会设置 session
+-        await SecureVerificationService.verify(method, code);
+-
+-        // 验证成功，调用业务 API（此时中间件会通过）
+-        const result = await verificationState.apiCall();
++        const result = await SecureVerificationService.runVerifiedAction(
++          request.action,
++          method,
++          code,
++          signal,
++        );
++        if (signal.aborted) return;
+ 
+         // 显示成功消息
+         if (successMessage) {
+@@ -152,22 +170,22 @@ export const useSecureVerification = ({
+ 
+         return result;
+       } catch (error) {
+-        showError(error.message || t('验证失败，请重试'));
++        if (signal.aborted) return;
++        showError(
++          error.response?.data?.message ||
++            error.message ||
++            t('验证失败，请重试'),
++        );
+         onError?.(error);
+         throw error;
+       } finally {
+-        setVerificationState((prev) => ({ ...prev, loading: false }));
++        if (!signal.aborted) {
++          request.executing = false;
++          setVerificationState((prev) => ({ ...prev, loading: false }));
++        }
+       }
+     },
+-    [
+-      verificationState.apiCall,
+-      successMessage,
+-      onSuccess,
+-      onError,
+-      autoReset,
+-      resetState,
+-      t,
+-    ],
++    [successMessage, onSuccess, onError, autoReset, resetState, t],
+   );
+ 
+   // 设置验证码
+@@ -177,6 +195,7 @@ export const useSecureVerification = ({
+ 
+   // 切换验证方式
+   const switchVerificationMethod = useCallback((method) => {
++    if (pending.current?.executing) return;
+     setVerificationState((prev) => ({ ...prev, method, code: '' }));
+   }, []);
+ 
+diff --git a/web/classic/src/services/secureVerification.js b/web/classic/src/services/secureVerification.js
+index 97b9c0229e0494c122aa12188fa137fb6807ea55..41ff13454e215d86cd070d37a3c90fd707c0e35c 100644
+--- a/web/classic/src/services/secureVerification.js
++++ b/web/classic/src/services/secureVerification.js
+@@ -17,7 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ For commercial licensing, please contact support@quantumnous.com
+ */
+ 
+-import { API, showError } from '../helpers';
++import i18next from 'i18next';
++import { API } from '../helpers';
+ import {
+   prepareCredentialRequestOptions,
+   buildAssertionResult,
+@@ -26,7 +27,7 @@ import {
+ 
+ /**
+  * 通用安全验证服务
+- * 验证状态完全由后端 Session 控制，前端不存储任何状态
++ * 渠道凭证仅在当前验证与取钥请求之间传递。
+  */
+ export class SecureVerificationService {
+   /**
+@@ -90,34 +91,40 @@ export class SecureVerificationService {
+   /**
+    * 执行2FA验证
+    * @param {string} code - 验证码
+-   * @returns {Promise<void>}
+    */
+-  static async verify2FA(code) {
++  static async verify2FA(code, channelId, signal) {
+     if (!code?.trim()) {
+       throw new Error('请输入验证码或备用码');
+     }
+ 
+-    // 调用通用验证 API，验证成功后后端会设置 session
+-    const verifyResponse = await API.post('/api/verify', {
+-      method: '2fa',
+-      code: code.trim(),
+-    });
++    const verifyResponse = await API.post(
++      '/api/verify',
++      { method: '2fa', code: code.trim(), channel_id: channelId },
++      { signal, skipErrorHandler: true },
++    );
+ 
+     if (!verifyResponse.data?.success) {
+       throw new Error(verifyResponse.data?.message || '验证失败');
+     }
+ 
+-    // 验证成功，session 已在后端设置
++    return verifyResponse.data.data?.proof;
+   }
+ 
+   /**
+    * 执行Passkey验证
+-   * @returns {Promise<void>}
+    */
+-  static async verifyPasskey() {
++  static async verifyPasskey(channelId, signal) {
+     try {
+-      // 开始Passkey验证
+-      const beginResponse = await API.post('/api/user/passkey/verify/begin');
++      const config = {
++        params: { channel_id: channelId },
++        signal,
++        skipErrorHandler: true,
++      };
++      const beginResponse = await API.post(
++        '/api/user/passkey/verify/begin',
++        undefined,
++        config,
++      );
+       if (!beginResponse.data?.success) {
+         throw new Error(beginResponse.data?.message || '开始验证失败');
+       }
+@@ -128,7 +135,7 @@ export class SecureVerificationService {
+       );
+ 
+       // 执行WebAuthn验证
+-      const credential = await navigator.credentials.get({ publicKey });
++      const credential = await navigator.credentials.get({ publicKey, signal });
+       if (!credential) {
+         throw new Error('Passkey 验证被取消');
+       }
+@@ -140,21 +147,22 @@ export class SecureVerificationService {
+       const finishResponse = await API.post(
+         '/api/user/passkey/verify/finish',
+         assertionResult,
++        config,
+       );
+       if (!finishResponse.data?.success) {
+         throw new Error(finishResponse.data?.message || '验证失败');
+       }
+ 
+-      // 调用通用验证 API 设置 session（Passkey 验证已完成）
+-      const verifyResponse = await API.post('/api/verify', {
+-        method: 'passkey',
+-      });
++      if (channelId !== undefined) return finishResponse.data.data?.proof;
++      const verifyResponse = await API.post(
++        '/api/verify',
++        { method: 'passkey' },
++        { signal, skipErrorHandler: true },
++      );
+ 
+       if (!verifyResponse.data?.success) {
+         throw new Error(verifyResponse.data?.message || '验证失败');
+       }
+-
+-      // 验证成功，session 已在后端设置
+     } catch (error) {
+       if (error.name === 'NotAllowedError') {
+         throw new Error('Passkey 验证被取消或超时');
+@@ -166,22 +174,40 @@ export class SecureVerificationService {
+     }
+   }
+ 
+-  /**
+-   * 通用验证方法，根据验证类型执行相应的验证流程
+-   * @param {string} method - 验证方式: '2fa' | 'passkey'
+-   * @param {string} code - 2FA验证码（当method为'2fa'时必需）
+-   * @returns {Promise<void>}
+-   */
+-  static async verify(method, code = '') {
++  static async runVerifiedAction(action, method, code, signal) {
++    const channelId =
++      typeof action === 'function' ? undefined : action.channelId;
++    let proof;
+     switch (method) {
+       case '2fa':
+-        return await this.verify2FA(code);
++        proof = await this.verify2FA(code, channelId, signal);
++        break;
+       case 'passkey':
+-        return await this.verifyPasskey();
++        proof = await this.verifyPasskey(channelId, signal);
++        break;
+       default:
+         throw new Error(`不支持的验证方式: ${method}`);
+     }
++    signal.throwIfAborted();
++    if (typeof action === 'function') return action();
++    if (typeof proof !== 'string' || !proof.trim()) {
++      throw new Error(i18next.t('验证失败，请重试'));
++    }
++    return action.run(channelId, proof, signal);
++  }
++}
++
++async function getChannelKey(channelId, proof, signal) {
++  if (!proof?.trim()) throw new Error(i18next.t('验证失败，请重试'));
++  const response = await API.post(`/api/channel/${channelId}/key`, undefined, {
++    headers: { 'X-Security-Proof': proof },
++    skipErrorHandler: true,
++    signal,
++  });
++  if (!response.data?.success || typeof response.data.data?.key !== 'string') {
++    throw new Error(response.data?.message || i18next.t('获取密钥失败'));
+   }
++  return response.data.data.key;
+ }
+ 
+ /**
+@@ -192,11 +218,7 @@ export const createApiCalls = {
+    * 创建查看渠道密钥的API调用
+    * @param {number} channelId - 渠道ID
+    */
+-  viewChannelKey: (channelId) => async () => {
+-    // 新系统中，验证已通过中间件处理，直接调用 API 即可
+-    const response = await API.post(`/api/channel/${channelId}/key`, {});
+-    return response.data;
+-  },
++  viewChannelKey: (channelId) => ({ channelId, run: getChannelKey }),
+ 
+   /**
+    * 创建自定义API调用
+diff --git a/web/classic/src/services/secureVerification.test.js b/web/classic/src/services/secureVerification.test.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..a755950be10dbbce7f4f432d138492b8b3bcbdbe
+--- /dev/null
++++ b/web/classic/src/services/secureVerification.test.js
+@@ -0,0 +1,165 @@
++/*
++Copyright (C) 2025 QuantumNous
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU Affero General Public License as
++published by the Free Software Foundation, either version 3 of the
++License, or (at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++GNU Affero General Public License for more details.
++
++You should have received a copy of the GNU Affero General Public License
++along with this program. If not, see <https://www.gnu.org/licenses/>.
++
++For commercial licensing, please contact support@quantumnous.com
++*/
++import { afterEach, expect, mock, test } from 'bun:test';
++import axios from 'axios';
++import i18next from 'i18next';
++import en from '../i18n/locales/en.json';
++
++const api = axios.create();
++mock.module('../helpers', () => ({ API: api }));
++const { createApiCalls, SecureVerificationService } =
++  await import('./secureVerification');
++const credentials = Object.getOwnPropertyDescriptor(navigator, 'credentials');
++const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
++
++afterEach(() => {
++  if (credentials) Object.defineProperty(navigator, 'credentials', credentials);
++  else Reflect.deleteProperty(navigator, 'credentials');
++  if (originalWindow)
++    Object.defineProperty(globalThis, 'window', originalWindow);
++  else Reflect.deleteProperty(globalThis, 'window');
++});
++
++function respond(...responses) {
++  const requests = [];
++  api.defaults.adapter = async (config) => {
++    expect(config.method).toBe('post');
++    requests.push({
++      url: api.getUri(config),
++      body: config.data && JSON.parse(config.data),
++      proof: config.headers.get('X-Security-Proof'),
++    });
++    expect(responses.length).toBeGreaterThan(0);
++    return {
++      config,
++      status: 200,
++      statusText: 'OK',
++      headers: {},
++      data: await responses.shift(),
++    };
++  };
++  return requests;
++}
++
++function reveal(
++  channelId,
++  method,
++  code,
++  signal = new AbortController().signal,
++) {
++  return SecureVerificationService.runVerifiedAction(
++    createApiCalls.viewChannelKey(channelId),
++    method,
++    code,
++    signal,
++  );
++}
++
++test('each classic reveal verifies the selected channel before sending the proof', async () => {
++  const requests = respond(
++    { success: true, data: { proof: 'first' } },
++    { success: true, data: { key: 'key-a' } },
++    { success: true, data: { proof: 'second' } },
++    { success: true, data: { key: 'key-b' } },
++  );
++  expect(await reveal(12, '2fa', '123456')).toBe('key-a');
++  expect(await reveal(13, '2fa', 'ABCD-EF12')).toBe('key-b');
++  expect(requests).toEqual([
++    {
++      url: '/api/verify',
++      body: { method: '2fa', code: '123456', channel_id: 12 },
++      proof: undefined,
++    },
++    { url: '/api/channel/12/key', body: undefined, proof: 'first' },
++    {
++      url: '/api/verify',
++      body: { method: '2fa', code: 'ABCD-EF12', channel_id: 13 },
++      proof: undefined,
++    },
++    { url: '/api/channel/13/key', body: undefined, proof: 'second' },
++  ]);
++});
++
++test('missing proof or failed verification never sends a key request', async () => {
++  for (const response of [
++    { success: true },
++    { success: false, message: 'invalid' },
++  ]) {
++    const requests = respond(response);
++    await expect(reveal(12, '2fa', '123456')).rejects.toThrow();
++    expect(requests.map(({ url }) => url)).toEqual(['/api/verify']);
++  }
++});
++
++test('missing proof and key errors follow the active language', async () => {
++  await i18next.init({ lng: 'en', resources: { en } });
++  respond({ success: true });
++  await expect(reveal(12, '2fa', '123456')).rejects.toThrow(
++    en.translation['验证失败，请重试'],
++  );
++  respond({ success: true, data: { proof: 'proof' } }, { success: false });
++  await expect(reveal(12, '2fa', '123456')).rejects.toThrow(
++    en.translation['获取密钥失败'],
++  );
++});
++
++test('Passkey scopes both requests and keeps the generic profile flow', async () => {
++  Object.defineProperty(globalThis, 'window', {
++    configurable: true,
++    value: { atob, btoa },
++  });
++  Object.defineProperty(navigator, 'credentials', {
++    configurable: true,
++    value: {
++      get: async () => ({ id: 'registered', type: 'public-key', response: {} }),
++    },
++  });
++  const options = {
++    success: true,
++    data: { options: { publicKey: { challenge: 'AQ' } } },
++  };
++  const requests = respond(
++    options,
++    { success: true, data: { proof: 'from-finish' } },
++    { success: true, data: { key: 'revealed' } },
++    options,
++    { success: true },
++    { success: true },
++  );
++  expect(await reveal(12, 'passkey')).toBe('revealed');
++  expect(
++    await SecureVerificationService.runVerifiedAction(
++      async () => 'profile',
++      'passkey',
++      undefined,
++      new AbortController().signal,
++    ),
++  ).toBe('profile');
++  expect(requests.map(({ url }) => url)).toEqual([
++    '/api/user/passkey/verify/begin?channel_id=12',
++    '/api/user/passkey/verify/finish?channel_id=12',
++    '/api/channel/12/key',
++    '/api/user/passkey/verify/begin',
++    '/api/user/passkey/verify/finish',
++    '/api/verify',
++  ]);
++  expect(requests[1].body).toEqual(requests[4].body);
++  expect(requests[2].proof).toBe('from-finish');
++  expect(requests[5].body).toEqual({ method: 'passkey' });
++});
+diff --git a/web/default/src/features/auth/passkey/api.ts b/web/default/src/features/auth/passkey/api.ts
+index 077fa662f59a5010a7abef35dca983b0048346df..f0208094cf9c0bd1fb8279645585bbcef12c34b7 100644
+--- a/web/default/src/features/auth/passkey/api.ts
++++ b/web/default/src/features/auth/passkey/api.ts
+@@ -68,21 +68,37 @@ export async function finishPasskeyLogin(
+   return res.data
+ }
+ 
+-export async function beginPasskeyVerification(): Promise<
+-  ApiResponse<PasskeyOptionsPayload>
+-> {
++export async function beginPasskeyVerification(
++  channelId?: number,
++  signal?: AbortSignal
++): Promise<ApiResponse<PasskeyOptionsPayload>> {
+   const res = await api.post<ApiResponse<PasskeyOptionsPayload>>(
+-    '/api/user/passkey/verify/begin'
++    '/api/user/passkey/verify/begin',
++    undefined,
++    {
++      params: { channel_id: channelId },
++      signal,
++      skipErrorHandler: true,
++      skipBusinessError: true,
++    }
+   )
+   return res.data
+ }
+ 
+ export async function finishPasskeyVerification(
+-  payload: Record<string, unknown>
+-): Promise<ApiResponse> {
+-  const res = await api.post<ApiResponse>(
++  payload: Record<string, unknown>,
++  channelId?: number,
++  signal?: AbortSignal
++): Promise<ApiResponse<{ proof?: unknown }>> {
++  const res = await api.post<ApiResponse<{ proof?: unknown }>>(
+     '/api/user/passkey/verify/finish',
+-    payload
++    payload,
++    {
++      params: { channel_id: channelId },
++      signal,
++      skipErrorHandler: true,
++      skipBusinessError: true,
++    }
+   )
+   return res.data
+ }
+diff --git a/web/default/src/features/auth/secure-verification/api.ts b/web/default/src/features/auth/secure-verification/api.ts
+index d5cada89806121f76b7a67e1d42de7f6b00715be..6b34661a19a2ca284dcc8747387c9eed1a5da0fe 100644
+--- a/web/default/src/features/auth/secure-verification/api.ts
++++ b/web/default/src/features/auth/secure-verification/api.ts
+@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ 
+ For commercial licensing, please contact support@quantumnous.com
+ */
++import { t } from 'i18next'
++
+ import { api, get2FAStatus } from '@/lib/api'
+ import {
+   buildAssertionResult,
+@@ -27,8 +29,13 @@ import {
+   beginPasskeyVerification,
+   finishPasskeyVerification,
+   getPasskeyStatus,
+-} from '../passkey'
+-import type { VerificationMethod, VerificationMethods } from './types'
++} from '../passkey/api'
++import type { ApiResponse } from '../passkey/types'
++import type {
++  VerificationAction,
++  VerificationMethod,
++  VerificationMethods,
++} from './types'
+ 
+ /**
+  * Fetch available verification methods for the current user.
+@@ -67,49 +74,63 @@ export async function checkVerificationMethods(): Promise<VerificationMethods> {
+ /**
+  * Execute a verification flow based on the method type.
+  */
+-export async function verify(
++export async function runVerifiedAction<T>(
++  action: VerificationAction<T>,
+   method: VerificationMethod,
+-  code?: string
+-): Promise<void> {
+-  switch (method) {
+-    case '2fa':
+-      return verifyTwoFA(code)
+-    case 'passkey':
+-      return verifyPasskey()
+-    default:
+-      throw new Error(`Unsupported verification method: ${method}`)
++  code: string | undefined,
++  signal: AbortSignal
++): Promise<T> {
++  const channelId = typeof action === 'function' ? undefined : action.channelId
++  const proof =
++    method === '2fa'
++      ? await verifyTwoFA(code, channelId, signal)
++      : await verifyPasskey(channelId, signal)
++  signal.throwIfAborted()
++  if (typeof action === 'function') return action()
++  if (typeof proof !== 'string' || !proof.trim()) {
++    throw new Error(t('Verification failed'))
+   }
++  return action.run(action.channelId, proof, signal)
+ }
+ 
+ /**
+  * Perform 2FA verification flow.
+  */
+-async function verifyTwoFA(code?: string | null): Promise<void> {
++async function verifyTwoFA(
++  code: string | undefined,
++  channelId: number | undefined,
++  signal: AbortSignal
++): Promise<unknown> {
+   const trimmed = code?.trim()
+   if (!trimmed) {
+     throw new Error('Please enter the verification code or backup code')
+   }
+ 
+-  const res = await api.post('/api/verify', {
+-    method: '2fa',
+-    code: trimmed,
+-  })
++  const res = await api.post<ApiResponse<{ proof?: unknown }>>(
++    '/api/verify',
++    { method: '2fa', code: trimmed, channel_id: channelId },
++    { signal, skipBusinessError: true, skipErrorHandler: true }
++  )
+ 
+   if (!res.data?.success) {
+     throw new Error(res.data?.message || 'Verification failed')
+   }
++  return res.data.data?.proof
+ }
+ 
+ /**
+  * Perform Passkey verification flow.
+  */
+-async function verifyPasskey(): Promise<void> {
++async function verifyPasskey(
++  channelId: number | undefined,
++  signal: AbortSignal
++): Promise<unknown> {
+   if (typeof navigator === 'undefined' || !navigator.credentials) {
+     throw new Error('Passkey verification is not supported in this environment')
+   }
+ 
+   try {
+-    const beginResponse = await beginPasskeyVerification()
++    const beginResponse = await beginPasskeyVerification(channelId, signal)
+     if (!beginResponse.success) {
+       throw new Error(beginResponse.message || 'Failed to start verification')
+     }
+@@ -120,6 +141,7 @@ async function verifyPasskey(): Promise<void> {
+ 
+     const credential = (await navigator.credentials.get({
+       publicKey,
++      signal,
+     })) as PublicKeyCredential | null
+ 
+     if (!credential) {
+@@ -131,14 +153,21 @@ async function verifyPasskey(): Promise<void> {
+       throw new Error('Unable to build Passkey assertion')
+     }
+ 
+-    const finishResponse = await finishPasskeyVerification(assertion)
++    const finishResponse = await finishPasskeyVerification(
++      assertion,
++      channelId,
++      signal
++    )
+     if (!finishResponse.success) {
+       throw new Error(finishResponse.message || 'Passkey verification failed')
+     }
++    if (channelId !== undefined) return finishResponse.data?.proof
+ 
+-    const verifyResponse = await api.post('/api/verify', {
+-      method: 'passkey',
+-    })
++    const verifyResponse = await api.post(
++      '/api/verify',
++      { method: 'passkey' },
++      { signal, skipErrorHandler: true, skipBusinessError: true }
++    )
+ 
+     if (!verifyResponse.data?.success) {
+       throw new Error(
+diff --git a/web/default/src/features/auth/secure-verification/channel-key.test.ts b/web/default/src/features/auth/secure-verification/channel-key.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8c4e7711e5644760ef850ba7ce958cad6de805d
+--- /dev/null
++++ b/web/default/src/features/auth/secure-verification/channel-key.test.ts
+@@ -0,0 +1,179 @@
++/*
++Copyright (C) 2023-2026 QuantumNous
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU Affero General Public License as
++published by the Free Software Foundation, either version 3 of the
++License, or (at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++GNU Affero General Public License for more details.
++
++You should have received a copy of the GNU Affero General Public License
++along with this program. If not, see <https://www.gnu.org/licenses/>.
++
++For commercial licensing, please contact support@quantumnous.com
++*/
++import assert from 'node:assert/strict'
++import { afterEach, describe, test } from 'node:test'
++
++import { getChannelKey } from '@/features/channels/api'
++import { api } from '@/lib/api'
++
++import { runVerifiedAction } from './api'
++
++const adapter = api.defaults.adapter
++const credentials = Object.getOwnPropertyDescriptor(navigator, 'credentials')
++const action = { channelId: 42, run: getChannelKey }
++
++function respond(...responses: unknown[]) {
++  const requests: { url: string; body?: unknown; proof?: unknown }[] = []
++  api.defaults.adapter = async (config) => {
++    assert.equal(config.method, 'post')
++    requests.push({
++      url: api.getUri(config),
++      body: config.data && JSON.parse(config.data),
++      proof: config.headers.get('X-Security-Proof'),
++    })
++    assert.ok(responses.length, 'unexpected network request')
++    const next = responses.shift()
++    const data = typeof next === 'function' ? next() : next
++    return { config, data, status: 200, statusText: 'OK', headers: {} }
++  }
++  return requests
++}
++
++describe('default channel key verification', () => {
++  afterEach(() => {
++    api.defaults.adapter = adapter
++    if (credentials) {
++      Object.defineProperty(navigator, 'credentials', credentials)
++    } else {
++      Reflect.deleteProperty(navigator, 'credentials')
++    }
++  })
++
++  test('each reveal verifies the selected channel and spends only that proof', async () => {
++    const requests = respond(
++      { success: true, data: { proof: 'first' } },
++      { success: true, data: { key: 'key-a' } },
++      { success: true, data: { proof: 'second' } },
++      { success: true, data: { key: 'key-b' } }
++    )
++    assert.equal(
++      await runVerifiedAction(
++        action,
++        '2fa',
++        '123456',
++        new AbortController().signal
++      ),
++      'key-a'
++    )
++    assert.equal(
++      await runVerifiedAction(
++        { ...action, channelId: 43 },
++        '2fa',
++        'ABCD-EF12',
++        new AbortController().signal
++      ),
++      'key-b'
++    )
++    assert.deepEqual(requests, [
++      {
++        url: '/api/verify',
++        body: { method: '2fa', code: '123456', channel_id: 42 },
++        proof: undefined,
++      },
++      { url: '/api/channel/42/key', body: undefined, proof: 'first' },
++      {
++        url: '/api/verify',
++        body: { method: '2fa', code: 'ABCD-EF12', channel_id: 43 },
++        proof: undefined,
++      },
++      { url: '/api/channel/43/key', body: undefined, proof: 'second' },
++    ])
++  })
++
++  test('failed or proofless verification cannot read a key', async () => {
++    for (const response of [{ success: false }, { success: true, data: {} }]) {
++      const requests = respond(response)
++      await assert.rejects(
++        runVerifiedAction(action, '2fa', '123456', new AbortController().signal)
++      )
++      assert.deepEqual(
++        requests.map(({ url }) => url),
++        ['/api/verify']
++      )
++    }
++  })
++
++  test('discard a pending verification when the user cancels or switches channels', async () => {
++    const controller = new AbortController()
++    const requests = respond(() => {
++      controller.abort()
++      return { success: true, data: { proof: 'discarded' } }
++    })
++    await assert.rejects(
++      runVerifiedAction(action, '2fa', '123456', controller.signal)
++    )
++    assert.deepEqual(
++      requests.map(({ url }) => url),
++      ['/api/verify']
++    )
++  })
++
++  test('channel Passkey finish grants the proof and profile verification uses the generic endpoint', async () => {
++    const signal = new AbortController().signal
++    Object.defineProperty(navigator, 'credentials', {
++      configurable: true,
++      value: {
++        get: async () => ({
++          id: 'registered',
++          type: 'public-key',
++          response: {},
++        }),
++      },
++    })
++    const options = {
++      success: true,
++      data: { options: { publicKey: { challenge: 'AQ' } } },
++    }
++    const requests = respond(
++      options,
++      { success: true, data: { proof: 'from-finish' } },
++      { success: true, data: { key: 'revealed' } },
++      options,
++      { success: true },
++      { success: true }
++    )
++    assert.equal(
++      await runVerifiedAction(action, 'passkey', undefined, signal),
++      'revealed'
++    )
++    assert.equal(
++      await runVerifiedAction(
++        async () => 'profile',
++        'passkey',
++        undefined,
++        signal
++      ),
++      'profile'
++    )
++    assert.deepEqual(
++      requests.map(({ url }) => url),
++      [
++        '/api/user/passkey/verify/begin?channel_id=42',
++        '/api/user/passkey/verify/finish?channel_id=42',
++        '/api/channel/42/key',
++        '/api/user/passkey/verify/begin',
++        '/api/user/passkey/verify/finish',
++        '/api/verify',
++      ]
++    )
++    assert.deepEqual(requests[1].body, requests[4].body)
++    assert.equal(requests[2].proof, 'from-finish')
++    assert.deepEqual(requests[5].body, { method: 'passkey' })
++  })
++})
+diff --git a/web/default/src/features/auth/secure-verification/components/secure-verification-dialog.tsx b/web/default/src/features/auth/secure-verification/components/secure-verification-dialog.tsx
+index dcced4cf4bf92c63a44df813d0c5dce00ed7aa16..170be4fc0dae5b0ddcb9fb861fcdb8dca6802b2d 100644
+--- a/web/default/src/features/auth/secure-verification/components/secure-verification-dialog.tsx
++++ b/web/default/src/features/auth/secure-verification/components/secure-verification-dialog.tsx
+@@ -158,8 +158,8 @@ export function SecureVerificationDialog({
+               )}
+             </p>
+             <Input
+-              inputMode='numeric'
+-              maxLength={8}
++              autoComplete='one-time-code'
++              maxLength={9}
+               value={state.code}
+               onChange={(event) => onCodeChange(event.target.value)}
+               placeholder={t('Enter verification code')}
+diff --git a/web/default/src/features/auth/secure-verification/hooks/use-secure-verification.ts b/web/default/src/features/auth/secure-verification/hooks/use-secure-verification.ts
+index a9d95cccc3fee5795890dd631c5e31e58d619908..d87b646af5a6e46335174e5a267b3a54249aa23a 100644
+--- a/web/default/src/features/auth/secure-verification/hooks/use-secure-verification.ts
++++ b/web/default/src/features/auth/secure-verification/hooks/use-secure-verification.ts
+@@ -16,8 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ 
+ For commercial licensing, please contact support@quantumnous.com
+ */
++import { isAxiosError } from 'axios'
+ import i18next from 'i18next'
+-import { useCallback, useEffect, useMemo, useState } from 'react'
++import {
++  useCallback,
++  useEffect,
++  useLayoutEffect,
++  useMemo,
++  useRef,
++  useState,
++} from 'react'
+ import { toast } from 'sonner'
+ 
+ import {
+@@ -25,44 +33,45 @@ import {
+   isVerificationRequiredError,
+ } from '@/lib/secure-verification'
+ 
+-import { checkVerificationMethods, verify } from '../api'
++import { checkVerificationMethods, runVerifiedAction } from '../api'
+ import type {
+   SecureVerificationState,
+   StartVerificationOptions,
+   UseSecureVerificationOptions,
++  VerificationAction,
+   VerificationMethod,
+   VerificationMethods,
+ } from '../types'
+ 
+-type ApiCall = (() => Promise<unknown>) | null
+-
+-interface InternalState extends SecureVerificationState {
+-  apiCall: ApiCall
+-}
+-
+ const defaultMethods: VerificationMethods = {
+   has2FA: false,
+   hasPasskey: false,
+   passkeySupported: false,
+ }
+ 
+-const initialState: InternalState = {
++const initialState: SecureVerificationState = {
+   method: null,
+   loading: false,
+   code: '',
+   title: undefined,
+   description: undefined,
+-  apiCall: null,
+ }
+ 
+-export function useSecureVerification(
+-  options: UseSecureVerificationOptions = {}
++export function useSecureVerification<T = unknown>(
++  options: UseSecureVerificationOptions<T> = {}
+ ) {
+   const { onSuccess, onError, successMessage, autoReset = true } = options
+ 
+   const [methods, setMethods] = useState<VerificationMethods>(defaultMethods)
+-  const [state, setState] = useState<InternalState>(initialState)
++  const [state, setState] = useState(initialState)
+   const [open, setOpen] = useState(false)
++  const pending = useRef<{
++    action: VerificationAction<T>
++    controller: AbortController
++    executing: boolean
++  } | null>(null)
++
++  useLayoutEffect(() => () => pending.current?.controller.abort(), [])
+ 
+   const fetchVerificationMethods = useCallback(async () => {
+     const result = await checkVerificationMethods()
+@@ -75,19 +84,26 @@ export function useSecureVerification(
+   }, [fetchVerificationMethods])
+ 
+   const reset = useCallback(() => {
++    pending.current?.controller.abort()
++    pending.current = null
+     setState(initialState)
+     setOpen(false)
+   }, [])
+ 
+   const startVerification = useCallback(
+     async (
+-      apiCall: () => Promise<unknown>,
++      action: VerificationAction<T>,
+       config: StartVerificationOptions = {}
+     ) => {
+       const { preferredMethod, title, description } = config
++      reset()
++      const controller = new AbortController()
++      pending.current = { action, controller, executing: false }
+       const availableMethods = await fetchVerificationMethods()
++      if (controller.signal.aborted) return false
+ 
+       if (!availableMethods.has2FA && !availableMethods.hasPasskey) {
++        reset()
+         toast.error(
+           i18next.t(
+             'Please enable Two-factor Authentication or Passkey before proceeding'
+@@ -110,25 +126,26 @@ export function useSecureVerification(
+         }
+       }
+ 
+-      setState((prev) => ({
+-        ...prev,
+-        apiCall,
++      setState({
++        ...initialState,
+         method: defaultMethod,
+         title,
+         description,
+-      }))
++      })
+       setOpen(true)
+       return true
+     },
+-    [fetchVerificationMethods, onError]
++    [fetchVerificationMethods, onError, reset]
+   )
+ 
+   const executeVerification = useCallback(
+     async (method?: VerificationMethod, code?: string) => {
+-      if (!state.apiCall) {
++      const request = pending.current
++      if (!request) {
+         toast.error(i18next.t('Verification is not configured properly'))
+         return
+       }
++      if (request.executing) return
+ 
+       const actualMethod = method ?? state.method
+       if (!actualMethod) {
+@@ -136,11 +153,18 @@ export function useSecureVerification(
+         return
+       }
+ 
++      request.executing = true
++      const { signal } = request.controller
+       setState((prev) => ({ ...prev, loading: true }))
+ 
+       try {
+-        await verify(actualMethod, code ?? state.code)
+-        const result = await state.apiCall()
++        const result = await runVerifiedAction(
++          request.action,
++          actualMethod,
++          code ?? state.code,
++          signal
++        )
++        if (signal.aborted) return
+ 
+         if (successMessage) {
+           toast.success(successMessage)
+@@ -154,15 +178,20 @@ export function useSecureVerification(
+ 
+         return result
+       } catch (error) {
++        if (signal.aborted) return
+         const message =
+-          error instanceof Error
++          (isAxiosError(error) && error.response?.data?.message) ||
++          (error instanceof Error
+             ? error.message
+-            : i18next.t('Verification failed')
++            : i18next.t('Verification failed'))
+         toast.error(message)
+         onError?.(error)
+         throw error
+       } finally {
+-        setState((prev) => ({ ...prev, loading: false }))
++        if (!signal.aborted) {
++          request.executing = false
++          setState((prev) => ({ ...prev, loading: false }))
++        }
+       }
+     },
+     [state, successMessage, onSuccess, onError, autoReset, reset]
+@@ -173,6 +202,7 @@ export function useSecureVerification(
+   }, [])
+ 
+   const switchMethod = useCallback((method: VerificationMethod) => {
++    if (pending.current?.executing) return
+     setState((prev) => ({ ...prev, method, code: '' }))
+   }, [])
+ 
+@@ -182,7 +212,7 @@ export function useSecureVerification(
+ 
+   const withVerification = useCallback(
+     async (
+-      apiCall: () => Promise<unknown>,
++      apiCall: () => Promise<T>,
+       config: StartVerificationOptions = {}
+     ) => {
+       try {
+diff --git a/web/default/src/features/auth/secure-verification/types.ts b/web/default/src/features/auth/secure-verification/types.ts
+index dfb99fe3f8037d86c3cbe3c4b11ffea91f0e37e1..583584df1d461a0f65bf7e2e33b8ae88b9e8756b 100644
+--- a/web/default/src/features/auth/secure-verification/types.ts
++++ b/web/default/src/features/auth/secure-verification/types.ts
+@@ -32,8 +32,15 @@ export interface SecureVerificationState {
+   description?: string
+ }
+ 
+-export interface UseSecureVerificationOptions {
+-  onSuccess?: (result: unknown, method: VerificationMethod) => void
++export type VerificationAction<T> =
++  | (() => Promise<T>)
++  | {
++      channelId: number
++      run: (channelId: number, proof: string, signal: AbortSignal) => Promise<T>
++    }
++
++export interface UseSecureVerificationOptions<T = unknown> {
++  onSuccess?: (result: T, method: VerificationMethod) => void
+   onError?: (error: unknown) => void
+   successMessage?: string
+   autoReset?: boolean
+diff --git a/web/default/src/features/channels/api.ts b/web/default/src/features/channels/api.ts
+index ba8a67ef2c83b225c44c6df1b7b83d2e32bc2ca3..aeb062847e3cba49a7f7f067057ebb5ed04d18ac 100644
+--- a/web/default/src/features/channels/api.ts
++++ b/web/default/src/features/channels/api.ts
+@@ -17,6 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ For commercial licensing, please contact support@quantumnous.com
+ */
+ import { getGroups as getUserGroups } from '@/features/users/api'
++import { t } from 'i18next'
++
+ import { api, type ApiRequestConfig } from '@/lib/api'
+ 
+ import type {
+@@ -291,19 +293,27 @@ export async function deleteDisabledChannels(): Promise<{
+ }
+ 
+ /**
+- * Get channel key (requires 2FA verification)
++ * Read a channel key with the proof issued for this action.
+  */
+ export async function getChannelKey(
+   id: number,
+-  code?: string
+-): Promise<{ success: boolean; message?: string; data?: { key: string } }> {
+-  const payload = code ? { code } : undefined
+-  const res = await api.post(
++  proof: string,
++  signal: AbortSignal
++): Promise<string> {
++  if (!proof?.trim()) throw new Error(t('Verification failed'))
++  const res = await api.post<{
++    success: boolean
++    message?: string
++    data?: { key?: unknown }
++  }>(
+     `/api/channel/${id}/key`,
+-    payload,
+-    channelActionConfig()
++    undefined,
++    channelActionConfig({ headers: { 'X-Security-Proof': proof }, signal })
+   )
+-  return res.data
++  if (!res.data?.success || typeof res.data.data?.key !== 'string') {
++    throw new Error(res.data?.message || t('Failed to fetch channel key'))
++  }
++  return res.data.data.key
+ }
+ 
+ // ============================================================================
+diff --git a/web/default/src/features/channels/components/drawers/channel-mutate-drawer.tsx b/web/default/src/features/channels/components/drawers/channel-mutate-drawer.tsx
+index b3aa0672983f04d4e4f85e8b148b39e4a5f30dd1..5a3c0a0224c41744e662c1fd7ba23e738e3c6c35 100644
+--- a/web/default/src/features/channels/components/drawers/channel-mutate-drawer.tsx
++++ b/web/default/src/features/channels/components/drawers/channel-mutate-drawer.tsx
+@@ -46,6 +46,7 @@ import {
+ import {
+   type ReactNode,
+   useEffect,
++  useLayoutEffect,
+   useState,
+   useMemo,
+   useCallback,
+@@ -614,7 +615,6 @@ export function ChannelMutateDrawer({
+   const canRevealChannelKey = currentUser?.role === ROLE.SUPER_ADMIN
+   const [fetchModelsDialogOpen, setFetchModelsDialogOpen] = useState(false)
+   const [channelKey, setChannelKey] = useState<string | null>(null)
+-  const [isChannelKeyLoading, setIsChannelKeyLoading] = useState(false)
+   const [isCodexCredentialRefreshing, setIsCodexCredentialRefreshing] =
+     useState(false)
+   const initialModelsRef = useRef<string[]>([])
+@@ -683,20 +683,19 @@ export function ChannelMutateDrawer({
+     methods: verificationMethods,
+     state: verificationState,
+     executeVerification,
+-    withVerification,
++    startVerification,
+     cancel: cancelVerification,
+     setCode: setVerificationCode,
+     switchMethod: switchVerificationMethod,
+-  } = useSecureVerification()
++  } = useSecureVerification<string>({
++    onSuccess: setChannelKey,
++    successMessage: t('Channel key unlocked'),
++  })
+ 
+-  useEffect(() => {
+-    if (!open) {
+-      setChannelKey(null)
+-      setIsChannelKeyLoading(false)
+-    } else if (channelId) {
+-      setChannelKey(null)
+-    }
+-  }, [open, channelId])
++  useLayoutEffect(() => {
++    setChannelKey(null)
++    cancelVerification()
++  }, [open, channelId, cancelVerification])
+ 
+   // Check if this is a multi-key channel
+   const isMultiKeyChannel =
+@@ -1338,43 +1337,17 @@ export function ChannelMutateDrawer({
+     }
+   }
+ 
+-  const fetchChannelKey = useCallback(async () => {
+-    if (!channelId) {
+-      throw new Error('Channel is not selected')
+-    }
+-
+-    setIsChannelKeyLoading(true)
+-    try {
+-      const res = await getChannelKey(channelId)
+-      if (!res.success) {
+-        throw new Error(res.message || t('Failed to fetch channel key'))
+-      }
+-
+-      const keyValue = res.data?.key ?? ''
+-      setChannelKey(keyValue)
+-      toast.success(t('Channel key unlocked'))
+-      return res
+-    } finally {
+-      setIsChannelKeyLoading(false)
+-    }
+-  }, [channelId, t])
+-
+   const handleRevealKey = useCallback(async () => {
+     if (!channelId) return
+-
+-    try {
+-      await withVerification(fetchChannelKey, {
+-        preferredMethod: 'passkey',
+-        title: 'Verify to view channel key',
+-        description:
+-          'Use Passkey or 2FA to confirm your identity before revealing this channel key.',
+-      })
+-    } catch (error) {
+-      if (error instanceof Error) {
+-        toast.error(error.message)
++    setChannelKey(null)
++    await startVerification(
++      { channelId, run: getChannelKey },
++      {
++        title: t('Current key'),
++        description: t('Verification required to reveal the saved key.'),
+       }
+-    }
+-  }, [channelId, withVerification, fetchChannelKey])
++    )
++  }, [channelId, startVerification, t])
+ 
+   const handleRefreshCodexCredential = useCallback(async () => {
+     if (!channelId) return
+@@ -3003,12 +2976,10 @@ export function ChannelMutateDrawer({
+                                                 size='sm'
+                                                 onClick={handleRevealKey}
+                                                 disabled={
+-                                                  isChannelKeyLoading ||
+                                                   verificationState.loading
+                                                 }
+                                               >
+-                                                {isChannelKeyLoading ||
+-                                                verificationState.loading ? (
++                                                {verificationState.loading ? (
+                                                   <Loader2 className='mr-2 h-4 w-4 animate-spin' />
+                                                 ) : (
+                                                   <Eye className='mr-2 h-4 w-4' />
+@@ -4701,7 +4672,11 @@ export function ChannelMutateDrawer({
+         methods={verificationMethods}
+         state={verificationState}
+         onVerify={async (method, code) => {
+-          await executeVerification(method, code)
++          try {
++            await executeVerification(method, code)
++          } catch {
++            // The verification hook reports failures in the active dialog.
++          }
+         }}
+         onCancel={cancelVerification}
+         onCodeChange={setVerificationCode}
+diff --git a/web/default/src/features/usage-logs/lib/format.ts b/web/default/src/features/usage-logs/lib/format.ts
+index cd2162d2794d0ddf327790dbdede64b32d4cfc58..345976506703dd70c6114f5574cf1547e17b900e 100644
+--- a/web/default/src/features/usage-logs/lib/format.ts
++++ b/web/default/src/features/usage-logs/lib/format.ts
+@@ -346,6 +346,7 @@ const AUDIT_TEMPLATES: Record<string, string> = {
+   'channel.delete_batch': 'Batch deleted {{count}} channels',
+   'channel.delete_disabled': 'Deleted all disabled channels ({{count}})',
+   'channel.key_view': 'Viewed channel key {{name}} (ID: {{id}})',
++  'channel.key_verification': 'Verified channel key read (ID: {{id}}) using {{method}}',
+   'channel.tag_disable': 'Disabled channels with tag {{tag}}',
+   'channel.tag_enable': 'Enabled channels with tag {{tag}}',
+   'channel.tag_edit': 'Edited channels with tag {{tag}}',
+diff --git a/web/default/src/i18n/locales/en.json b/web/default/src/i18n/locales/en.json
+index 5fa5ad56b3a01a52f6e5481306e7974ca98ed512..1d2b0026b51474ce7e6a09983fc3b3a8584d31a6 100644
+--- a/web/default/src/i18n/locales/en.json
++++ b/web/default/src/i18n/locales/en.json
+@@ -5033,6 +5033,7 @@
+     "View the complete prompt and its English translation": "View the complete prompt and its English translation",
+     "View the generated image": "View the generated image",
+     "View your topup transaction records and payment history": "View your topup transaction records and payment history",
++    "Verified channel key read (ID: {{id}}) using {{method}}": "Verified channel key read (ID: {{id}}) using {{method}}",
+     "Viewed channel key {{name}} (ID: {{id}})": "Viewed channel key {{name}} (ID: {{id}})",
+     "Violation Code": "Violation Code",
+     "Violation deduction amount": "Violation deduction amount",
+diff --git a/web/default/src/i18n/locales/fr.json b/web/default/src/i18n/locales/fr.json
+index f2403d3cd6a88fb9efc61bd44b24ac6a035e5d39..6eb153730f7c7130f8825cc45a9a9ed383fe8fa4 100644
+--- a/web/default/src/i18n/locales/fr.json
++++ b/web/default/src/i18n/locales/fr.json
+@@ -5033,6 +5033,7 @@
+     "View the complete prompt and its English translation": "Voir l'invite complète et sa traduction anglaise",
+     "View the generated image": "Voir l'image générée",
+     "View your topup transaction records and payment history": "Afficher vos enregistrements de transactions de recharge et votre historique de paiement",
++    "Verified channel key read (ID: {{id}}) using {{method}}": "Accès à la clé du canal {{id}} vérifié via {{method}}",
+     "Viewed channel key {{name}} (ID: {{id}})": "Clé du canal {{name}} consultée (ID : {{id}})",
+     "Violation Code": "Code de violation",
+     "Violation deduction amount": "Montant de la déduction pour violation",
+diff --git a/web/default/src/i18n/locales/ja.json b/web/default/src/i18n/locales/ja.json
+index 10ebe0498de9ea4614ea4594ebb93f99babdc21a..fd5b5e8b090815b1c5f2e0ceea752d3a66e8d524 100644
+--- a/web/default/src/i18n/locales/ja.json
++++ b/web/default/src/i18n/locales/ja.json
+@@ -5033,6 +5033,7 @@
+     "View the complete prompt and its English translation": "プロンプト全文と英語訳を表示",
+     "View the generated image": "生成された画像を表示",
+     "View your topup transaction records and payment history": "チャージ取引記録と支払い履歴を表示",
++    "Verified channel key read (ID: {{id}}) using {{method}}": "チャネル {{id}} のキー表示を {{method}} で認証しました",
+     "Viewed channel key {{name}} (ID: {{id}})": "チャネルキー {{name}} を表示しました（ID: {{id}}）",
+     "Violation Code": "違反コード",
+     "Violation deduction amount": "違反控除金額",
+diff --git a/web/default/src/i18n/locales/ru.json b/web/default/src/i18n/locales/ru.json
+index 2f74596e711a11bc4defe1beea8591688ea7e647..93e4a827e95f25fc86aada4d75531c46d8166c08 100644
+--- a/web/default/src/i18n/locales/ru.json
++++ b/web/default/src/i18n/locales/ru.json
+@@ -5033,6 +5033,7 @@
+     "View the complete prompt and its English translation": "Просмотр полного промпта и его перевода на английский",
+     "View the generated image": "Просмотр сгенерированного изображения",
+     "View your topup transaction records and payment history": "Просмотреть записи о пополнении счета и историю платежей",
++    "Verified channel key read (ID: {{id}}) using {{method}}": "Доступ к ключу канала {{id}} подтверждён методом {{method}}",
+     "Viewed channel key {{name}} (ID: {{id}})": "Просмотрен ключ канала {{name}} (ID: {{id}})",
+     "Violation Code": "Код нарушения",
+     "Violation deduction amount": "Сумма вычета за нарушение",
+diff --git a/web/default/src/i18n/locales/vi.json b/web/default/src/i18n/locales/vi.json
+index c2552d9a34e83a07c1a6e7a70497fd8a62d75966..8d50bed9ba57fecd33bac9f3cbd67019d03e94ef 100644
+--- a/web/default/src/i18n/locales/vi.json
++++ b/web/default/src/i18n/locales/vi.json
+@@ -5033,6 +5033,7 @@
+     "View the complete prompt and its English translation": "Xem toàn bộ lời nhắc và bản dịch tiếng Anh",
+     "View the generated image": "Xem ảnh đã tạo",
+     "View your topup transaction records and payment history": "Xem lịch sử giao dịch nạp tiền và lịch sử thanh toán của bạn",
++    "Verified channel key read (ID: {{id}}) using {{method}}": "Đã xác minh quyền xem khóa kênh {{id}} bằng {{method}}",
+     "Viewed channel key {{name}} (ID: {{id}})": "Đã xem khóa kênh {{name}} (ID: {{id}})",
+     "Violation Code": "Mã vi phạm",
+     "Violation deduction amount": "Số tiền trừ vi phạm",
+diff --git a/web/default/src/i18n/locales/zh-TW.json b/web/default/src/i18n/locales/zh-TW.json
+index a866c78be0d64f33be450da7a5f57ab10ec1f8f5..2a3d45e9a00b366fbfd4baf5eef2e84d9c30725c 100644
+--- a/web/default/src/i18n/locales/zh-TW.json
++++ b/web/default/src/i18n/locales/zh-TW.json
+@@ -5033,6 +5033,7 @@
+     "View the complete prompt and its English translation": "查看完整提示詞及其英文翻譯",
+     "View the generated image": "查看生成的圖片",
+     "View your topup transaction records and payment history": "查看您的儲值交易記錄和付款歷史",
++    "Verified channel key read (ID: {{id}}) using {{method}}": "已通過 {{method}} 驗證，可查看渠道 {{id}} 的金鑰",
+     "Viewed channel key {{name}} (ID: {{id}})": "查看渠道金鑰 {{name}}（ID: {{id}}）",
+     "Violation Code": "違規代碼",
+     "Violation deduction amount": "違規扣費金額",
+diff --git a/web/default/src/i18n/locales/zh.json b/web/default/src/i18n/locales/zh.json
+index 16566a648b9629895f049ddb6480e283853f516a..6c43e5d46458a5305d800e186f1acc64545cfd0e 100644
+--- a/web/default/src/i18n/locales/zh.json
++++ b/web/default/src/i18n/locales/zh.json
+@@ -5033,6 +5033,7 @@
+     "View the complete prompt and its English translation": "查看完整提示词及其英文翻译",
+     "View the generated image": "查看生成的图片",
+     "View your topup transaction records and payment history": "查看您的充值交易记录和付款历史",
++    "Verified channel key read (ID: {{id}}) using {{method}}": "已通过 {{method}} 验证，可查看渠道 {{id}} 的密钥",
+     "Viewed channel key {{name}} (ID: {{id}})": "查看渠道密钥 {{name}}（ID: {{id}}）",
+     "Violation Code": "违规代码",
+     "Violation deduction amount": "违规扣费金额",

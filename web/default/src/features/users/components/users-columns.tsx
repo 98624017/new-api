@@ -1,3 +1,4 @@
+import { Link } from '@tanstack/react-router'
 /*
 Copyright (C) 2023-2026 QuantumNous
 
@@ -32,7 +33,9 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { formatQuota, formatTimestamp } from '@/lib/format'
+import { ROLE } from '@/lib/roles'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   USER_STATUS,
@@ -51,6 +54,7 @@ function getQuotaProgressColor(percentage: number): string {
 
 export function useUsersColumns(): ColumnDef<User>[] {
   const { t } = useTranslation()
+  const isRoot = useAuthStore((s) => s.auth.user?.role === ROLE.SUPER_ADMIN)
   return [
     {
       id: 'select',
@@ -380,7 +384,20 @@ export function useUsersColumns(): ColumnDef<User>[] {
     {
       id: 'actions',
       header: () => t('Actions'),
-      cell: ({ row }) => <DataTableRowActions row={row} />,
+      cell: ({ row }) => {
+        const parentID = row.original.parent_id
+        if (!parentID) return <DataTableRowActions row={row} />
+        if (!isRoot) return t('Managed billing user')
+        return (
+          <Link
+            to='/parent-accounts'
+            search={{ id: parentID }}
+            className='text-primary underline'
+          >
+            {t('Managed billing user')} #{parentID}
+          </Link>
+        )
+      },
       meta: { pinned: 'right' as const },
     },
   ]

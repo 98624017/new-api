@@ -121,6 +121,18 @@ func authHelper(c *gin.Context, minRole int) {
 		c.Abort()
 		return
 	}
+	if !useAccessToken {
+		if err := model.CheckNativeUser(model.DB, apiUserId); err != nil {
+			code, message := http.StatusServiceUnavailable, common.TranslateMessage(c, i18n.MsgDatabaseError)
+			if errors.Is(err, model.ErrParentManagedUser) {
+				code, message = http.StatusForbidden, common.TranslateMessage(c, i18n.MsgAuthInsufficientPrivilege)
+			} else if errors.Is(err, gorm.ErrRecordNotFound) {
+				code, message = http.StatusUnauthorized, common.TranslateMessage(c, i18n.MsgAuthNotLoggedIn)
+			}
+			c.AbortWithStatusJSON(code, gin.H{"success": false, "message": message})
+			return
+		}
+	}
 	if status.(int) == common.UserStatusDisabled {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
@@ -234,11 +246,17 @@ func TokenOrUserAuth() func(c *gin.Context) {
 	}
 }
 
-// TokenAuthReadOnly 宽松版本的令牌认证中间件，用于只读查询接口。
-// 只验证令牌 key 是否存在，不检查令牌状态、过期时间和额度。
-// 即使令牌已过期、已耗尽或已禁用，也允许访问。
-// 仍然检查用户是否被封禁。
+// TokenAuthReadOnly 允许额度耗尽的令牌查账或续充。受管令牌额外核对有效期及撤权。
 func TokenAuthReadOnly() func(c *gin.Context) {
+	return tokenAuthReadOnly(false)
+}
+
+// 兑换复用只读授权规则，凭据和用户都不从缓存回填未刷库的额度。
+func TokenRedeemAuth() func(c *gin.Context) {
+	return tokenAuthReadOnly(true)
+}
+
+func tokenAuthReadOnly(redeeming bool) func(c *gin.Context) {
 	return func(c *gin.Context) {
 		key := c.Request.Header.Get("Authorization")
 		if key == "" {
@@ -256,7 +274,13 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 		parts := strings.Split(key, "-")
 		key = parts[0]
 
-		token, err := model.GetTokenByKey(key, false)
+		var token *model.Token
+		var err error
+		if redeeming {
+			token, err = model.GetTokenByKeyUncached(key)
+		} else {
+			token, err = model.GetTokenByKey(key, false)
+		}
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				c.JSON(http.StatusUnauthorized, gin.H{
@@ -274,9 +298,23 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 			return
 		}
 
-		// TokenAuthReadOnly must keep allowing other token states to query read-only
-		// data, such as token usage logs; only explicitly disabled tokens are denied.
-		if token.Status == common.TokenStatusDisabled {
+		err = model.CheckManagedToken(token)
+		if errors.Is(err, model.ErrManagedKeyExpired) && len(parts) == 1 {
+			c.Header("Cache-Control", "private, no-store")
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"success": false, "code": model.ManagedKeyExpiredCode, "message": err.Error(),
+			})
+			return
+		}
+		if err != nil && !model.IsParentGrantDenied(err) {
+			common.SysLog("TokenAuthReadOnly CheckManagedToken database error: " + err.Error())
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"success": false,
+				"message": common.TranslateMessage(c, i18n.MsgDatabaseError),
+			})
+			return
+		}
+		if token.Status == common.TokenStatusDisabled || err != nil {
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"success": false,
 				"message": common.TranslateMessage(c, i18n.MsgTokenStatusUnavailable),
@@ -285,10 +323,29 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 			return
 		}
 
-		userCache, err := model.GetUserCache(token.UserId)
+		var userCache *model.UserBase
+		if redeeming {
+			var user *model.User
+			user, err = model.GetUserById(token.UserId, false)
+			if err == nil {
+				userCache = user.ToBaseUser()
+			}
+		} else {
+			userCache, err = model.GetUserCache(token.UserId)
+		}
 		if err != nil {
-			common.SysLog(fmt.Sprintf("TokenAuthReadOnly GetUserCache error for user %d: %v", token.UserId, err))
-			c.JSON(http.StatusInternalServerError, gin.H{
+			common.SysLog(fmt.Sprintf("TokenAuthReadOnly user query failed for user %d: %v", token.UserId, err))
+			status := http.StatusInternalServerError
+			if token.ParentID != 0 {
+				if model.IsParentGrantDenied(err) {
+					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+						"success": false, "message": common.TranslateMessage(c, i18n.MsgTokenInvalid),
+					})
+					return
+				}
+				status = http.StatusServiceUnavailable
+			}
+			c.JSON(status, gin.H{
 				"success": false,
 				"message": common.TranslateMessage(c, i18n.MsgDatabaseError),
 			})
@@ -307,6 +364,7 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 		c.Set("id", token.UserId)
 		c.Set("token_id", token.Id)
 		c.Set("token_key", token.Key)
+		common.SetContextKey(c, constant.ContextKeyManagedToken, token.ParentID != 0)
 		c.Next()
 	}
 }
@@ -367,7 +425,34 @@ func TokenAuth() func(c *gin.Context) {
 			parts = strings.Split(key, "-")
 			key = parts[0]
 		}
-		token, err := model.ValidateUserToken(key)
+		token, err := resolveRelayToken(c, key)
+		if errors.Is(err, model.ErrManagedKeyExpired) && len(parts) == 1 {
+			c.Header("Cache-Control", "private, no-store")
+			abortWithOpenAiMessage(c, http.StatusUnauthorized, err.Error(), model.ManagedKeyExpiredCode)
+			return
+		}
+		if errors.Is(err, model.ErrParentGrantExpired) {
+			c.Header("X-Banana-Result", "rejected")
+			abortWithOpenAiMessage(c, http.StatusConflict, err.Error())
+			return
+		}
+		if id := common.GetContextKeyString(c, constant.ContextKeyManagedGrantID); id != "" {
+			defer func() {
+				if err := model.ReleaseUnsentParentGrant(id); err != nil {
+					common.SysError(fmt.Sprintf("release unconsumed image authorization failed: %s: %v", id, err))
+				}
+			}()
+			if err == nil && token.RemainQuota <= 0 {
+				c.Header("X-Banana-Result", "rejected")
+				abortWithOpenAiMessage(c, http.StatusPaymentRequired, model.ErrParentShortfall.Error(), types.ErrorCodeInsufficientUserQuota)
+				return
+			}
+		}
+		storageFailureStatus := http.StatusInternalServerError
+		if token != nil && token.ParentID > 0 && billingReadRoute(c) {
+			storageFailureStatus = http.StatusServiceUnavailable
+			c.Header("Cache-Control", "no-store")
+		}
 		if token != nil {
 			id := c.GetInt("id")
 			if id == 0 {
@@ -377,7 +462,7 @@ func TokenAuth() func(c *gin.Context) {
 		if err != nil {
 			if errors.Is(err, model.ErrDatabase) {
 				common.SysLog("TokenAuth ValidateUserToken database error: " + err.Error())
-				abortWithOpenAiMessage(c, http.StatusInternalServerError,
+				abortWithOpenAiMessage(c, storageFailureStatus,
 					common.TranslateMessage(c, i18n.MsgDatabaseError))
 			} else {
 				abortWithOpenAiMessage(c, http.StatusUnauthorized,
@@ -405,7 +490,7 @@ func TokenAuth() func(c *gin.Context) {
 		userCache, err := model.GetUserCache(token.UserId)
 		if err != nil {
 			common.SysLog(fmt.Sprintf("TokenAuth GetUserCache error for user %d: %v", token.UserId, err))
-			abortWithOpenAiMessage(c, http.StatusInternalServerError,
+			abortWithOpenAiMessage(c, storageFailureStatus,
 				common.TranslateMessage(c, i18n.MsgDatabaseError))
 			return
 		}
@@ -451,6 +536,7 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 	c.Set("id", token.UserId)
 	c.Set("token_id", token.Id)
 	c.Set("token_key", token.Key)
+	common.SetContextKey(c, constant.ContextKeyManagedToken, token.ParentID != 0)
 	c.Set("token_name", token.Name)
 	c.Set("token_unlimited_quota", token.UnlimitedQuota)
 	if !token.UnlimitedQuota {

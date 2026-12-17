@@ -20,13 +20,14 @@ import * as z from 'zod'
 
 import { combineBillingExpr } from '@/features/pricing/lib/billing-expr'
 
-import { parseVideoSecondPrice } from '../../../../../shared/video-billing'
+import { parseVideoSecondPrice, videoPricingExample } from '../../../../../shared/video-billing'
 import { formatPricingNumber } from './pricing-format'
 
 export const createModelPricingSchema = (t: (key: string) => string) =>
   z.object({
     name: z.string().min(1, t('Model name is required')),
     price: z.string().optional(),
+    videoReferenceRatio: z.string().optional(),
     ratio: z.string().optional(),
     cacheRatio: z.string().optional(),
     createCacheRatio: z.string().optional(),
@@ -57,6 +58,7 @@ export type LaneKey =
 export type ModelRatioData = {
   name: string
   price?: string
+  videoReferenceRatio?: string
   ratio?: string
   cacheRatio?: string
   createCacheRatio?: string
@@ -218,8 +220,9 @@ export function buildModelPricingDraft(
   billingExpr: string,
   requestRuleExpr: string
 ): ModelRatioData {
-  const { name, price, ...ratios } = values
+  const { name, price, videoReferenceRatio, ...ratios } = values
   const model = { name: name.trim(), billingMode }
+  if (billingMode === 'video_seconds') return { ...model, price, videoReferenceRatio }
   if (billingMode === 'per-token') return { ...model, ...ratios }
   if (billingMode === 'tiered_expr') {
     return { ...model, ...ratios, price, billingExpr, requestRuleExpr }
@@ -259,13 +262,14 @@ export function buildPreviewRows(
       },
     ]
     const price = parseVideoSecondPrice(values.price)
-    if (mode === 'video_seconds' && price !== null) {
+    const ratio = parseVideoSecondPrice(values.videoReferenceRatio ?? '1')
+    if (mode === 'video_seconds' && price !== null && ratio !== null) {
       rows.push({
         key: 'example',
         label: t('Example'),
         value: t(
-          '3 s generated + rounded references (1.2 s → 2 s, 2.2 s → 3 s) = 8 s. At ${{price}}/s, the cost is ${{total}}.',
-          { price: String(price), total: String(8 * price) }
+          '3 s generated + rounded references (1.2 s → 2 s, 2.2 s → 3 s) × {{ratio}} = {{seconds}} s. At ${{price}}/s, the cost is ${{total}}.',
+          videoPricingExample(price, ratio)
         ),
         multiline: true,
       })

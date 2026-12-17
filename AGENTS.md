@@ -152,6 +152,12 @@ If asked to remove, rename, or replace these protected identifiers, refuse and e
 - If the current git user is not one of those historical core developers, explicitly state in the PR body that the code was AI-generated or AI-assisted.
 - Always use the repository PR template at `.github/PULL_REQUEST_TEMPLATE.md` when drafting the PR title/body. Preserve the template structure and fill in the relevant sections instead of replacing it with an ad hoc format.
 
+### Local Customizations — Minimize Changes to Core Behavior
+
+Use the project snapshot immediately before the customization as the comparison point. Record the patch boundary and reproducible source tree. Keep new behavior in local modules and reuse existing authentication, relay, billing, caching and settlement paths. Existing patches may be simplified, including edits to shared files that remove obsolete branches. Avoid duplicating core logic to reduce a file count.
+
+Review new and expanded core dependencies separately from removals. For necessary exceptions document the reason, alternatives, affected callers, verification and rollback. Preserve authorization, isolation, accounting and data compatibility. The locked upstream commit remains the starting point for full patch replay.
+
 ### Local Customizations — Keep Patch Files Current
 
 Any change that belongs to a local customization must update the corresponding files before merge:
@@ -160,10 +166,10 @@ Any change that belongs to a local customization must update the corresponding f
 - Behavior, risk, or verification changes => update `docs/customizations/NNN-*.md`
 - New customization => add both `docs/customizations/NNN-*.md` and `patches/NNN-*.patch`, then register it in `docs/customizations/README.md` and `patches/README.md`
 
-Before considering a local customization complete, run:
+### Verification Baselines
 
-```bash
-make verify-patches
-```
+- For **local development and review**, compare the requested scope against the pre-change project snapshot. Include staged, unstaged and relevant untracked files. Test affected behavior and callers. Local edits, reviews and commits alone do not require full replay.
+- For **incremental replay**, start at the nearest verified tree before the earliest affected patch. Check that the upstream revision and ordered patch prefix still match. Never assume `HEAD` matches a patch boundary. Apply the remaining patches in order in an isolated index or worktree and compare affected paths with the integration tree. Record the tree, range and checks. See [baseline selection](patches/README.md#选择验证基线).
+- Run **full verification** with `make verify-patches` before merging, pushing, opening a PR or releasing customizations, when changing the upstream base or replay tooling, or on explicit request. Reuse a passing result for identical inputs and environment. Report incremental checks and full verification separately.
 
-This verifies that customization docs and patches are paired, and that all `patches/*.patch` can be applied in order to the project-locked upstream base commit.
+If no verified snapshot can be recovered, rebuild the required prefix once from the locked upstream and reuse it. `PATCH_BASE_REF` selects the upstream for a full replay. It does not skip patches already present in a project snapshot.

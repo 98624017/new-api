@@ -22,6 +22,22 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
+	service.RegisterSystemTaskHandler(parentRecoveryHandler{})
+}
+
+type parentRecoveryHandler struct{}
+
+func (parentRecoveryHandler) Type() string            { return "parent_ledger_recovery" }
+func (parentRecoveryHandler) Enabled() bool           { return model.ParentRecoveryEnabled() }
+func (parentRecoveryHandler) Interval() time.Duration { return time.Minute }
+func (parentRecoveryHandler) NewPayload() any         { return nil }
+func (parentRecoveryHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	if err := model.RecoverParentLedger(ctx); err != nil {
+		common.SysError(fmt.Sprintf("parent ledger recovery %s: %v", task.TaskID, err))
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, nil, nil)
 }
 
 // channelTestHandler runs the scheduled "test all channels" job. Enablement and

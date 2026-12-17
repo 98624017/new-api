@@ -17,7 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
-import { API, showError } from '../helpers';
+import i18next from 'i18next';
+import { API } from '../helpers';
 import {
   prepareCredentialRequestOptions,
   buildAssertionResult,
@@ -26,7 +27,7 @@ import {
 
 /**
  * 通用安全验证服务
- * 验证状态完全由后端 Session 控制，前端不存储任何状态
+ * 渠道凭证仅在当前验证与取钥请求之间传递。
  */
 export class SecureVerificationService {
   /**
@@ -90,34 +91,40 @@ export class SecureVerificationService {
   /**
    * 执行2FA验证
    * @param {string} code - 验证码
-   * @returns {Promise<void>}
    */
-  static async verify2FA(code) {
+  static async verify2FA(code, channelId, signal) {
     if (!code?.trim()) {
       throw new Error('请输入验证码或备用码');
     }
 
-    // 调用通用验证 API，验证成功后后端会设置 session
-    const verifyResponse = await API.post('/api/verify', {
-      method: '2fa',
-      code: code.trim(),
-    });
+    const verifyResponse = await API.post(
+      '/api/verify',
+      { method: '2fa', code: code.trim(), channel_id: channelId },
+      { signal, skipErrorHandler: true },
+    );
 
     if (!verifyResponse.data?.success) {
       throw new Error(verifyResponse.data?.message || '验证失败');
     }
 
-    // 验证成功，session 已在后端设置
+    return verifyResponse.data.data?.proof;
   }
 
   /**
    * 执行Passkey验证
-   * @returns {Promise<void>}
    */
-  static async verifyPasskey() {
+  static async verifyPasskey(channelId, signal) {
     try {
-      // 开始Passkey验证
-      const beginResponse = await API.post('/api/user/passkey/verify/begin');
+      const config = {
+        params: { channel_id: channelId },
+        signal,
+        skipErrorHandler: true,
+      };
+      const beginResponse = await API.post(
+        '/api/user/passkey/verify/begin',
+        undefined,
+        config,
+      );
       if (!beginResponse.data?.success) {
         throw new Error(beginResponse.data?.message || '开始验证失败');
       }
@@ -128,7 +135,7 @@ export class SecureVerificationService {
       );
 
       // 执行WebAuthn验证
-      const credential = await navigator.credentials.get({ publicKey });
+      const credential = await navigator.credentials.get({ publicKey, signal });
       if (!credential) {
         throw new Error('Passkey 验证被取消');
       }
@@ -140,21 +147,22 @@ export class SecureVerificationService {
       const finishResponse = await API.post(
         '/api/user/passkey/verify/finish',
         assertionResult,
+        config,
       );
       if (!finishResponse.data?.success) {
         throw new Error(finishResponse.data?.message || '验证失败');
       }
 
-      // 调用通用验证 API 设置 session（Passkey 验证已完成）
-      const verifyResponse = await API.post('/api/verify', {
-        method: 'passkey',
-      });
+      if (channelId !== undefined) return finishResponse.data.data?.proof;
+      const verifyResponse = await API.post(
+        '/api/verify',
+        { method: 'passkey' },
+        { signal, skipErrorHandler: true },
+      );
 
       if (!verifyResponse.data?.success) {
         throw new Error(verifyResponse.data?.message || '验证失败');
       }
-
-      // 验证成功，session 已在后端设置
     } catch (error) {
       if (error.name === 'NotAllowedError') {
         throw new Error('Passkey 验证被取消或超时');
@@ -166,22 +174,40 @@ export class SecureVerificationService {
     }
   }
 
-  /**
-   * 通用验证方法，根据验证类型执行相应的验证流程
-   * @param {string} method - 验证方式: '2fa' | 'passkey'
-   * @param {string} code - 2FA验证码（当method为'2fa'时必需）
-   * @returns {Promise<void>}
-   */
-  static async verify(method, code = '') {
+  static async runVerifiedAction(action, method, code, signal) {
+    const channelId =
+      typeof action === 'function' ? undefined : action.channelId;
+    let proof;
     switch (method) {
       case '2fa':
-        return await this.verify2FA(code);
+        proof = await this.verify2FA(code, channelId, signal);
+        break;
       case 'passkey':
-        return await this.verifyPasskey();
+        proof = await this.verifyPasskey(channelId, signal);
+        break;
       default:
         throw new Error(`不支持的验证方式: ${method}`);
     }
+    signal.throwIfAborted();
+    if (typeof action === 'function') return action();
+    if (typeof proof !== 'string' || !proof.trim()) {
+      throw new Error(i18next.t('验证失败，请重试'));
+    }
+    return action.run(channelId, proof, signal);
   }
+}
+
+async function getChannelKey(channelId, proof, signal) {
+  if (!proof?.trim()) throw new Error(i18next.t('验证失败，请重试'));
+  const response = await API.post(`/api/channel/${channelId}/key`, undefined, {
+    headers: { 'X-Security-Proof': proof },
+    skipErrorHandler: true,
+    signal,
+  });
+  if (!response.data?.success || typeof response.data.data?.key !== 'string') {
+    throw new Error(response.data?.message || i18next.t('获取密钥失败'));
+  }
+  return response.data.data.key;
 }
 
 /**
@@ -192,11 +218,7 @@ export const createApiCalls = {
    * 创建查看渠道密钥的API调用
    * @param {number} channelId - 渠道ID
    */
-  viewChannelKey: (channelId) => async () => {
-    // 新系统中，验证已通过中间件处理，直接调用 API 即可
-    const response = await API.post(`/api/channel/${channelId}/key`, {});
-    return response.data;
-  },
+  viewChannelKey: (channelId) => ({ channelId, run: getChannelKey }),
 
   /**
    * 创建自定义API调用

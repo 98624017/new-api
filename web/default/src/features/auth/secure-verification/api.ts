@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { t } from 'i18next'
+
 import { api, get2FAStatus } from '@/lib/api'
 import {
   buildAssertionResult,
@@ -27,8 +29,13 @@ import {
   beginPasskeyVerification,
   finishPasskeyVerification,
   getPasskeyStatus,
-} from '../passkey'
-import type { VerificationMethod, VerificationMethods } from './types'
+} from '../passkey/api'
+import type { ApiResponse } from '../passkey/types'
+import type {
+  VerificationAction,
+  VerificationMethod,
+  VerificationMethods,
+} from './types'
 
 /**
  * Fetch available verification methods for the current user.
@@ -67,49 +74,63 @@ export async function checkVerificationMethods(): Promise<VerificationMethods> {
 /**
  * Execute a verification flow based on the method type.
  */
-export async function verify(
+export async function runVerifiedAction<T>(
+  action: VerificationAction<T>,
   method: VerificationMethod,
-  code?: string
-): Promise<void> {
-  switch (method) {
-    case '2fa':
-      return verifyTwoFA(code)
-    case 'passkey':
-      return verifyPasskey()
-    default:
-      throw new Error(`Unsupported verification method: ${method}`)
+  code: string | undefined,
+  signal: AbortSignal
+): Promise<T> {
+  const channelId = typeof action === 'function' ? undefined : action.channelId
+  const proof =
+    method === '2fa'
+      ? await verifyTwoFA(code, channelId, signal)
+      : await verifyPasskey(channelId, signal)
+  signal.throwIfAborted()
+  if (typeof action === 'function') return action()
+  if (typeof proof !== 'string' || !proof.trim()) {
+    throw new Error(t('Verification failed'))
   }
+  return action.run(action.channelId, proof, signal)
 }
 
 /**
  * Perform 2FA verification flow.
  */
-async function verifyTwoFA(code?: string | null): Promise<void> {
+async function verifyTwoFA(
+  code: string | undefined,
+  channelId: number | undefined,
+  signal: AbortSignal
+): Promise<unknown> {
   const trimmed = code?.trim()
   if (!trimmed) {
     throw new Error('Please enter the verification code or backup code')
   }
 
-  const res = await api.post('/api/verify', {
-    method: '2fa',
-    code: trimmed,
-  })
+  const res = await api.post<ApiResponse<{ proof?: unknown }>>(
+    '/api/verify',
+    { method: '2fa', code: trimmed, channel_id: channelId },
+    { signal, skipBusinessError: true, skipErrorHandler: true }
+  )
 
   if (!res.data?.success) {
     throw new Error(res.data?.message || 'Verification failed')
   }
+  return res.data.data?.proof
 }
 
 /**
  * Perform Passkey verification flow.
  */
-async function verifyPasskey(): Promise<void> {
+async function verifyPasskey(
+  channelId: number | undefined,
+  signal: AbortSignal
+): Promise<unknown> {
   if (typeof navigator === 'undefined' || !navigator.credentials) {
     throw new Error('Passkey verification is not supported in this environment')
   }
 
   try {
-    const beginResponse = await beginPasskeyVerification()
+    const beginResponse = await beginPasskeyVerification(channelId, signal)
     if (!beginResponse.success) {
       throw new Error(beginResponse.message || 'Failed to start verification')
     }
@@ -120,6 +141,7 @@ async function verifyPasskey(): Promise<void> {
 
     const credential = (await navigator.credentials.get({
       publicKey,
+      signal,
     })) as PublicKeyCredential | null
 
     if (!credential) {
@@ -131,14 +153,21 @@ async function verifyPasskey(): Promise<void> {
       throw new Error('Unable to build Passkey assertion')
     }
 
-    const finishResponse = await finishPasskeyVerification(assertion)
+    const finishResponse = await finishPasskeyVerification(
+      assertion,
+      channelId,
+      signal
+    )
     if (!finishResponse.success) {
       throw new Error(finishResponse.message || 'Passkey verification failed')
     }
+    if (channelId !== undefined) return finishResponse.data?.proof
 
-    const verifyResponse = await api.post('/api/verify', {
-      method: 'passkey',
-    })
+    const verifyResponse = await api.post(
+      '/api/verify',
+      { method: 'passkey' },
+      { signal, skipErrorHandler: true, skipBusinessError: true }
+    )
 
     if (!verifyResponse.data?.success) {
       throw new Error(

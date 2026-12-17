@@ -37,6 +37,7 @@ const routerMap = {
   redemption: '/console/redemption',
   topup: '/console/topup',
   user: '/console/user',
+  'parent-accounts': '/console/parent-accounts',
   subscription: '/console/subscription',
   log: '/console/log',
   midjourney: '/console/midjourney',
@@ -184,6 +185,13 @@ const SiderBar = ({ onNavigate = () => {} }) => {
         className: isAdmin() ? '' : 'tableHiddle',
       },
       {
+        text: t('Parent accounts'),
+        itemKey: 'parent-accounts',
+        iconKey: 'user',
+        to: '/parent-accounts',
+        className: isRoot() ? '' : 'tableHiddle',
+      },
+      {
         text: t('系统设置'),
         itemKey: 'setting',
         to: '/setting',
@@ -193,7 +201,10 @@ const SiderBar = ({ onNavigate = () => {} }) => {
 
     // 根据配置过滤项目
     const filteredItems = items.filter((item) => {
-      const configVisible = isModuleVisible('admin', item.itemKey);
+      const configVisible = isModuleVisible(
+        'admin',
+        item.itemKey === 'parent-accounts' ? 'user' : item.itemKey,
+      );
       return configVisible;
     });
 
@@ -332,7 +343,7 @@ const SiderBar = ({ onNavigate = () => {} }) => {
         }
         icon={
           <div className='sidebar-icon-container flex-shrink-0'>
-            {getLucideIcon(item.itemKey, isSelected)}
+            {getLucideIcon(item.iconKey ?? item.itemKey, isSelected)}
           </div>
         }
         className={item.className}

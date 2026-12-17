@@ -42,7 +42,7 @@
 - `.gitignore`
   - 保留本地生成物忽略规则，包含 `.tmp-newapi-verify`、Playwright CLI 与 gstack 目录、`meituapi/`、本地 API 参考文件和 Nginx 排障文档等验证/素材产物。
 - `AGENTS.md`
-  - 保留项目内 agent 工作约定。
+  - 保留[验证基线规则](../../AGENTS.md#verification-baselines)。日常核对使用改动前的项目快照，补丁增量验证复用未变化的前序补丁。完整重放仍从锁定上游开始。
 - `README.md` / `README.zh_CN.md`
   - 保留本地维护说明入口。
 - `makefile`
@@ -79,7 +79,7 @@
 
 ## 5. 测试方案
 
-最小验证命令：
+日常验证按[补丁基线选择](../../patches/README.md#选择验证基线)检查本次差异。只改维护规则时，核对文档链接、相关补丁应用结果和规则文件内容。修改重放工具或准备合并时，执行完整验证。
 
 ```bash
 node -e "JSON.parse(require('node:fs').readFileSync('paseo.json', 'utf8'))"

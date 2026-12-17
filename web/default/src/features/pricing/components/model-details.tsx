@@ -723,6 +723,12 @@ function PriceSection(props: {
             )}
           </span>
         </div>
+        {getModelBillingUnit(props.model) === 'second' && (
+          <div className='flex items-baseline justify-between text-sm'>
+            <span className='text-muted-foreground'>{t('Reference video multiplier')}</span>
+            <span className='font-mono tabular-nums'>× {props.model.video_reference_ratio ?? 1}</span>
+          </div>
+        )}
       </section>
     )
   }

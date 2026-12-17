@@ -46,6 +46,7 @@ import {
 import {
   type ReactNode,
   useEffect,
+  useLayoutEffect,
   useState,
   useMemo,
   useCallback,
@@ -614,7 +615,6 @@ export function ChannelMutateDrawer({
   const canRevealChannelKey = currentUser?.role === ROLE.SUPER_ADMIN
   const [fetchModelsDialogOpen, setFetchModelsDialogOpen] = useState(false)
   const [channelKey, setChannelKey] = useState<string | null>(null)
-  const [isChannelKeyLoading, setIsChannelKeyLoading] = useState(false)
   const [isCodexCredentialRefreshing, setIsCodexCredentialRefreshing] =
     useState(false)
   const initialModelsRef = useRef<string[]>([])
@@ -683,20 +683,19 @@ export function ChannelMutateDrawer({
     methods: verificationMethods,
     state: verificationState,
     executeVerification,
-    withVerification,
+    startVerification,
     cancel: cancelVerification,
     setCode: setVerificationCode,
     switchMethod: switchVerificationMethod,
-  } = useSecureVerification()
+  } = useSecureVerification<string>({
+    onSuccess: setChannelKey,
+    successMessage: t('Channel key unlocked'),
+  })
 
-  useEffect(() => {
-    if (!open) {
-      setChannelKey(null)
-      setIsChannelKeyLoading(false)
-    } else if (channelId) {
-      setChannelKey(null)
-    }
-  }, [open, channelId])
+  useLayoutEffect(() => {
+    setChannelKey(null)
+    cancelVerification()
+  }, [open, channelId, cancelVerification])
 
   // Check if this is a multi-key channel
   const isMultiKeyChannel =
@@ -1338,43 +1337,17 @@ export function ChannelMutateDrawer({
     }
   }
 
-  const fetchChannelKey = useCallback(async () => {
-    if (!channelId) {
-      throw new Error('Channel is not selected')
-    }
-
-    setIsChannelKeyLoading(true)
-    try {
-      const res = await getChannelKey(channelId)
-      if (!res.success) {
-        throw new Error(res.message || t('Failed to fetch channel key'))
-      }
-
-      const keyValue = res.data?.key ?? ''
-      setChannelKey(keyValue)
-      toast.success(t('Channel key unlocked'))
-      return res
-    } finally {
-      setIsChannelKeyLoading(false)
-    }
-  }, [channelId, t])
-
   const handleRevealKey = useCallback(async () => {
     if (!channelId) return
-
-    try {
-      await withVerification(fetchChannelKey, {
-        preferredMethod: 'passkey',
-        title: 'Verify to view channel key',
-        description:
-          'Use Passkey or 2FA to confirm your identity before revealing this channel key.',
-      })
-    } catch (error) {
-      if (error instanceof Error) {
-        toast.error(error.message)
+    setChannelKey(null)
+    await startVerification(
+      { channelId, run: getChannelKey },
+      {
+        title: t('Current key'),
+        description: t('Verification required to reveal the saved key.'),
       }
-    }
-  }, [channelId, withVerification, fetchChannelKey])
+    )
+  }, [channelId, startVerification, t])
 
   const handleRefreshCodexCredential = useCallback(async () => {
     if (!channelId) return
@@ -3003,12 +2976,10 @@ export function ChannelMutateDrawer({
                                                 size='sm'
                                                 onClick={handleRevealKey}
                                                 disabled={
-                                                  isChannelKeyLoading ||
                                                   verificationState.loading
                                                 }
                                               >
-                                                {isChannelKeyLoading ||
-                                                verificationState.loading ? (
+                                                {verificationState.loading ? (
                                                   <Loader2 className='mr-2 h-4 w-4 animate-spin' />
                                                 ) : (
                                                   <Eye className='mr-2 h-4 w-4' />
@@ -4701,7 +4672,11 @@ export function ChannelMutateDrawer({
         methods={verificationMethods}
         state={verificationState}
         onVerify={async (method, code) => {
-          await executeVerification(method, code)
+          try {
+            await executeVerification(method, code)
+          } catch {
+            // The verification hook reports failures in the active dialog.
+          }
         }}
         onCancel={cancelVerification}
         onCodeChange={setVerificationCode}

@@ -6,10 +6,13 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func withHeaderNavModules(t *testing.T, raw string) {
@@ -142,10 +145,26 @@ func TestHeaderNavModulePublicOrUserAuthRequiresLoginWhenDisabled(t *testing.T) 
 func TestHeaderNavModulePublicOrUserAuthAllowsLoggedInWhenDisabled(t *testing.T) {
 	raw := `{"pricing":{"enabled":false,"requireAuth":false}}`
 	withHeaderNavModules(t, raw)
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	old := model.DB
+	t.Cleanup(func() {
+		model.DB = old
+		require.NoError(t, sqlDB.Close())
+	})
+	model.DB = db
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	require.NoError(t, db.Create(&model.User{Id: 1, Username: "tester"}).Error)
 
 	recorder := performHeaderNavRequest(t, HeaderNavModulePublicOrUserAuth("pricing"), true)
 
 	require.Equal(t, http.StatusOK, recorder.Code)
+	require.NoError(t, db.Model(&model.User{}).Where("id = 1").Update("parent_id", 7).Error)
+	recorder = performHeaderNavRequest(t, HeaderNavModulePublicOrUserAuth("pricing"), true)
+	require.Equal(t, http.StatusForbidden, recorder.Code)
 }
 
 func TestHeaderNavModulePublicOrUserAuthRequiresLoginWhenRequireAuth(t *testing.T) {

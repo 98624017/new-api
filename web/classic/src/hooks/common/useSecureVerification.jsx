@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
-import { useState, useEffect, useCallback } from 'react';
+import {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useCallback,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import { SecureVerificationService } from '../../services/secureVerification';
 import { showError, showSuccess } from '../../helpers';
@@ -54,8 +60,9 @@ export const useSecureVerification = ({
     method: null, // '2fa' | 'passkey'
     loading: false,
     code: '',
-    apiCall: null,
   });
+  const pending = useRef(null);
+  useLayoutEffect(() => () => pending.current?.controller.abort(), []);
 
   // 检查可用的验证方式
   const checkVerificationMethods = useCallback(async () => {
@@ -72,24 +79,30 @@ export const useSecureVerification = ({
 
   // 重置状态
   const resetState = useCallback(() => {
+    pending.current?.controller.abort();
+    pending.current = null;
     setVerificationState({
       method: null,
       loading: false,
       code: '',
-      apiCall: null,
     });
     setIsModalVisible(false);
   }, []);
 
   // 开始验证流程
   const startVerification = useCallback(
-    async (apiCall, options = {}) => {
+    async (action, options = {}) => {
       const { preferredMethod, title, description } = options;
+      resetState();
+      const controller = new AbortController();
+      pending.current = { action, controller, executing: false };
 
       // 检查验证方式
       const methods = await checkVerificationMethods();
+      if (controller.signal.aborted) return false;
 
       if (!methods.has2FA && !methods.hasPasskey) {
+        resetState();
         const errorMessage = t('您需要先启用两步验证或 Passkey 才能执行此操作');
         showError(errorMessage);
         onError?.(new Error(errorMessage));
@@ -109,7 +122,6 @@ export const useSecureVerification = ({
       setVerificationState((prev) => ({
         ...prev,
         method: defaultMethod,
-        apiCall,
         title,
         description,
       }));
@@ -117,25 +129,31 @@ export const useSecureVerification = ({
 
       return true;
     },
-    [checkVerificationMethods, onError, t],
+    [checkVerificationMethods, onError, resetState, t],
   );
 
   // 执行验证
   const executeVerification = useCallback(
     async (method, code = '') => {
-      if (!verificationState.apiCall) {
+      const request = pending.current;
+      if (!request) {
         showError(t('验证配置错误'));
         return;
       }
+      if (request.executing) return;
 
+      request.executing = true;
+      const { signal } = request.controller;
       setVerificationState((prev) => ({ ...prev, loading: true }));
 
       try {
-        // 先调用验证 API，成功后后端会设置 session
-        await SecureVerificationService.verify(method, code);
-
-        // 验证成功，调用业务 API（此时中间件会通过）
-        const result = await verificationState.apiCall();
+        const result = await SecureVerificationService.runVerifiedAction(
+          request.action,
+          method,
+          code,
+          signal,
+        );
+        if (signal.aborted) return;
 
         // 显示成功消息
         if (successMessage) {
@@ -152,22 +170,22 @@ export const useSecureVerification = ({
 
         return result;
       } catch (error) {
-        showError(error.message || t('验证失败，请重试'));
+        if (signal.aborted) return;
+        showError(
+          error.response?.data?.message ||
+            error.message ||
+            t('验证失败，请重试'),
+        );
         onError?.(error);
         throw error;
       } finally {
-        setVerificationState((prev) => ({ ...prev, loading: false }));
+        if (!signal.aborted) {
+          request.executing = false;
+          setVerificationState((prev) => ({ ...prev, loading: false }));
+        }
       }
     },
-    [
-      verificationState.apiCall,
-      successMessage,
-      onSuccess,
-      onError,
-      autoReset,
-      resetState,
-      t,
-    ],
+    [successMessage, onSuccess, onError, autoReset, resetState, t],
   );
 
   // 设置验证码
@@ -177,6 +195,7 @@ export const useSecureVerification = ({
 
   // 切换验证方式
   const switchVerificationMethod = useCallback((method) => {
+    if (pending.current?.executing) return;
     setVerificationState((prev) => ({ ...prev, method, code: '' }));
   }, []);
 

@@ -38,9 +38,13 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
 	}
 	other := make(map[string]interface{})
 	other["is_task"] = true
+	if info.ManagedToken {
+		other["admin_info"] = map[string]interface{}{"http_request_id": info.RequestId}
+	}
 	if info.TaskRelayInfo != nil && info.VideoSeconds != nil {
 		other["video_seconds"] = info.VideoSeconds
-		logContent += fmt.Sprintf("，生成 %d 秒 + 参考 %d 秒 = 计费 %d 秒", info.VideoSeconds.Generation, info.VideoSeconds.Reference, info.VideoSeconds.Total())
+		video := info.VideoSeconds
+		logContent += fmt.Sprintf("，生成 %d 秒 + 参考 %d 秒 × %g = 计费 %g 秒", video.Generation, video.Reference, video.Ratio(), video.Total())
 	}
 	other["request_path"] = c.Request.URL.Path
 	other["model_price"] = info.PriceData.ModelPrice
@@ -57,14 +61,15 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
 	}
 	attachQuotaSaturation(c, info, other)
 	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
-		ChannelId: info.ChannelId,
-		ModelName: info.OriginModelName,
-		TokenName: tokenName,
-		Quota:     info.PriceData.Quota,
-		Content:   logContent,
-		TokenId:   info.TokenId,
-		Group:     info.UsingGroup,
-		Other:     other,
+		ManagedOrderID: info.ManagedOrderID(),
+		ChannelId:      info.ChannelId,
+		ModelName:      info.OriginModelName,
+		TokenName:      tokenName,
+		Quota:          info.PriceData.Quota,
+		Content:        logContent,
+		TokenId:        info.TokenId,
+		Group:          info.UsingGroup,
+		Other:          other,
 	})
 	model.UpdateUserUsedQuotaAndRequestCount(info.UserId, info.PriceData.Quota)
 	model.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota)
@@ -73,54 +78,6 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
 // ---------------------------------------------------------------------------
 // 异步任务计费辅助函数
 // ---------------------------------------------------------------------------
-
-// resolveTokenKey 通过 TokenId 运行时获取令牌 Key（用于 Redis 缓存操作）。
-// 如果令牌已被删除或查询失败，返回空字符串。
-func resolveTokenKey(ctx context.Context, tokenId int, taskID string) string {
-	token, err := model.GetTokenById(tokenId)
-	if err != nil {
-		logger.LogWarn(ctx, fmt.Sprintf("获取令牌 key 失败 (tokenId=%d, task=%s): %s", tokenId, taskID, err.Error()))
-		return ""
-	}
-	return token.Key
-}
-
-// taskIsSubscription 判断任务是否通过订阅计费。
-func taskIsSubscription(task *model.Task) bool {
-	return task.PrivateData.BillingSource == BillingSourceSubscription && task.PrivateData.SubscriptionId > 0
-}
-
-// taskAdjustFunding 调整任务的资金来源（钱包或订阅），delta > 0 表示扣费，delta < 0 表示退还。
-func taskAdjustFunding(task *model.Task, delta int) error {
-	if taskIsSubscription(task) {
-		return model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
-	}
-	if delta > 0 {
-		return model.DecreaseUserQuota(task.UserId, delta, false)
-	}
-	return model.IncreaseUserQuota(task.UserId, -delta, false)
-}
-
-// taskAdjustTokenQuota 调整任务的令牌额度，delta > 0 表示扣费，delta < 0 表示退还。
-// 需要通过 resolveTokenKey 运行时获取 key（不从 PrivateData 中读取）。
-func taskAdjustTokenQuota(ctx context.Context, task *model.Task, delta int) {
-	if task.PrivateData.TokenId <= 0 || delta == 0 {
-		return
-	}
-	tokenKey := resolveTokenKey(ctx, task.PrivateData.TokenId, task.TaskID)
-	if tokenKey == "" {
-		return
-	}
-	var err error
-	if delta > 0 {
-		err = model.DecreaseTokenQuota(task.PrivateData.TokenId, tokenKey, delta)
-	} else {
-		err = model.IncreaseTokenQuota(task.PrivateData.TokenId, tokenKey, -delta)
-	}
-	if err != nil {
-		logger.LogWarn(ctx, fmt.Sprintf("调整令牌额度失败 (delta=%d, task=%s): %s", delta, task.TaskID, err.Error()))
-	}
-}
 
 // taskBillingOther 从 task 的 BillingContext 构建日志 Other 字段。
 func taskBillingOther(task *model.Task) map[string]interface{} {
@@ -171,38 +128,49 @@ func taskModelName(task *model.Task) string {
 // 当异步任务失败时，将预扣的 quota 退还给用户（支持钱包和订阅）。
 // 若启用 TASK_REFUND_RESTORE_TOKEN_QUOTA，则同时恢复令牌额度。
 func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) {
+	if _, err := refundNativeTask(ctx, task, task.Status, reason); err != nil {
+		logger.LogError(ctx, fmt.Sprintf("task %s refund failed: %v", task.TaskID, err))
+	}
+}
+
+func refundNativeTask(ctx context.Context, task *model.Task, from model.TaskStatus, reason string) (bool, error) {
 	quota := task.Quota
 	if quota == 0 {
-		return
+		if task.Status == from {
+			return false, nil
+		}
+		return task.UpdateWithStatus(from)
 	}
-
-	// 1. 退还资金来源（钱包或订阅）
-	if err := taskAdjustFunding(task, -quota); err != nil {
-		logger.LogWarn(ctx, fmt.Sprintf("退还资金来源失败 task %s: %s", task.TaskID, err.Error()))
-		return
+	restore := common.TaskRefundRestoreTokenQuota
+	won, err := task.CommitSettlement(from, 0, restore)
+	if err != nil || !won {
+		return false, err
 	}
-
-	// 2. 按开关决定是否退还令牌额度
-	if common.TaskRefundRestoreTokenQuota {
-		taskAdjustTokenQuota(ctx, task, -quota)
-	}
-
-	// 3. 记录日志
 	other := taskBillingOther(task)
 	other["task_id"] = task.TaskID
 	other["reason"] = reason
-	other["restore_token_quota"] = common.TaskRefundRestoreTokenQuota
+	other["restore_token_quota"] = restore
+	other["token_quota_restored"] = task.PrivateData.Settlement.TokenAdjusted
 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
-		UserId:    task.UserId,
-		LogType:   model.LogTypeRefund,
-		Content:   "",
-		ChannelId: task.ChannelId,
-		ModelName: taskModelName(task),
-		Quota:     quota,
-		TokenId:   task.PrivateData.TokenId,
-		Group:     task.Group,
-		Other:     other,
+		ManagedOrderID: managedTaskOrderID(task),
+		UserId:         task.UserId,
+		LogType:        model.LogTypeRefund,
+		Content:        "",
+		ChannelId:      task.ChannelId,
+		ModelName:      taskModelName(task),
+		Quota:          quota,
+		TokenId:        task.PrivateData.TokenId,
+		Group:          task.Group,
+		Other:          other,
 	})
+	return true, nil
+}
+
+func managedTaskOrderID(task *model.Task) string {
+	if task.PrivateData.ManagedToken {
+		return task.TaskID
+	}
+	return ""
 }
 
 // RecalculateTaskQuota 通用的异步差额结算。
@@ -213,37 +181,33 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	if actualQuota <= 0 {
 		return
 	}
+	if _, err := settleNativeTask(ctx, task, task.Status, actualQuota, reason, clamps...); err != nil {
+		logger.LogError(ctx, fmt.Sprintf("task %s adjustment failed: %v", task.TaskID, err))
+	}
+}
+
+func settleNativeTask(ctx context.Context, task *model.Task, from model.TaskStatus, actualQuota int, reason string, clamps ...*common.QuotaClamp) (bool, error) {
 	preConsumedQuota := task.Quota
 	quotaDelta := actualQuota - preConsumedQuota
-
 	if quotaDelta == 0 {
-		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 预扣费准确（%s，%s）",
-			task.TaskID, logger.LogQuota(actualQuota), reason))
-		return
+		if from == task.Status {
+			return false, nil
+		}
+		// 视频已在提交时足额扣款，回执与成功状态只需同一次条件更新。
+		next := *task
+		if next.Status == model.TaskStatusSuccess && preConsumedQuota > 0 && next.PrivateData.Settlement == nil {
+			next.PrivateData.Settlement = &model.TaskSettlement{OriginalQuota: preConsumedQuota, FinalQuota: actualQuota}
+		}
+		won, err := next.UpdateWithStatus(from)
+		if won {
+			*task = next
+		}
+		return won, err
 	}
-
-	logger.LogInfo(ctx, fmt.Sprintf("任务 %s 差额结算：delta=%s（实际：%s，预扣：%s，%s）",
-		task.TaskID,
-		logger.LogQuota(quotaDelta),
-		logger.LogQuota(actualQuota),
-		logger.LogQuota(preConsumedQuota),
-		reason,
-	))
-
-	// 调整资金来源
-	if err := taskAdjustFunding(task, quotaDelta); err != nil {
-		logger.LogError(ctx, fmt.Sprintf("差额结算资金调整失败 task %s: %s", task.TaskID, err.Error()))
-		return
+	won, err := task.CommitSettlement(from, actualQuota, true)
+	if err != nil || !won {
+		return false, err
 	}
-
-	// 调整令牌额度
-	taskAdjustTokenQuota(ctx, task, quotaDelta)
-
-	task.Quota = actualQuota
-	if err := task.UpdateQuota(); err != nil {
-		logger.LogError(ctx, fmt.Sprintf("差额结算回写 quota 失败 task %s: %s", task.TaskID, err.Error()))
-	}
-
 	var logType int
 	var logQuota int
 	if quotaDelta > 0 {
@@ -263,25 +227,34 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		attachQuotaSaturationToOther(other, clamp)
 	}
 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
-		UserId:    task.UserId,
-		LogType:   logType,
-		Content:   reason,
-		ChannelId: task.ChannelId,
-		ModelName: taskModelName(task),
-		Quota:     logQuota,
-		TokenId:   task.PrivateData.TokenId,
-		Group:     task.Group,
-		Other:     other,
-		NodeName:  task.PrivateData.NodeName,
+		ManagedOrderID: managedTaskOrderID(task),
+		UserId:         task.UserId,
+		LogType:        logType,
+		Content:        reason,
+		ChannelId:      task.ChannelId,
+		ModelName:      taskModelName(task),
+		Quota:          logQuota,
+		TokenId:        task.PrivateData.TokenId,
+		Group:          task.Group,
+		Other:          other,
+		NodeName:       task.PrivateData.NodeName,
 	})
+	return true, nil
 }
 
 // RecalculateTaskQuotaByTokens 根据实际 token 消耗重新计费（异步差额结算）。
 // 当任务成功且返回了 totalTokens 时，根据模型倍率和分组倍率重新计算实际扣费额度，
 // 与预扣费的差额进行补扣或退还。支持钱包和订阅计费来源。
 func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTokens int) {
+	actualQuota, reason, clamp := taskQuotaByTokens(task, totalTokens)
+	if actualQuota > 0 || clamp != nil {
+		RecalculateTaskQuota(ctx, task, actualQuota, reason, clamp)
+	}
+}
+
+func taskQuotaByTokens(task *model.Task, totalTokens int) (int, string, *common.QuotaClamp) {
 	if totalTokens <= 0 {
-		return
+		return 0, "", nil
 	}
 
 	modelName := taskModelName(task)
@@ -290,7 +263,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 	modelRatio, hasRatioSetting, _ := ratio_setting.GetModelRatio(modelName)
 	// 只有配置了倍率(非固定价格)时才按 token 重新计费
 	if !hasRatioSetting || modelRatio <= 0 {
-		return
+		return 0, "", nil
 	}
 
 	// 获取用户和组的倍率信息
@@ -302,7 +275,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		}
 	}
 	if group == "" {
-		return
+		return 0, "", nil
 	}
 
 	groupRatio := ratio_setting.GetGroupRatio(group)
@@ -325,5 +298,5 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 	actualQuota, clamp := common.QuotaFromFloatChecked(float64(totalTokens) * modelRatio * finalGroupRatio * otherMultiplier)
 
 	reason := fmt.Sprintf("token重算：tokens=%d, modelRatio=%.2f, groupRatio=%.2f, otherMultiplier=%.4f", totalTokens, modelRatio, finalGroupRatio, otherMultiplier)
-	RecalculateTaskQuota(ctx, task, actualQuota, reason, clamp)
+	return actualQuota, reason, clamp
 }

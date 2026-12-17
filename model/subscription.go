@@ -703,6 +703,9 @@ func AdminBindSubscription(userId int, planId int, sourceNote string) (string, e
 		return "", err
 	}
 	err = DB.Transaction(func(tx *gorm.DB) error {
+		if err := CheckNativeUser(tx, userId); err != nil {
+			return err
+		}
 		_, err := CreateUserSubscriptionFromPlanTx(tx, userId, plan, "admin")
 		return err
 	})
@@ -1513,7 +1516,14 @@ func postConsumeUserSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, del
 	if err := lockForUpdate(tx).Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
 		return err
 	}
+	return sub.applyQuotaDeltaTx(tx, delta)
+}
+
+func (sub *UserSubscription) applyQuotaDeltaTx(tx *gorm.DB, delta int64) error {
 	newUsed := sub.AmountUsed + delta
+	if delta > 0 && newUsed < sub.AmountUsed {
+		return ErrTaskFundingQuota
+	}
 	if newUsed < 0 {
 		newUsed = 0
 	}
@@ -1521,5 +1531,5 @@ func postConsumeUserSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, del
 		return fmt.Errorf("subscription used exceeds total, used=%d total=%d: %w", newUsed, sub.AmountTotal, ErrTaskFundingQuota)
 	}
 	sub.AmountUsed = newUsed
-	return tx.Save(&sub).Error
+	return tx.Save(sub).Error
 }

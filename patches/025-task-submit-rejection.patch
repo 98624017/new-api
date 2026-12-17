@@ -1,0 +1,388 @@
+diff --git a/controller/relay.go b/controller/relay.go
+index f35a0b8f..a5682c5b 100644
+--- a/controller/relay.go
++++ b/controller/relay.go
+@@ -522,7 +522,7 @@ func RelayTask(c *gin.Context) {
+ 			channel = lockedCh
+ 			if retryParam.GetRetry() > 0 {
+ 				if setupErr := middleware.SetupContextForSelectedChannel(c, channel, relayInfo.OriginModelName); setupErr != nil {
+-					taskErr = service.TaskErrorWrapperLocal(setupErr.Err, "setup_locked_channel_failed", http.StatusInternalServerError)
++					logger.LogError(c, "setup_locked_channel_failed: "+setupErr.Error())
+ 					break
+ 				}
+ 			}
+@@ -531,7 +531,10 @@ func RelayTask(c *gin.Context) {
+ 			channel, channelErr = getChannel(c, relayInfo, retryParam)
+ 			if channelErr != nil {
+ 				logger.LogError(c, channelErr.Error())
+-				taskErr = service.TaskErrorWrapperLocal(channelErr.Err, "get_channel_failed", http.StatusInternalServerError)
++				// 重选渠道失败不能掩盖前一次提交结果：上游可能已受理任务。
++				if taskErr == nil {
++					taskErr = taskChannelSelectionError(channelErr)
++				}
+ 				break
+ 			}
+ 		}
+@@ -578,6 +581,18 @@ func RelayTask(c *gin.Context) {
+ 	recordSubmittedTask(c, relayInfo, result)
+ }
+ 
++func taskChannelSelectionError(channelErr *types.NewAPIError) *dto.TaskError {
++	code := string(channelErr.GetErrorCode())
++	if code == "" {
++		code = string(types.ErrorCodeGetChannelFailed)
++	}
++	statusCode := channelErr.StatusCode
++	if statusCode < http.StatusBadRequest || statusCode > 599 {
++		statusCode = http.StatusInternalServerError
++	}
++	return service.TaskErrorWrapperLocal(channelErr.Err, code, statusCode)
++}
++
+ func recordSubmittedTask(c *gin.Context, relayInfo *relaycommon.RelayInfo, result *relay.TaskSubmitResult) {
+ 	chargedQuota := result.Quota
+ 	if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
+diff --git a/controller/relay_task_error_test.go b/controller/relay_task_error_test.go
+new file mode 100644
+index 00000000..d56b5a5f
+--- /dev/null
++++ b/controller/relay_task_error_test.go
+@@ -0,0 +1,97 @@
++package controller
++
++import (
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	"github.com/QuantumNous/new-api/dto"
++	"github.com/QuantumNous/new-api/service"
++	"github.com/QuantumNous/new-api/setting"
++	"github.com/QuantumNous/new-api/setting/operation_setting"
++	"github.com/QuantumNous/new-api/setting/ratio_setting"
++	"github.com/QuantumNous/new-api/types"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestTaskChannelSelectionError(t *testing.T) {
++	for _, tt := range []struct {
++		name       string
++		code       types.ErrorCode
++		status     int
++		wantCode   string
++		wantStatus int
++	}{
++		{"structured error", types.ErrorCodeModelNotFound, http.StatusServiceUnavailable, "model_not_found", http.StatusServiceUnavailable},
++		{"empty code", "", http.StatusServiceUnavailable, "get_channel_failed", http.StatusServiceUnavailable},
++		{"non-error status", types.ErrorCodeChannelNoAvailableKey, 399, "channel:no_available_key", http.StatusInternalServerError},
++		{"out-of-range status", types.ErrorCodeChannelNoAvailableKey, 600, "channel:no_available_key", http.StatusInternalServerError},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			cause := errors.New("channel selection failed")
++			channelErr := types.NewErrorWithStatusCode(cause, tt.code, tt.status)
++
++			taskErr := taskChannelSelectionError(channelErr)
++			require.NotNil(t, taskErr)
++			assert.Equal(t, tt.wantCode, taskErr.Code)
++			assert.Equal(t, tt.wantStatus, taskErr.StatusCode)
++			assert.True(t, taskErr.LocalError)
++			assert.Equal(t, cause.Error(), taskErr.Message)
++		})
++	}
++}
++
++func TestRelayTaskPreservesUpstreamErrorWhenRetryHasNoChannel(t *testing.T) {
++	retries, errorLog := common.RetryTimes, constant.ErrorLogEnabled
++	autoGroups, prices := setting.AutoGroups2JsonString(), ratio_setting.ModelPrice2JSONString()
++	quota := operation_setting.GetQuotaSetting()
++	freePreConsume := quota.EnableFreeModelPreConsume
++	t.Cleanup(func() {
++		common.RetryTimes, constant.ErrorLogEnabled = retries, errorLog
++		quota.EnableFreeModelPreConsume = freePreConsume
++		require.NoError(t, setting.UpdateAutoGroupsByJsonString(autoGroups))
++		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
++	})
++	common.RetryTimes, constant.ErrorLogEnabled = 1, false
++	quota.EnableFreeModelPreConsume = false
++	require.NoError(t, setting.UpdateAutoGroupsByJsonString("[]"))
++	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"retry-video":0}`))
++
++	service.InitHttpClient()
++	const upstreamMessage = "bad gateway"
++	var submits atomic.Int32
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		assert.Equal(t, http.MethodPost, r.Method)
++		submits.Add(1)
++		w.WriteHeader(http.StatusBadGateway)
++		_, _ = io.WriteString(w, upstreamMessage)
++	}))
++	t.Cleanup(upstream.Close)
++
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"model":"retry-video","prompt":"make a video"}`))
++	c.Request.Header.Set("Content-Type", "application/json")
++	common.SetContextKey(c, constant.ContextKeyTokenGroup, "auto")
++	common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
++	common.SetContextKey(c, constant.ContextKeyOriginalModel, "retry-video")
++	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
++	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
++
++	RelayTask(c)
++
++	require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
++	var taskErr dto.TaskError
++	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &taskErr))
++	assert.Equal(t, "fail_to_fetch_task", taskErr.Code)
++	assert.Equal(t, upstreamMessage, taskErr.Message)
++	assert.EqualValues(t, 1, submits.Load())
++}
+diff --git a/relay/relay_task.go b/relay/relay_task.go
+index 0ad4337d..90a87937 100644
+--- a/relay/relay_task.go
++++ b/relay/relay_task.go
+@@ -2,10 +2,12 @@ package relay
+ 
+ import (
+ 	"bytes"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"regexp"
+ 	"strconv"
+ 	"strings"
+ 
+@@ -20,9 +22,20 @@ import (
+ 	"github.com/QuantumNous/new-api/relay/helper"
+ 	"github.com/QuantumNous/new-api/service"
+ 	"github.com/QuantumNous/new-api/setting/billing_setting"
++	"github.com/QuantumNous/new-api/types"
+ 	"github.com/gin-gonic/gin"
+ )
+ 
++const (
++	taskFetchFailureCode   = "fail_to_fetch_task"
++	taskPersistFailureCode = "persist_failed"
++)
++
++var (
++	taskUpstreamCodePattern  = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,160}$`)
++	taskUpstreamStatusPrefix = regexp.MustCompile(`^status_code=\d{3},\s*`)
++)
++
+ type TaskSubmitResult struct {
+ 	UpstreamTaskID string
+ 	TaskData       []byte
+@@ -239,7 +252,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
+ 	}
+ 	if resp != nil && resp.StatusCode != http.StatusOK {
+ 		responseBody, _ := io.ReadAll(resp.Body)
+-		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode)
++		code := extractTaskUpstreamErrorCode(responseBody)
++		if code == "" {
++			code = taskFetchFailureCode
++		}
++		return nil, service.TaskErrorWrapper(errors.New(string(responseBody)), code, resp.StatusCode)
+ 	}
+ 
+ 	// 10. 返回 OtherRatios 给下游（header 必须在 DoResponse 写 body 之前设置）
+@@ -275,6 +292,106 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
+ 	}, nil
+ }
+ 
++func extractTaskUpstreamErrorCode(body []byte) string {
++	const maxWrapperDepth = 2
++	var wrapperCode string
++	for depth := 0; depth <= maxWrapperDepth; depth++ {
++		var envelope map[string]json.RawMessage
++		if err := common.Unmarshal(bytes.TrimSpace(body), &envelope); err != nil {
++			break
++		}
++		code := taskUpstreamCode(envelope["code"])
++		if strings.EqualFold(code, taskPersistFailureCode) {
++			return taskPersistFailureCode
++		}
++		rawMessage := envelope["message"]
++		rejectionType := taskExplicitRejectionType(envelope["type"])
++		var detail map[string]json.RawMessage
++		if raw := envelope["error"]; raw != nil && common.Unmarshal(raw, &detail) == nil {
++			detailCode := taskUpstreamCode(detail["code"])
++			if strings.EqualFold(detailCode, taskPersistFailureCode) {
++				return taskPersistFailureCode
++			}
++			detailType := taskExplicitRejectionType(detail["type"])
++			if detailCode != "" {
++				code, rawMessage = detailCode, detail["message"]
++				rejectionType = detailType
++			} else if code == "" && detailType != "" {
++				rejectionType = detailType
++			}
++		}
++		switch strings.ToLower(code) {
++		case taskFetchFailureCode, string(types.ErrorCodeBadResponseStatusCode):
++			wrapperCode = code
++		default:
++			if rejectionType != "" && !isTaskExplicitRejectionCode(code) {
++				return rejectionType
++			}
++			if code == "" {
++				return wrapperCode
++			}
++			return code
++		}
++		var message string
++		if depth == maxWrapperDepth || common.Unmarshal(rawMessage, &message) != nil {
++			break
++		}
++		body = []byte(taskUpstreamStatusPrefix.ReplaceAllString(strings.TrimSpace(message), ""))
++	}
++	return wrapperCode
++}
++
++func taskExplicitRejectionType(raw json.RawMessage) string {
++	errorType := strings.ToLower(taskUpstreamCode(raw))
++	switch errorType {
++	case "authentication_error", "billing_hard_limit_reached", "content_policy_violation",
++		"insufficient_quota", "invalid_request_error", "not_found_error", "permission_error", "tokens_limit_reached":
++		return errorType
++	}
++	return ""
++}
++
++// TaskError 只传递一个 code。提交客户端能识别的具体拒绝码优先于通用 type。
++func isTaskExplicitRejectionCode(code string) bool {
++	switch strings.ToLower(code) {
++	case "400", "401", "402", "403", "422", "451",
++		"access_denied", "account_deactivated", "bad_request", "billing_hard_limit_reached",
++		"build_request_failed", "channel_disabled", "channel_not_found", "content_policy_violation",
++		"duration_out_of_range", "gen_relay_info_failed", "get_channel_failed", "group_not_found",
++		"insufficient_balance", "insufficient_quota", "insufficient_user_quota",
++		"invalid_api_key", "invalid_api_platform", "invalid_image", "invalid_image_url",
++		"invalid_model", "invalid_parameter", "invalid_prompt", "invalid_request_error", "invalid_token",
++		"invalid_video", "invalid_video_pricing", "invalid_video_url", "media_preparation_failed",
++		"model_disabled", "model_mapping_failed", "model_not_found", "model_price_error", "moderation_blocked",
++		"no_available_channel", "no_eligible_gateway", "permission_denied", "quota_exceeded",
++		"safety_blocked", "sensitive_words", "setup_locked_channel_failed", "token_quota_not_enough",
++		"unprocessable_entity", "unsupported_model", "upstream_catalog_failed", "user_quota_not_enough", "validation_error":
++		return true
++	}
++	return false
++}
++
++func taskUpstreamCode(raw json.RawMessage) string {
++	var code string
++	switch common.GetJsonType(raw) {
++	case "string":
++		code = common.JsonRawMessageToString(raw)
++	case "number":
++		// 直接保留整数字面量，避免大整数经 float64 舍入后变成另一个错误码。
++		trimmed := bytes.TrimSpace(raw)
++		if bytes.ContainsAny(trimmed, ".eE") {
++			return ""
++		}
++		code = string(trimmed)
++	default:
++		return ""
++	}
++	if !taskUpstreamCodePattern.MatchString(code) {
++		return ""
++	}
++	return code
++}
++
+ // recalcQuotaFromRatios 根据 adjustedRatios 重新计算 quota。
+ // 公式: baseQuota × ∏(ratio) — 其中 baseQuota 是不含 OtherRatios 的基础额度。
+ func recalcQuotaFromRatios(info *relaycommon.RelayInfo, ratios map[string]float64) (int, bool) {
+diff --git a/relay/relay_task_error_test.go b/relay/relay_task_error_test.go
+new file mode 100644
+index 00000000..56c0d211
+--- /dev/null
++++ b/relay/relay_task_error_test.go
+@@ -0,0 +1,77 @@
++package relay
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestExtractTaskUpstreamErrorCode(t *testing.T) {
++	wrap := func(code, message string) string {
++		t.Helper()
++		body, err := common.Marshal(map[string]string{"code": code, "message": message})
++		require.NoError(t, err)
++		return string(body)
++	}
++
++	direct := `{"error":{"code":"model_not_found","message":"..."}}`
++	persistConflict := `{"code":"persist_failed","error":{"code":"model_not_found"}}`
++	oneLayer := wrap("fail_to_fetch_task", direct)
++	twoLayers := wrap("fail_to_fetch_task", oneLayer)
++	openAIWrapper := `{"error":` + wrap("bad_response_status_code", "status_code=503, "+direct) +
++		`,"code":"fail_to_fetch_task","message":"{\"code\":\"access_denied\"}"}`
++	mixedWrappers := wrap("fail_to_fetch_task", openAIWrapper)
++	maxCode := strings.Repeat("x", 160)
++
++	for _, tc := range []struct {
++		name string
++		body string
++		want string
++	}{
++		{"direct error object", " \n" + direct + "\t", "model_not_found"},
++		{"persistence failure wins over detail code", persistConflict, "persist_failed"},
++		{"wrapped persistence failure wins over detail code", wrap("fail_to_fetch_task", persistConflict), "persist_failed"},
++		{"detail persistence failure wins regardless of case", `{"code":"model_not_found","error":{"code":"Persist_Failed","type":"invalid_request_error"}}`, "persist_failed"},
++		{"wrapper rejection type cannot mask a persistence failure", `{"code":"FAIL_TO_FETCH_TASK","type":"invalid_request_error","message":"{\"code\":\"persist_failed\"}"}`, "persist_failed"},
++		{"explicit type with unknown code", `{"error":{"code":"invalid_value","type":"invalid_request_error","message":"bad"}}`, "invalid_request_error"},
++		{"explicit type with explicit code", `{"error":{"code":"model_not_found","type":"invalid_request_error","message":"bad"}}`, "model_not_found"},
++		{"explicit code keeps its original case", `{"error":{"code":"INVALID_PARAMETER","type":"invalid_request_error"}}`, "INVALID_PARAMETER"},
++		{"explicit type without code", `{"error":{"type":"authentication_error"}}`, "authentication_error"},
++		{"top level explicit type", `{"code":"invalid_value","type":"permission_error"}`, "permission_error"},
++		{"unknown type leaves code intact", `{"error":{"code":"invalid_value","type":"upstream_error"}}`, "invalid_value"},
++		{"detail code does not borrow the outer type", `{"type":"invalid_request_error","error":{"code":"invalid_value"}}`, "invalid_value"},
++		{"one wrapper", oneLayer, "model_not_found"},
++		{"two wrappers", twoLayers, "model_not_found"},
++		{"three wrappers stop at second message", wrap("bad_response_status_code", twoLayers), "fail_to_fetch_task"},
++		{"status prefix", wrap("bad_response_status_code", `status_code=503, {"error":{"code":"no_available_channel"}}`), "no_available_channel"},
++		{"OpenAI wrapper uses error.message", openAIWrapper, "model_not_found"},
++		{"mixed wrappers", mixedWrappers, "model_not_found"},
++		{"mixed wrappers share depth limit", wrap("fail_to_fetch_task", mixedWrappers), "bad_response_status_code"},
++		{"echoed prompt", `{"error":{"code":"internal_error","message":"Echo: {\"error\":{\"code\":\"model_not_found\"}}"}}`, "internal_error"},
++		{"non-wrapper with JSON message", wrap("internal_error", direct), "internal_error"},
++		{"wrapper with prose", wrap("bad_response_status_code", "Echo: "+direct), "bad_response_status_code"},
++		{"wrapper with trailing text", wrap("fail_to_fetch_task", direct+" trailing text"), "fail_to_fetch_task"},
++		{"top level code", `{"code":"Task.v1:bad-input_5"}`, "Task.v1:bad-input_5"},
++		{"integer code", `{"code":503}`, "503"},
++		{"pretty-printed integer retains full precision", `{
++			"error": {
++				"code": 9007199254740993
++			}
++		}`, "9007199254740993"},
++		{"fractional code", `{"code":5.5}`, ""},
++		{"invalid character", `{"code":"access denied"}`, ""},
++		{"maximum length", wrap(maxCode, ""), maxCode},
++		{"over maximum length", wrap(maxCode+"x", ""), ""},
++		{"trailing JSON object", direct + `{}`, ""},
++		{"array", "[" + direct + "]", ""},
++		{"plain text", "error code: 502", ""},
++		{"HTML", "<html>Bad gateway</html>", ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			assert.Equal(t, tc.want, extractTaskUpstreamErrorCode([]byte(tc.body)))
++		})
++	}
++}

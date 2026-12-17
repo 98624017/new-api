@@ -7,7 +7,9 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -89,6 +91,10 @@ func GetTokenKey(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if token.ParentID != 0 {
+		common.ApiError(c, model.ErrParentAsset)
+		return
+	}
 	common.ApiSuccess(c, gin.H{
 		"key": token.GetFullKey(),
 	})
@@ -135,8 +141,27 @@ func GetTokenUsage(c *gin.Context) {
 	}
 	tokenKey := parts[1]
 
-	token, err := model.GetTokenByKey(strings.TrimPrefix(tokenKey, "sk-"), false)
-	if err != nil {
+	managed := common.GetContextKeyBool(c, constant.ContextKeyManagedToken)
+	token, err := model.GetTokenByKey(strings.TrimPrefix(tokenKey, "sk-"), managed)
+	if managed || (err == nil && token.ParentID != 0) {
+		c.Header("Cache-Control", "no-store")
+		if err == nil {
+			if token.ParentID == 0 || token.Id != c.GetInt("token_id") {
+				err = model.ErrParentAsset
+			} else {
+				err = model.CheckManagedToken(token)
+			}
+		}
+		if model.IsParentGrantDenied(err) {
+			c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgTokenInvalid)})
+			return
+		}
+		if err != nil {
+			logger.LogError(c, "managed token usage query failed: "+err.Error())
+			c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgDatabaseError)})
+			return
+		}
+	} else if err != nil {
 		common.SysError("failed to get token by key: " + err.Error())
 		common.ApiErrorI18n(c, i18n.MsgTokenGetInfoFailed)
 		return
@@ -147,20 +172,32 @@ func GetTokenUsage(c *gin.Context) {
 		expiredAt = 0
 	}
 
+	var totalGranted any
+	if token.RemainQuota >= 0 && token.UsedQuota >= 0 {
+		totalGranted = uint64(token.RemainQuota) + uint64(token.UsedQuota)
+	} else {
+		totalGranted = token.RemainQuota + token.UsedQuota
+	}
+	data := gin.H{
+		"object":               "token_usage",
+		"name":                 token.Name,
+		"total_granted":        totalGranted,
+		"total_used":           token.UsedQuota,
+		"total_available":      token.RemainQuota,
+		"unlimited_quota":      token.UnlimitedQuota,
+		"model_limits":         token.GetModelLimitsMap(),
+		"model_limits_enabled": token.ModelLimitsEnabled,
+		"expires_at":           expiredAt,
+	}
+	if token.ParentID != 0 {
+		data["managed"] = true
+		data["remain_quota"] = strconv.Itoa(token.RemainQuota)
+		data["used_quota"] = strconv.Itoa(token.UsedQuota)
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code":    true,
 		"message": "ok",
-		"data": gin.H{
-			"object":               "token_usage",
-			"name":                 token.Name,
-			"total_granted":        token.RemainQuota + token.UsedQuota,
-			"total_used":           token.UsedQuota,
-			"total_available":      token.RemainQuota,
-			"unlimited_quota":      token.UnlimitedQuota,
-			"model_limits":         token.GetModelLimitsMap(),
-			"model_limits_enabled": token.ModelLimitsEnabled,
-			"expires_at":           expiredAt,
-		},
+		"data":    data,
 	})
 }
 

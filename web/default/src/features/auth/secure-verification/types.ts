@@ -32,8 +32,15 @@ export interface SecureVerificationState {
   description?: string
 }
 
-export interface UseSecureVerificationOptions {
-  onSuccess?: (result: unknown, method: VerificationMethod) => void
+export type VerificationAction<T> =
+  | (() => Promise<T>)
+  | {
+      channelId: number
+      run: (channelId: number, proof: string, signal: AbortSignal) => Promise<T>
+    }
+
+export interface UseSecureVerificationOptions<T = unknown> {
+  onSuccess?: (result: T, method: VerificationMethod) => void
   onError?: (error: unknown) => void
   successMessage?: string
   autoReset?: boolean

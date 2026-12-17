@@ -1,0 +1,292 @@
+.pa-admin {
+  --pa-bg: var(--background, #fff);
+  --pa-fg: var(--foreground, #18181b);
+  --pa-dim: var(--muted-foreground, #646468);
+  --pa-line: var(--border, #e4e4e7);
+  --pa-em: var(--primary, #18181b);
+  --pa-on-em: var(--primary-foreground, #fff);
+  --pa-alert: var(--destructive, #b42318);
+  width: 100%;
+  min-width: 0;
+  color: var(--pa-fg);
+  font-size: 14px;
+  line-height: 1.5;
+  padding: 0 0 32px;
+  overflow-wrap: anywhere;
+}
+.pa-admin.pa-classic {
+  --pa-bg: var(--semi-color-bg-0);
+  --pa-fg: var(--semi-color-text-0);
+  --pa-dim: var(--semi-color-text-2);
+  --pa-line: var(--semi-color-border);
+  --pa-em: var(--semi-color-primary);
+  --pa-on-em: var(--semi-color-bg-0);
+  --pa-alert: var(--semi-color-danger);
+  padding: 16px;
+}
+.pa-admin fieldset {
+  border: 0;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+.pa-admin nav,
+.pa-admin .pa-row,
+.pa-admin .pa-reveal {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 14px 0;
+}
+.pa-admin nav {
+  gap: 4px 14px;
+  border-bottom: 1px solid var(--pa-line);
+}
+.pa-admin .pa-row .pa-row {
+  margin: 0;
+}
+.pa-admin button,
+.pa-admin input:not([type='checkbox']),
+.pa-admin select {
+  box-sizing: border-box;
+  background: var(--pa-bg);
+  border: 1px solid var(--pa-line);
+  border-radius: 5px;
+  color: inherit;
+  padding: 6px 10px;
+  font-size: 14px;
+  min-height: 34px;
+  max-width: 100%;
+  font-family: inherit;
+}
+.pa-admin button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.pa-admin button svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.pa-admin :is(input, select, button):focus-visible {
+  outline: 2px solid var(--pa-em);
+  outline-offset: 2px;
+}
+.pa-admin button:hover {
+  background: color-mix(in srgb, var(--pa-em) 6%, var(--pa-bg));
+}
+.pa-admin button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.pa-admin .pa-primary {
+  color: var(--pa-on-em);
+  border-color: var(--pa-em);
+  background: var(--pa-em);
+}
+.pa-admin .pa-primary:hover {
+  background: var(--pa-em);
+  opacity: 0.9;
+}
+.pa-admin nav button,
+.pa-admin .pa-link {
+  background: none;
+  color: var(--pa-dim);
+  border: 0;
+  border-radius: 0;
+  padding: 8px 1px;
+}
+.pa-admin nav button {
+  border-bottom: 2px solid transparent;
+}
+.pa-admin nav [aria-pressed='true'] {
+  border-color: var(--pa-em);
+  color: var(--pa-fg);
+  font-weight: 600;
+}
+.pa-admin .pa-link {
+  color: var(--pa-em);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  padding: 0;
+}
+.pa-admin .pa-form,
+.pa-admin .pa-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(225px, 100%), 1fr));
+  align-items: end;
+  gap: 14px 18px;
+  border-top: 1px solid var(--pa-line);
+  padding-block: 20px;
+  margin: 0;
+}
+.pa-admin .pa-form {
+  max-width: 900px;
+}
+.pa-admin .pa-summary {
+  grid-template-columns: repeat(auto-fit, minmax(min(146px, 100%), 1fr));
+  font-variant-numeric: tabular-nums;
+}
+.pa-admin .pa-summary dt,
+.pa-admin .pa-muted {
+  color: var(--pa-dim);
+  font-size: 13px;
+}
+.pa-admin .pa-summary dd {
+  font-size: 18px;
+  font-weight: 600;
+  margin: 3px 0 0;
+}
+.pa-admin .pa-unit {
+  margin-inline-start: auto;
+}
+.pa-admin .pa-amount {
+  display: inline-grid;
+  max-width: 100%;
+  vertical-align: top;
+  font-variant-numeric: tabular-nums;
+  word-break: normal;
+}
+.pa-admin .pa-amount small {
+  color: var(--pa-dim);
+  font-size: 12px;
+  font-weight: 400;
+}
+.pa-admin[data-raw='false'] .pa-raw {
+  display: none;
+}
+.pa-admin .pa-transition {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pa-admin .pa-transition > span {
+  min-width: 0;
+}
+.pa-admin .pa-key .pa-summary {
+  grid-template-columns: repeat(auto-fit, minmax(min(255px, 100%), 1fr));
+  align-items: start;
+}
+.pa-admin .pa-key .pa-summary dd {
+  font-size: 16px;
+  word-break: keep-all;
+}
+.pa-admin .pa-key .pa-reveal {
+  width: 100%;
+}
+.pa-admin .pa-confirm {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  background: var(--pa-bg);
+  padding-block: 8px max(8px, env(safe-area-inset-bottom, 0px));
+}
+.pa-admin .pa-confirm button {
+  white-space: normal;
+  font-variant-numeric: tabular-nums;
+}
+.pa-admin .pa-order-number {
+  display: inline-flex;
+  max-inline-size: 100%;
+  align-items: center;
+  gap: 5px;
+}
+.pa-admin .pa-order-number button {
+  padding: 4px;
+  min-inline-size: 26px;
+  min-block-size: 26px;
+  border: none;
+}
+.pa-admin .pa-order-number small:empty {
+  position: absolute;
+}
+.pa-admin .pa-form input[aria-invalid='true'] {
+  border-color: var(--pa-alert);
+}
+.pa-admin label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.pa-admin .pa-check {
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+}
+.pa-admin input[type='checkbox'] {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--pa-em);
+  flex: none;
+}
+.pa-admin .pa-span {
+  grid-column: 1/-1;
+}
+.pa-admin .pa-row :is(input, select):not([type='checkbox']) {
+  min-width: 120px;
+  max-width: min(215px, 100%);
+  flex: 1;
+}
+.pa-admin .pa-table {
+  width: 100%;
+  max-width: 100%;
+  max-height: 65vh;
+  overflow: auto;
+  border-block: 1px solid var(--pa-line);
+}
+.pa-admin table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 13px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.pa-admin th,
+.pa-admin td {
+  padding: 10px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--pa-line);
+}
+.pa-admin th {
+  background: var(--pa-bg);
+  color: var(--pa-dim);
+  font-weight: 500;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.pa-admin tbody tr:hover {
+  background: color-mix(in srgb, var(--pa-em) 4%, var(--pa-bg));
+}
+.pa-admin [role='alert'],
+.pa-admin .pa-danger {
+  color: var(--pa-alert);
+}
+.pa-admin .pa-reveal {
+  border-left: 3px solid var(--pa-em);
+  padding: 10px;
+}
+.pa-admin .pa-reveal input {
+  font-family: monospace;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+@media (max-width: 640px) {
+  .pa-admin button,
+  .pa-admin select,
+  .pa-admin input:not([type='checkbox']) {
+    min-height: 42px;
+  }
+  .pa-admin .pa-form {
+    grid-template-columns: 1fr;
+  }
+  .pa-admin nav {
+    gap: 4px 12px;
+  }
+}

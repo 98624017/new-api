@@ -22,6 +22,7 @@ const UserNameMaxLength = 20
 // Otherwise, the sensitive information will be saved on local storage in plain text!
 type User struct {
 	Id               int                        `json:"id"`
+	ParentID         int                        `json:"parent_id,omitempty" gorm:"index;default:0"`
 	Username         string                     `json:"username" gorm:"unique;index" validate:"max=20"`
 	Password         string                     `json:"password" gorm:"not null;" validate:"min=8,max=20"`
 	OriginalPassword string                     `json:"original_password" gorm:"-:all"` // this field is only for Password change verification, don't save it to database!
@@ -36,9 +37,9 @@ type User struct {
 	TelegramId       string                     `json:"telegram_id" gorm:"column:telegram_id;index"`
 	VerificationCode string                     `json:"verification_code" gorm:"-:all"`                         // this field is only for Email verification, don't save it to database!
 	AccessToken      *string                    `json:"-" gorm:"type:char(32);column:access_token;uniqueIndex"` // this token is for system management
-	Quota            int                        `json:"quota" gorm:"type:int;default:0"`
-	UsedQuota        int                        `json:"used_quota" gorm:"type:int;default:0;column:used_quota"` // used quota
-	RequestCount     int                        `json:"request_count" gorm:"type:int;default:0;"`               // request number
+	Quota            int                        `json:"quota" gorm:"type:bigint;default:0"`
+	UsedQuota        int                        `json:"used_quota" gorm:"type:bigint;default:0;column:used_quota"` // used quota
+	RequestCount     int                        `json:"request_count" gorm:"type:int;default:0;"`                  // request number
 	Group            string                     `json:"group" gorm:"type:varchar(64);default:'default'"`
 	AffCode          string                     `json:"aff_code" gorm:"type:varchar(32);column:aff_code;uniqueIndex"`
 	AffCount         int                        `json:"aff_count" gorm:"type:int;default:0;column:aff_count"`
@@ -58,6 +59,7 @@ type User struct {
 func (user *User) ToBaseUser() *UserBase {
 	cache := &UserBase{
 		Id:       user.Id,
+		ParentID: user.ParentID,
 		Group:    user.Group,
 		Quota:    user.Quota,
 		Status:   user.Status,
@@ -407,7 +409,7 @@ func GetUserIdByAffCode(affCode string) (int, error) {
 		return 0, errors.New("affCode 为空！")
 	}
 	var user User
-	err := DB.Select("id").First(&user, "aff_code = ?", affCode).Error
+	err := DB.Select("id").First(&user, "aff_code = ? AND parent_id = 0", affCode).Error
 	return user.Id, err
 }
 
@@ -424,6 +426,9 @@ func HardDeleteUserById(id int) error {
 		return errors.New("id 为空！")
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := CheckNativeUser(tx, id); err != nil {
+			return err
+		}
 		if err := deleteUserOAuthBindingsByUserId(tx, id); err != nil {
 			return err
 		}
@@ -480,6 +485,7 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 }
 
 func (user *User) prepareForInsert(tx *gorm.DB) error {
+	user.ParentID = 0
 	user.Email = NormalizeEmail(user.Email)
 	if err := ensureEmailAvailableWithTx(tx, user.Email, 0); err != nil {
 		return err
@@ -664,7 +670,10 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 	if err = tx.First(&current, user.Id).Error; err != nil {
 		return err
 	}
-	if err = tx.Model(&current).Omit("quota", "used_quota", "request_count").Updates(newUser).Error; err != nil {
+	if current.ParentID != 0 {
+		return ErrParentManagedUser
+	}
+	if err = tx.Model(&current).Omit("quota", "used_quota", "request_count", "parent_id").Updates(newUser).Error; err != nil {
 		return err
 	}
 	return tx.First(user, user.Id).Error
@@ -701,6 +710,9 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 	if err = tx.First(&current, user.Id).Error; err != nil {
 		return err
 	}
+	if current.ParentID != 0 {
+		return ErrParentManagedUser
+	}
 	if err = tx.Model(&current).Updates(updates).Error; err != nil {
 		return err
 	}
@@ -708,6 +720,9 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 }
 
 func (user *User) ClearBinding(bindingType string) error {
+	if user.ParentID != 0 {
+		return ErrParentManagedUser
+	}
 	if user.Id == 0 {
 		return errors.New("user id is empty")
 	}
@@ -742,6 +757,9 @@ func (user *User) Delete() error {
 	if user.Id == 0 {
 		return errors.New("id 为空！")
 	}
+	if err := CheckNativeUser(DB, user.Id); err != nil {
+		return err
+	}
 	if err := DB.Delete(user).Error; err != nil {
 		return err
 	}
@@ -755,6 +773,9 @@ func (user *User) HardDelete() error {
 		return errors.New("id 为空！")
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := CheckNativeUser(tx, user.Id); err != nil {
+			return err
+		}
 		if err := deleteUserOAuthBindingsByUserId(tx, user.Id); err != nil {
 			return err
 		}
@@ -780,7 +801,7 @@ func (user *User) ValidateAndFill() (err error) {
 		}
 		return fmt.Errorf("%w: %v", ErrDatabase, err)
 	}
-	if user.Password == "" {
+	if user.ParentID != 0 || user.Password == "" {
 		return ErrInvalidCredentials
 	}
 	okay := common.ValidatePasswordAndHash(password, user.Password)
@@ -875,6 +896,9 @@ func GetUniqueUserByEmail(email string) (*User, error) {
 	case 0:
 		return nil, ErrEmailNotFound
 	case 1:
+		if users[0].ParentID != 0 {
+			return nil, ErrEmailNotFound
+		}
 		return &users[0], nil
 	default:
 		return nil, ErrEmailAmbiguous
@@ -943,21 +967,14 @@ func ValidateAccessToken(token string) (*User, error) {
 		}
 		return nil, fmt.Errorf("%w: %v", ErrDatabase, err)
 	}
+	if user.ParentID != 0 {
+		return nil, nil
+	}
 	return user, nil
 }
 
 // GetUserQuota gets quota from Redis first, falls back to DB if needed
 func GetUserQuota(id int, fromDB bool) (quota int, err error) {
-	defer func() {
-		// Update Redis cache asynchronously on successful DB read
-		if shouldUpdateRedis(fromDB, err) {
-			gopool.Go(func() {
-				if err := updateUserQuotaCache(id, quota); err != nil {
-					common.SysLog("failed to update user quota cache: " + err.Error())
-				}
-			})
-		}
-	}()
 	if !fromDB && common.RedisEnabled {
 		quota, err := getUserQuotaCache(id)
 		if err == nil {
@@ -965,12 +982,20 @@ func GetUserQuota(id int, fromDB bool) (quota int, err error) {
 		}
 		// Don't return error - fall through to DB
 	}
-	fromDB = true
+	key := getUserCacheKey(id)
+	revision := common.RedisCreditRevision(key)
 	err = DB.Model(&User{}).Where("id = ?", id).Select("quota").Find(&quota).Error
 	if err != nil {
 		return 0, err
 	}
 
+	if common.RedisEnabled {
+		gopool.Go(func() {
+			if err := common.RedisHSetQuotaAtRevision(key, "Quota", quota, revision); err != nil {
+				common.SysLog("failed to update user quota cache: " + err.Error())
+			}
+		})
+	}
 	return quota, nil
 }
 
@@ -1054,16 +1079,21 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
+	if !db && common.BatchUpdateEnabled {
+		queueNativeQuota(BatchUpdateTypeUserQuota, id, "", quota)
+		return nil
+	}
+	if db {
+		if err := CheckNativeUser(DB, id); err != nil {
+			return err
+		}
+	}
 	gopool.Go(func() {
 		err := cacheIncrUserQuota(id, int64(quota))
 		if err != nil {
 			common.SysLog("failed to increase user quota: " + err.Error())
 		}
 	})
-	if !db && common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeUserQuota, id, quota)
-		return nil
-	}
 	return increaseUserQuota(id, quota)
 }
 
@@ -1079,16 +1109,21 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
+	if !db && common.BatchUpdateEnabled {
+		queueNativeQuota(BatchUpdateTypeUserQuota, id, "", -quota)
+		return nil
+	}
+	if db {
+		if err := CheckNativeUser(DB, id); err != nil {
+			return err
+		}
+	}
 	gopool.Go(func() {
 		err := cacheDecrUserQuota(id, int64(quota))
 		if err != nil {
 			common.SysLog("failed to decrease user quota: " + err.Error())
 		}
 	})
-	if !db && common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeUserQuota, id, -quota)
-		return nil
-	}
 	return decreaseUserQuota(id, quota)
 }
 

@@ -16,6 +16,49 @@ import (
 var RDB *redis.Client
 var RedisEnabled = true
 
+// 余额快照全量回填时换代。HINCRBY 是独立增量，不改变该标识。
+const RedisQuotaSnapshotField = "_quota_snapshot"
+
+// 独立于余额缓存，避免冷缓存兑换时生成只有标记、没有身份的散列。
+func RedisPendingCreditKey(key string) string {
+	return "pending-credit:" + key
+}
+
+// 异步回填可能晚于兑换完成。读库前记住最近一次入账，写缓存时原子复核。
+func RedisCreditRevision(key string) string {
+	if !RedisEnabled {
+		return ""
+	}
+	revision, err := RDB.HGet(context.Background(), RedisPendingCreditKey(key), "committed").Result()
+	if err != nil && err != redis.Nil {
+		SysError("quota cache revision unavailable: " + err.Error())
+		return "unavailable"
+	}
+	return revision
+}
+
+// 有入账在途时，数据库快照可能包含本次入账，也可能还没有。此时保留原余额，
+// 由提交者按增量更新。完整缓存仍可接收权限、状态等非余额变更。
+const redisQuotaRefillScript = `
+local committed = redis.call('HGET', KEYS[2], 'committed')
+local pending = redis.call('HLEN', KEYS[2]) > (committed and 1 or 0)
+if ARGV[6] ~= '*' and (pending or (committed or '') ~= ARGV[6]) then
+  return 0
+end
+if (pending or #ARGV == 6) and redis.call('HEXISTS', KEYS[1], 'Id') == 0 then
+  return 0
+end
+if not pending then
+  redis.call('HSET', KEYS[1], ARGV[1], ARGV[2], ARGV[3], ARGV[4])
+end
+if #ARGV > 6 then
+  redis.call('HSET', KEYS[1], unpack(ARGV, 7))
+end
+if not pending and tonumber(ARGV[5]) > 0 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[5])
+end
+return 1`
+
 func RedisKeyCacheSeconds() int {
 	return SyncFrequency
 }
@@ -105,6 +148,10 @@ func RedisDelKey(key string) error {
 }
 
 func RedisHSetObj(key string, obj interface{}, expiration time.Duration) error {
+	return RedisHSetObjAtRevision(key, obj, expiration, "*")
+}
+
+func RedisHSetObjAtRevision(key string, obj interface{}, expiration time.Duration, revision string) error {
 	if DebugEnabled {
 		SysLog(fmt.Sprintf("Redis HSET: key=%s, obj=%+v, expiration=%v", key, obj, expiration))
 	}
@@ -143,6 +190,16 @@ func RedisHSetObj(key string, obj interface{}, expiration time.Duration) error {
 		data[field.Name] = fmt.Sprintf("%v", value.Interface())
 	}
 
+	for _, field := range []string{"Quota", "RemainQuota"} {
+		if quota, ok := data[field]; ok {
+			delete(data, field)
+			args := []any{field, quota, RedisQuotaSnapshotField, GetUUID(), expiration.Milliseconds(), revision}
+			for name, value := range data {
+				args = append(args, name, value)
+			}
+			return RDB.Eval(ctx, redisQuotaRefillScript, []string{key, RedisPendingCreditKey(key)}, args...).Err()
+		}
+	}
 	txn := RDB.TxPipeline()
 	txn.HSet(ctx, key, data)
 
@@ -299,9 +356,17 @@ func RedisHIncrBy(key, field string, delta int64) error {
 	return nil
 }
 
+func RedisHSetQuotaAtRevision(key, field string, value interface{}, revision string) error {
+	return RDB.Eval(context.Background(), redisQuotaRefillScript, []string{key, RedisPendingCreditKey(key)},
+		field, value, RedisQuotaSnapshotField, GetUUID(), 0, revision).Err()
+}
+
 func RedisHSetField(key, field string, value interface{}) error {
 	if DebugEnabled {
 		SysLog(fmt.Sprintf("Redis HSET field: key=%s, field=%s, value=%v", key, field, value))
+	}
+	if field == "Quota" || field == "RemainQuota" {
+		return RedisHSetQuotaAtRevision(key, field, value, "*")
 	}
 	ttlCmd := RDB.TTL(context.Background(), key)
 	ttl, err := ttlCmd.Result()
@@ -317,7 +382,6 @@ func RedisHSetField(key, field string, value interface{}) error {
 		if err := hsetCmd.Err(); err != nil {
 			return err
 		}
-
 		txn.Expire(ctx, key, ttl)
 
 		_, err = txn.Exec(ctx)

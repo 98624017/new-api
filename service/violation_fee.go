@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -81,22 +82,19 @@ func shouldChargeViolationFee(err *types.NewAPIError) bool {
 	return HasCSAMViolationMarker(err)
 }
 
-func calcViolationFeeQuota(amount, groupRatio float64) int {
-	if amount <= 0 {
-		return 0
-	}
-	if groupRatio <= 0 {
-		return 0
+func calcViolationFeeQuota(amount, groupRatio float64) (int, *common.QuotaClamp) {
+	for _, factor := range []float64{amount, common.QuotaPerUnit, groupRatio} {
+		if factor <= 0 {
+			return 0, nil
+		}
+		if math.IsNaN(factor) || math.IsInf(factor, 1) {
+			return common.QuotaFromFloatChecked(factor)
+		}
 	}
 	quota := decimal.NewFromFloat(amount).
 		Mul(decimal.NewFromFloat(common.QuotaPerUnit)).
-		Mul(decimal.NewFromFloat(groupRatio)).
-		Round(0).
-		IntPart()
-	if quota <= 0 {
-		return 0
-	}
-	return int(quota)
+		Mul(decimal.NewFromFloat(groupRatio))
+	return common.QuotaFromDecimalChecked(quota)
 }
 
 // ChargeViolationFeeIfNeeded charges an additional fee after the normal flow finishes (including refund).
@@ -118,12 +116,42 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 	}
 
 	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
-	feeQuota := calcViolationFeeQuota(settings.ViolationDeductionAmount, groupRatio)
+	feeQuota, clamp := calcViolationFeeQuota(settings.ViolationDeductionAmount, groupRatio)
+	if clamp != nil {
+		other := map[string]any{"violation_fee": true}
+		if relayInfo.ManagedToken {
+			other["admin_info"] = map[string]any{"original_order_id": relayInfo.ManagedOrderID()}
+		}
+		relayInfo.QuotaClamp = clamp
+		attachQuotaSaturation(ctx, relayInfo, other)
+		model.RecordErrorLog(ctx, relayInfo.UserId, relayInfo.ChannelId, relayInfo.OriginModelName,
+			ctx.GetString("token_name"), "Violation fee skipped due to quota saturation",
+			relayInfo.TokenId, 0, relayInfo.IsStream, relayInfo.UsingGroup, other)
+		return false
+	}
 	if feeQuota <= 0 {
 		return false
 	}
 
-	if err := PostConsumeQuota(relayInfo, feeQuota, 0, true); err != nil {
+	var feeOrderID string
+	var err error
+	if relayInfo.ManagedToken {
+		original := relayInfo.ManagedOrderID()
+		if original == "" {
+			logger.LogError(ctx, "cannot charge violation fee without the original order")
+			return false
+		}
+		// 费用与原预扣独立，同一原单只收一次。摘要适配日志的 64 字符请求号。
+		feeOrderID = fmt.Sprintf("%x", common.Sha256Raw([]byte("violation_fee:"+original)))
+		var charged bool
+		charged, err = model.ChargeViolationFeeOnce(feeOrderID, relayInfo.UserId, relayInfo.TokenId, feeQuota)
+		if err == nil && !charged {
+			return false
+		}
+	} else {
+		err = PostConsumeQuota(relayInfo, feeQuota, 0, true)
+	}
+	if err != nil {
 		logger.LogError(ctx, fmt.Sprintf("failed to charge violation fee: %s", err.Error()))
 		return false
 	}
@@ -146,8 +174,15 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 		"upstream_error_code":  fmt.Sprintf("%v", oai.Code),
 		"violation_fee_marker": CSAMViolationMarker,
 	}
+	if feeOrderID != "" {
+		other["admin_info"] = map[string]any{
+			"http_request_id":   relayInfo.RequestId,
+			"original_order_id": relayInfo.ManagedOrderID(),
+		}
+	}
 
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
+		ManagedOrderID: feeOrderID,
 		ChannelId:      relayInfo.ChannelId,
 		ModelName:      relayInfo.OriginModelName,
 		TokenName:      tokenName,

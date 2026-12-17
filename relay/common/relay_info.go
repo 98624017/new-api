@@ -89,6 +89,8 @@ type TokenCountMeta struct {
 type RelayInfo struct {
 	TokenId           int
 	TokenKey          string
+	ManagedToken      bool
+	ManagedGrantID    string
 	TokenGroup        string
 	UserId            int
 	UsingGroup        string // 使用的分组，当auto跨分组重试时，会变动
@@ -481,6 +483,8 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 
 		TokenId:        common.GetContextKeyInt(c, constant.ContextKeyTokenId),
 		TokenKey:       common.GetContextKeyString(c, constant.ContextKeyTokenKey),
+		ManagedToken:   common.GetContextKeyBool(c, constant.ContextKeyManagedToken),
+		ManagedGrantID: common.GetContextKeyString(c, constant.ContextKeyManagedGrantID),
 		TokenUnlimited: common.GetContextKeyBool(c, constant.ContextKeyTokenUnlimited),
 		TokenGroup:     tokenGroup,
 
@@ -690,10 +694,20 @@ type ReferenceVideoProbe struct {
 type VideoSeconds struct {
 	Generation      int                   `json:"generation_seconds"`
 	Reference       int                   `json:"reference_seconds"`
+	ReferenceRatio  *float64              `json:"reference_ratio,omitempty"`
 	ReferenceProbes []ReferenceVideoProbe `json:"reference_probes,omitempty"`
 }
 
-func (s VideoSeconds) Total() int { return s.Generation + s.Reference }
+func (s VideoSeconds) Ratio() float64 {
+	if s.ReferenceRatio == nil {
+		return 1 // 旧任务未记录系数
+	}
+	return *s.ReferenceRatio
+}
+
+func (s VideoSeconds) Total() float64 {
+	return float64(s.Generation) + float64(s.Reference)*s.Ratio()
+}
 
 type TaskRelayInfo struct {
 	VideoSeconds *VideoSeconds

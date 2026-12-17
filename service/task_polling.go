@@ -20,7 +20,6 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 
 	"github.com/bytedance/gopkg/util/gopool"
-	"github.com/samber/lo"
 )
 
 // TaskPollingAdaptor 定义轮询所需的最小适配器接口，避免 service -> relay 的循环依赖
@@ -58,6 +57,7 @@ func sweepTimedOutTasks(ctx context.Context) {
 
 	for _, task := range tasks {
 		isLegacy := task.SubmitTime > 0 && task.SubmitTime < legacyTaskCutoff
+		alreadyRefunded := legacySunoRefund(task)
 
 		oldStatus := task.Status
 		task.Status = model.TaskStatusFailure
@@ -69,7 +69,13 @@ func sweepTimedOutTasks(ctx context.Context) {
 			task.FailReason = reason
 		}
 
-		won, err := task.UpdateWithStatus(oldStatus)
+		var won bool
+		var err error
+		if !isLegacy && !alreadyRefunded && task.Quota != 0 {
+			won, err = refundNativeTask(ctx, task, oldStatus, reason)
+		} else {
+			won, err = task.UpdateWithStatus(oldStatus)
+		}
 		if err != nil {
 			logger.LogError(ctx, fmt.Sprintf("sweepTimedOutTasks CAS update error for task %s: %v", task.TaskID, err))
 			continue
@@ -79,9 +85,6 @@ func sweepTimedOutTasks(ctx context.Context) {
 			continue
 		}
 		timedOutCount++
-		if !isLegacy && task.Quota != 0 {
-			RefundTaskQuota(ctx, task, reason)
-		}
 	}
 
 	if timedOutCount > 0 {
@@ -144,8 +147,10 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 				nullTaskIds = append(nullTaskIds, task.ID)
 				continue
 			}
-			taskM[upstreamID] = task
-			taskChannelM[task.ChannelId] = append(taskChannelM[task.ChannelId], upstreamID)
+			// 上游 ID 只在本渠道内唯一。用本地行 ID 分派，出站时才取上游 ID。
+			localID := fmt.Sprint(task.ID)
+			taskM[localID] = task
+			taskChannelM[task.ChannelId] = append(taskChannelM[task.ChannelId], localID)
 		}
 		if len(nullTaskIds) > 0 {
 			summary.NullTasksFailed += len(nullTaskIds)
@@ -195,7 +200,18 @@ func UpdateSunoTasks(ctx context.Context, taskChannelM map[int][]string, taskM m
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		err := updateSunoTasks(ctx, channelId, taskIds, taskM)
+		upstream := make(map[string]*model.Task, len(taskIds))
+		ids := make([]string, 0, len(taskIds))
+		for _, id := range taskIds {
+			task := taskM[id]
+			if task == nil || task.ChannelId != channelId {
+				continue
+			}
+			remoteID := task.GetUpstreamTaskID()
+			upstream[remoteID] = task
+			ids = append(ids, remoteID)
+		}
+		err := updateSunoTasks(ctx, channelId, ids, upstream)
 		if err != nil {
 			logger.LogError(ctx, fmt.Sprintf("渠道 #%d 更新异步任务失败: %s", channelId, err.Error()))
 		}
@@ -203,6 +219,7 @@ func UpdateSunoTasks(ctx context.Context, taskChannelM map[int][]string, taskM m
 	return nil
 }
 
+// 渠道查询故障不能代替上游终态。保留原任务，交给下轮轮询或超时处理。
 func updateSunoTasks(ctx context.Context, channelId int, taskIds []string, taskM map[string]*model.Task) error {
 	logger.LogInfo(ctx, fmt.Sprintf("渠道 #%d 未完成的任务有: %d", channelId, len(taskIds)))
 	if ctx.Err() != nil {
@@ -213,23 +230,7 @@ func updateSunoTasks(ctx context.Context, channelId int, taskIds []string, taskM
 	}
 	ch, err := model.CacheGetChannel(channelId)
 	if err != nil {
-		common.SysLog(fmt.Sprintf("CacheGetChannel: %v", err))
-		// Collect DB primary key IDs for bulk update (taskIds are upstream IDs, not task_id column values)
-		var failedIDs []int64
-		for _, upstreamID := range taskIds {
-			if t, ok := taskM[upstreamID]; ok {
-				failedIDs = append(failedIDs, t.ID)
-			}
-		}
-		err = model.TaskBulkUpdateByID(failedIDs, map[string]any{
-			"fail_reason": fmt.Sprintf("获取渠道信息失败，请联系管理员，渠道ID：%d", channelId),
-			"status":      "FAILURE",
-			"progress":    "100%",
-		})
-		if err != nil {
-			common.SysLog(fmt.Sprintf("UpdateSunoTask error: %v", err))
-		}
-		return err
+		return fmt.Errorf("polling channel %d unavailable: %w", channelId, err)
 	}
 	adaptor := GetTaskAdaptorFunc(constant.TaskPlatformSuno)
 	if adaptor == nil {
@@ -243,11 +244,11 @@ func updateSunoTasks(ctx context.Context, channelId int, taskIds []string, taskM
 		common.SysLog(fmt.Sprintf("Get Task Do req error: %v", err))
 		return err
 	}
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		logger.LogError(ctx, fmt.Sprintf("Get Task status code: %d", resp.StatusCode))
 		return fmt.Errorf("Get Task status code: %d", resp.StatusCode)
 	}
-	defer resp.Body.Close()
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		common.SysLog(fmt.Sprintf("Get Suno Task parse body error: %v", err))
@@ -264,78 +265,72 @@ func updateSunoTasks(ctx context.Context, channelId int, taskIds []string, taskM
 		return err
 	}
 
+	var batchErr error
 	for _, responseItem := range responseItems.Data {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		task := taskM[responseItem.TaskID]
-		if task == nil {
+		if task == nil || task.ChannelId != channelId {
 			logger.LogWarn(ctx, fmt.Sprintf("Suno task response ignored: unknown task_id=%s", responseItem.TaskID))
 			continue
 		}
-		if !taskNeedsUpdate(task, responseItem) {
+		if task.Status == model.TaskStatusFailure || task.Status == model.TaskStatusSuccess {
 			continue
 		}
 
-		task.Status = lo.If(model.TaskStatus(responseItem.Status) != "", model.TaskStatus(responseItem.Status)).Else(task.Status)
-		task.FailReason = lo.If(responseItem.FailReason != "", responseItem.FailReason).Else(task.FailReason)
-		task.SubmitTime = lo.If(responseItem.SubmitTime != 0, responseItem.SubmitTime).Else(task.SubmitTime)
-		task.StartTime = lo.If(responseItem.StartTime != 0, responseItem.StartTime).Else(task.StartTime)
-		task.FinishTime = lo.If(responseItem.FinishTime != 0, responseItem.FinishTime).Else(task.FinishTime)
-		if responseItem.FailReason != "" || task.Status == model.TaskStatusFailure {
-			logger.LogInfo(ctx, task.TaskID+" 构建失败，"+task.FailReason)
-			task.Progress = "100%"
-			RefundTaskQuota(ctx, task, task.FailReason)
-		}
-		if responseItem.Status == model.TaskStatusSuccess {
-			task.Progress = "100%"
-		}
-		task.Data = responseItem.Data
-
-		err = task.Update()
-		if err != nil {
-			common.SysLog("UpdateSunoTask task error: " + err.Error())
+		if err := applySunoResult(ctx, task, responseItem); err != nil {
+			batchErr = errors.Join(batchErr, fmt.Errorf("suno task %d: %w", task.ID, err))
 		}
 	}
+	return batchErr
+}
+
+func applySunoResult(ctx context.Context, current *model.Task, item dto.SunoDataResponse) error {
+	next := *current
+	if item.Status != "" {
+		next.Status = model.TaskStatus(item.Status)
+	}
+	if item.SubmitTime != 0 {
+		next.SubmitTime = item.SubmitTime
+	}
+	if item.StartTime != 0 {
+		next.StartTime = item.StartTime
+	}
+	if item.FinishTime != 0 {
+		next.FinishTime = item.FinishTime
+	}
+	next.Data = item.Data
+	if item.FailReason != "" && next.Status != model.TaskStatusSuccess {
+		next.Status = model.TaskStatusFailure
+	}
+	switch next.Status {
+	case model.TaskStatusFailure:
+		next.FailReason, next.Progress = item.FailReason, "100%"
+	case model.TaskStatusSuccess:
+		next.Progress, next.FailReason = "100%", ""
+	}
+	if next.SubmitTime == current.SubmitTime && next.Snapshot().Equal(current.Snapshot()) {
+		return nil
+	}
+	var won bool
+	var err error
+	if !legacySunoRefund(current) && next.Status == model.TaskStatusFailure {
+		won, err = refundNativeTask(ctx, &next, current.Status, next.FailReason)
+	} else {
+		won, err = next.UpdateWithStatus(current.Status)
+	}
+	if err != nil || !won {
+		return err
+	}
+	*current = next
 	return nil
 }
 
-// taskNeedsUpdate 检查 Suno 任务是否需要更新
-func taskNeedsUpdate(oldTask *model.Task, newTask dto.SunoDataResponse) bool {
-	if oldTask.SubmitTime != newTask.SubmitTime {
-		return true
-	}
-	if oldTask.StartTime != newTask.StartTime {
-		return true
-	}
-	if oldTask.FinishTime != newTask.FinishTime {
-		return true
-	}
-	if string(oldTask.Status) != newTask.Status {
-		return true
-	}
-	if oldTask.FailReason != newTask.FailReason {
-		return true
-	}
-
-	if (oldTask.Status == model.TaskStatusFailure || oldTask.Status == model.TaskStatusSuccess) && oldTask.Progress != "100%" {
-		return true
-	}
-
-	oldData, _ := common.Marshal(oldTask.Data)
-	newData, _ := common.Marshal(newTask.Data)
-
-	sort.Slice(oldData, func(i, j int) bool {
-		return oldData[i] < oldData[j]
-	})
-	sort.Slice(newData, func(i, j int) bool {
-		return newData[i] < newData[j]
-	})
-
-	if string(oldData) != string(newData) {
-		return true
-	}
-	return false
+// Older Suno pollers refunded ordinary keys before saving an interim reason
+// with progress 100%. Reopening those rows must not issue a second refund.
+func legacySunoRefund(task *model.Task) bool {
+	return !task.PrivateData.ManagedToken && task.Platform == constant.TaskPlatformSuno && task.Progress == "100%" && task.FailReason != ""
 }
 
 // UpdateVideoTasks 按渠道更新所有视频任务
@@ -379,22 +374,7 @@ func updateVideoTasks(ctx context.Context, platform constant.TaskPlatform, chann
 	}
 	cacheGetChannel, err := model.CacheGetChannel(channelId)
 	if err != nil {
-		// Collect DB primary key IDs for bulk update (taskIds are upstream IDs, not task_id column values)
-		var failedIDs []int64
-		for _, upstreamID := range taskIds {
-			if t, ok := taskM[upstreamID]; ok {
-				failedIDs = append(failedIDs, t.ID)
-			}
-		}
-		errUpdate := model.TaskBulkUpdateByID(failedIDs, map[string]any{
-			"fail_reason": fmt.Sprintf("Failed to get channel info, channel ID: %d", channelId),
-			"status":      "FAILURE",
-			"progress":    "100%",
-		})
-		if errUpdate != nil {
-			common.SysLog(fmt.Sprintf("UpdateVideoTask error: %v", errUpdate))
-		}
-		return fmt.Errorf("CacheGetChannel failed: %w", err)
+		return fmt.Errorf("polling channel %d unavailable: %w", channelId, err)
 	}
 	adaptor := GetTaskAdaptorFunc(platform)
 	if adaptor == nil {
@@ -439,9 +419,8 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	proxy := ch.GetSetting().Proxy
 
 	task := taskM[taskId]
-	if task == nil {
-		logger.LogError(ctx, fmt.Sprintf("Task %s not found in taskM", taskId))
-		return fmt.Errorf("task %s not found", taskId)
+	if task == nil || task.ChannelId != ch.Id {
+		return fmt.Errorf("video task %s not found in channel %d", taskId, ch.Id)
 	}
 	key := ch.Key
 
@@ -457,40 +436,54 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		return fmt.Errorf("fetchTask failed for task %s: %w", taskId, err)
 	}
 	defer resp.Body.Close()
+	// OpenAI 兼容网关的查询错误与视频生成失败都可能携带 error.message。
+	if ch.Type == constant.ChannelTypeOpenAI || ch.Type == constant.ChannelTypeSora {
+		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 && resp.StatusCode < 600 {
+			return fmt.Errorf("video status query returned HTTP %d", resp.StatusCode)
+		}
+	}
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return fmt.Errorf("readAll failed for task %s: %w", taskId, err)
 	}
 
-	logger.LogDebug(ctx, "updateVideoSingleTask response: %s", responseBody)
-
-	snap := task.Snapshot()
-
 	taskResult := &relaycommon.TaskInfo{}
 	// try parse as New API response format
 	var responseItems dto.TaskResponse[model.Task]
 	if err = common.Unmarshal(responseBody, &responseItems); err == nil && responseItems.IsSuccess() {
-		logger.LogDebug(ctx, "updateVideoSingleTask parsed as new api response format: %+v", responseItems)
 		t := responseItems.Data
 		taskResult.TaskID = t.TaskID
 		taskResult.Status = string(t.Status)
 		taskResult.Url = t.GetResultURL()
 		taskResult.Progress = t.Progress
 		taskResult.Reason = t.FailReason
-		task.Data = t.Data
 	} else if taskResult, err = adaptor.ParseTaskResult(responseBody); err != nil {
 		return fmt.Errorf("parseTaskResult failed for task %s: %w", taskId, err)
 	}
+	return ApplyVideoTaskResult(ctx, adaptor, task, taskResult, responseBody)
+}
 
+// ApplyVideoTaskResult commits the same terminal evidence and billing decision
+// whether a detail request or the background poller first observed the result.
+func ApplyVideoTaskResult(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo, responseBody []byte) error {
+	if task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
+		return nil
+	}
+	if taskResult == nil {
+		return errors.New("missing upstream task status")
+	}
+	current := task
+	next := *current
+	task = &next
+	taskId := task.TaskID
+	snap := task.Snapshot()
 	task.Data = redactVideoResponseBody(responseBody)
-
-	logger.LogDebug(ctx, "updateVideoSingleTask taskResult: %+v", taskResult)
 
 	now := time.Now().Unix()
 	if taskResult.Status == "" {
 		//taskResult = relaycommon.FailTaskInfo("upstream returned empty status")
 		errorResult := &dto.GeneralErrorResponse{}
-		if err = common.Unmarshal(responseBody, &errorResult); err == nil {
+		if err := common.Unmarshal(responseBody, &errorResult); err == nil {
 			openaiError := errorResult.TryToOpenAIError()
 			if openaiError != nil {
 				// 返回规范的 OpenAI 错误格式，提取错误信息，判断错误是否为任务失败
@@ -509,10 +502,6 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		}
 	}
 
-	shouldRefund := false
-	shouldSettle := false
-	quota := task.Quota
-
 	task.Status = model.TaskStatus(taskResult.Status)
 	switch taskResult.Status {
 	case model.TaskStatusSubmitted:
@@ -524,70 +513,58 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		if task.StartTime == 0 {
 			task.StartTime = now
 		}
-	case model.TaskStatusSuccess:
+	case model.TaskStatusSuccess, model.TaskStatusFailure:
 		task.Progress = taskcommon.ProgressComplete
 		if task.FinishTime == 0 {
 			task.FinishTime = now
 		}
-		if strings.HasPrefix(taskResult.Url, "data:") {
-			// data: URI (e.g. Vertex base64 encoded video) — keep in Data, not in ResultURL
+		if task.Status == model.TaskStatusFailure {
+			task.FailReason = taskResult.Reason
+			logger.LogInfo(ctx, fmt.Sprintf("Task %s failed", task.TaskID))
+		} else if taskResult.Url == "" || strings.HasPrefix(taskResult.Url, "data:") {
 			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
-		} else if taskResult.Url != "" {
-			// Direct upstream URL (e.g. Kling, Ali, Doubao, etc.)
-			task.PrivateData.ResultURL = taskResult.Url
 		} else {
-			// No URL from adaptor — construct proxy URL using public task ID
-			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
-		}
-		shouldSettle = true
-	case model.TaskStatusFailure:
-		logger.LogJson(ctx, fmt.Sprintf("Task %s failed", taskId), task)
-		task.Status = model.TaskStatusFailure
-		task.Progress = taskcommon.ProgressComplete
-		if task.FinishTime == 0 {
-			task.FinishTime = now
-		}
-		task.FailReason = taskResult.Reason
-		logger.LogInfo(ctx, fmt.Sprintf("Task %s failed: %s", task.TaskID, task.FailReason))
-		taskResult.Progress = taskcommon.ProgressComplete
-		if quota != 0 {
-			shouldRefund = true
+			task.PrivateData.ResultURL = taskResult.Url
 		}
 	default:
 		return fmt.Errorf("unknown task status %s for task %s", taskResult.Status, task.TaskID)
 	}
-	if taskResult.Progress != "" {
-		task.Progress = taskResult.Progress
-	}
 
 	isDone := task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure
-	if isDone && snap.Status != task.Status {
-		won, err := task.UpdateWithStatus(snap.Status)
+	if !isDone && taskResult.Progress != "" {
+		task.Progress = taskResult.Progress
+	}
+	if snap.Equal(task.Snapshot()) {
+		return nil
+	}
+	var won bool
+	var err error
+	switch {
+	case !isDone:
+		won, err = task.UpdateWithStatus(snap.Status)
+	case task.Status == model.TaskStatusFailure:
+		won, err = refundNativeTask(ctx, task, snap.Status, task.FailReason)
+	default:
+		actual, reason, issue := completedTaskQuota(task, adaptor, taskResult)
+		won, err = settleNativeTask(ctx, task, snap.Status, actual, reason, issue)
+	}
+	if err != nil {
+		return fmt.Errorf("persist video task %s: %w", task.TaskID, err)
+	}
+	if !won {
+		// A competing reader already committed its result. Return that status
+		// even if this provider response arrived later with conflicting data.
+		saved, found, err := model.GetAuthorizedTask(task.UserId, task.TokenId, task.PrivateData.ManagedToken, task.TaskID)
 		if err != nil {
-			logger.LogError(ctx, fmt.Sprintf("UpdateWithStatus failed for task %s: %s", task.TaskID, err.Error()))
-			shouldRefund = false
-			shouldSettle = false
-		} else if !won {
-			logger.LogWarn(ctx, fmt.Sprintf("Task %s already transitioned by another process, skip billing", task.TaskID))
-			shouldRefund = false
-			shouldSettle = false
+			return err
 		}
-	} else if !snap.Equal(task.Snapshot()) {
-		if _, err := task.UpdateWithStatus(snap.Status); err != nil {
-			logger.LogError(ctx, fmt.Sprintf("Failed to update task %s: %s", task.TaskID, err.Error()))
+		if !found || saved.ID != task.ID {
+			return fmt.Errorf("video task %s no longer available", task.TaskID)
 		}
-	} else {
-		// No changes, skip update
-		logger.LogDebug(ctx, "No update needed for task %s", task.TaskID)
+		*current = *saved
+		return nil
 	}
-
-	if shouldSettle {
-		settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
-	}
-	if shouldRefund {
-		RefundTaskQuota(ctx, task, task.FailReason)
-	}
-
+	*current = *task
 	return nil
 }
 
@@ -625,26 +602,17 @@ func truncateBase64(s string) string {
 	return s[:maxKeep] + "..."
 }
 
-// settleTaskBillingOnComplete 任务完成时的统一计费调整。
-// 优先级：1. adaptor.AdjustBillingOnComplete 返回正数 → 使用 adaptor 计算的额度
-//
-//  2. taskResult.TotalTokens > 0 → 按 token 重算
-//  3. 都不满足 → 保持预扣额度不变
-func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo) {
-	// 0. 按次计费的任务不做差额结算
+// 按次定价优先，其次沿用适配器报价，最后才按上游用量结算。
+func completedTaskQuota(task *model.Task, adaptor TaskPollingAdaptor, result *relaycommon.TaskInfo) (int, string, *common.QuotaClamp) {
 	if bc := task.PrivateData.BillingContext; bc != nil && bc.PerCallBilling {
-		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 按次计费，跳过差额结算", task.TaskID))
-		return
+		return task.Quota, "", nil
 	}
-	// 1. 优先让 adaptor 决定最终额度
-	if actualQuota := adaptor.AdjustBillingOnComplete(task, taskResult); actualQuota > 0 {
-		RecalculateTaskQuota(ctx, task, actualQuota, "adaptor计费调整")
-		return
+	if amount := adaptor.AdjustBillingOnComplete(task, result); amount > 0 {
+		return amount, "adaptor计费调整", nil
 	}
-	// 2. 回退到 token 重算
-	if taskResult.TotalTokens > 0 {
-		RecalculateTaskQuotaByTokens(ctx, task, taskResult.TotalTokens)
-		return
+	amount, reason, issue := taskQuotaByTokens(task, result.TotalTokens)
+	if amount <= 0 {
+		amount = task.Quota
 	}
-	// 3. 无调整，保持预扣额度
+	return amount, reason, issue
 }

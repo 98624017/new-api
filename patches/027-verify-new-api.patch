@@ -1,0 +1,585 @@
+diff --git a/.agents/skills/verify-new-api/SKILL.md b/.agents/skills/verify-new-api/SKILL.md
+new file mode 100644
+index 00000000..5a1e35dc
+--- /dev/null
++++ b/.agents/skills/verify-new-api/SKILL.md
+@@ -0,0 +1,55 @@
++---
++name: verify-new-api
++description: "通过真实 HTTP 接口验证 New API 网关。在修改初始化、会话、令牌、渠道、模型列表、聊天中转或计费后，用隔离的 SQLite 实例复现并保存可核对的证据。"
++---
++
++# 验证 New API
++
++先读[功能地图](features/README.md)，选出受影响的入口。这里验证 Go 服务的控制台 API 和 OpenAI 兼容 API。Default、Classic 和 Electron 的界面交互需要单独验证。
++
++## Launch
++
++从仓库根目录执行。需要 Linux、Bash、Git、Go（按 `go.mod`）、Python 3.10+ 标准库、`sha256sum` 和允许创建网络及 PID 命名空间的 `bwrap`。首次构建或任一主题缺少 `dist/index.html` 时，先用 Bun 执行 `make build-all-web`。两个主题都是 `main.go` 的嵌入依赖。公共构建目录只准备一次，构建期间不要并发启动验证。
++
++```bash
++.agents/skills/verify-new-api/verify
++```
++
++保持终端打开。启动器编译当前工作树，清空服务环境，在私有网络的 `127.0.0.1:3000` 运行。每次都有独立的临时目录、SQLite 库、会话密钥和随机密码。可并行运行独立实例，宿主机的同名端口属于其他服务。隔离失败时停止并报告错误，切勿连接宿主机端口或复用开发库。
++
++等待 `PASS doctor`、`READY verify-…` 和 `verify>`。此前必须完成数据库迁移，确认 `GET /api/setup` 显示未初始化且无 root，用 `POST /api/setup` 创建 `verifyroot`，再通过 `POST /api/user/login` 登录。结束时在同一提示符输入 `cleanup`。
++
++## Doctor
++
++遇到异常先在当前 `verify>` 输入 `doctor`。它只读检查当前子进程的可执行文件、私有端口返回的 `X-New-Api-Version` 和 `GET /api/status` 中的构建标识，核对 `GET /api/setup` 及 `GET /api/user/self` 返回的已启用管理员身份。构建标识来自本次二进制 SHA-256 的前 16 位。预期输出为 `PASS doctor`。
++
++另起 `verify doctor` 会初始化新实例。原实例若已退出，先查看该次证据，再用新实例复现。
++
++## Drive
++
++在 `verify>` 输入功能名，每行一条。支持 `session`、`tokens`、`channels`、`chat`。无交互终端时直接运行下列命令，启动、首次 doctor 和清理均自动执行。
++
++```bash
++.agents/skills/verify-new-api/verify session tokens channels chat
++```
++
++按[功能地图](features/README.md)逐项核对入口和结果。管理请求用登录响应设置的 `session` Cookie 和登录用户 ID 对应的 `New-Api-User`。令牌请求单独使用 `Authorization: Bearer sk-…`。只有 `chat` 启动回环地址上的供应商替身。真实网关负责鉴权、选路、转发、计费和记录日志。
++
++## Evidence
++
++记录启动器打印的绝对路径。每次运行在仓库已忽略的 `.tmp-newapi-verify/run-*` 下保留独立目录。
++
++- `revision` 记录 Git HEAD，`build.sha256` 标识包含本地改动的实际二进制。
++- `events.jsonl` 按顺序记录功能、方法、路径、鉴权类别、选定的请求和响应字段、HTTP 状态、请求 ID 及断言结果。按 `feature` 区分入口。勿保存密码、密钥、Cookie 或原始日志。
++- `exit-code` 在清理后写入。确认文件仍在，退出码为 0，所选功能各有 `PASS`，末条 `cleanup` 记录包含 `stopped: true` 和 `exit_code: 0`。失败时报告命令、失败的入口、前置条件和证据目录。
++
++证明必须包括真实用户请求、响应和独立回读。变更后检查列表、权限或用量流水。只在已有外部服务边界使用替身。验证预演或测试模式时，实际观察网络命中次数、文件或账目变化，说明哪些副作用发生了。仅有最终截图、内部赋值或 HTTP 200 都不足以证明成功。
++
++## Cleanup
++
++在同一 `verify>` 输入 `cleanup` 或发送 EOF。批处理结束或断言失败时自动退出。驱动只终止自己启动的网关子进程并等待退出。供应商套接字关闭，私有网络和临时文件系统随实例消失，启动器删除本次编译目录。保留证据目录。不要按进程名杀服务或执行 `make reset-setup`。
++
++## Helpers
++
++- [verify](verify) 是入口。单项示例为 `.agents/skills/verify-new-api/verify chat`。
++- [drive.py](drive.py) 由入口在隔离环境内调用，例如 `python3 -I /tmp/drive.py chat`。通过入口传入功能名，别在宿主机直接运行驱动。
+diff --git a/.agents/skills/verify-new-api/drive.py b/.agents/skills/verify-new-api/drive.py
+new file mode 100755
+index 00000000..8dd1ce52
+--- /dev/null
++++ b/.agents/skills/verify-new-api/drive.py
+@@ -0,0 +1,302 @@
++#!/usr/bin/env python3
++"""Run inside the private network and temporary filesystem created by verify."""
++
++import json
++import secrets
++import signal
++import subprocess
++import sys
++import time
++from http.client import HTTPConnection
++from http.cookies import SimpleCookie
++from http.server import BaseHTTPRequestHandler, HTTPServer
++from pathlib import Path
++from threading import Thread
++
++HOST = "127.0.0.1"
++PORT = 3000
++MODEL = "gpt-4o-mini"
++NAME = "verify-token"
++QUOTA = 500000
++USER = "verifyroot"
++PROMPT = [{"role": "user", "content": "Reply with verify-ok."}]
++USAGE = {"prompt_tokens": 80, "completion_tokens": 20, "total_tokens": 100}
++PROOF = Path("proof")
++
++# Record only the fields used by these journeys. No headers, credentials or raw logs.
++FIELDS = set("""
++success code data status root_init database_type setup version id username role group
++quota used_quota request_count total items name expired_time remain_quota unlimited_quota
++total_granted total_used total_available expires_at object type mode channel models base_url
++model messages choices message content usage prompt_tokens completion_tokens total_tokens
++request_id token_name model_name stream error SelfUseModeEnabled DemoSiteEnabled
++""".split())
++
++
++def evidence(value):
++    if isinstance(value, dict):
++        return {k: evidence(v) for k, v in value.items()
++                if k in FIELDS and (k != "message" or isinstance(v, dict))}
++    if isinstance(value, list):
++        return [evidence(v) for v in value]
++    return value
++
++
++def require(condition, reason):
++    if not condition:
++        raise RuntimeError(reason)
++
++
++class Gateway:
++    def __init__(self, process, version):
++        self.process = process
++        self.version = version
++        self.feature = "launch"
++        self.credentials = {"username": USER, "password": secrets.token_urlsafe(20)}
++        self.cookie = ""
++        self.user_id = None
++
++    def record(self, **event):
++        with (PROOF / "events.jsonl").open("a") as log:
++            print(json.dumps({"feature": self.feature, **event}), file=log)
++
++    def request(self, method, path, body=None, *, token=None, public=False, status=200):
++        require(self.process.poll() is None, "New API exited before " + path)
++        headers = {"Content-Type": "application/json"}
++        if token:
++            headers["Authorization"] = "Bearer sk-" + token
++        elif not public:
++            headers.update({"Cookie": self.cookie, "New-Api-User": str(self.user_id)})
++        client = HTTPConnection(HOST, PORT, timeout=10)
++        try:
++            client.request(method, path, json.dumps(body) if body is not None else None, headers)
++            response = client.getresponse()
++            raw = response.read()
++        finally:
++            client.close()
++        self.request_id = response.getheader("X-Oneapi-Request-Id")
++        entry = {"method": method, "path": path, "request": evidence(body),
++                 "auth": "bearer" if token else "public" if public else "session",
++                 "status": response.status, "request_id": self.request_id}
++        try:
++            result = json.loads(raw)
++        except json.JSONDecodeError as exc:
++            self.record(**entry)
++            raise RuntimeError(f"{method} {path} returned non-JSON HTTP {response.status}") from exc
++        self.record(**entry, response=evidence(result))
++        require(response.getheader("X-New-Api-Version") == self.version, "Wrong gateway build")
++        require(response.status == status, f"{method} {path} returned {response.status}, expected {status}")
++        if status != 200:
++            if path.startswith("/v1/"):
++                require(result.get("error"), "Expected a relay authentication error")
++            else:
++                require(result.get("success") is False, "Expected an authentication failure")
++            return
++        if path in ("/api/user/login", "/api/user/logout"):
++            cookie = SimpleCookie(response.getheader("Set-Cookie") or "")
++            require("session" in cookie, f"{path} did not update the session")
++            self.cookie = cookie["session"].OutputString(attrs=[])
++        if path.startswith("/v1/"):
++            return result
++        flag = "code" if path == "/api/usage/token/" else "success"
++        require(result.get(flag) is True, f"{method} {path} failed ({flag} was not true)")
++        return result.get("data")
++
++    def launch(self):
++        deadline = time.monotonic() + 30
++        while True:
++            try:
++                setup = self.request("GET", "/api/setup", public=True)
++                break
++            except ConnectionRefusedError:
++                require(time.monotonic() < deadline, "Timed out waiting for /api/setup")
++                time.sleep(0.1)
++        require(setup["status"] is False and setup["root_init"] is False
++                and setup["database_type"] == "sqlite", "Expected a fresh SQLite database")
++        self.request("POST", "/api/setup", {
++            **self.credentials, "confirmPassword": self.credentials["password"],
++            "SelfUseModeEnabled": False, "DemoSiteEnabled": False,
++        }, public=True)
++        self.login()
++        self.run("doctor")
++
++    def login(self):
++        user = self.request("POST", "/api/user/login", self.credentials, public=True)
++        require(user["username"] == USER and user["role"] == 100, "Expected the setup administrator")
++        require(self.user_id in (None, user["id"]), "Login returned a different account")
++        self.user_id = user["id"]
++
++    def doctor(self):
++        require(Path(f"/proc/{self.process.pid}/exe").samefile("new-api"), "Unexpected executable")
++        info = self.request("GET", "/api/status", public=True)
++        require(info["version"] == self.version and info["setup"] is True, "Wrong build or setup incomplete")
++        require(self.request("GET", "/api/setup", public=True)["status"] is True, "Setup still open")
++        user = self.request("GET", "/api/user/self")
++        require(user["id"] == self.user_id and user["username"] == USER
++                and user["role"] == 100 and user["status"] == 1, "Administrator session invalid")
++
++    def session(self):
++        self.request("GET", "/api/user/logout")
++        self.request("GET", "/api/user/self", status=401)
++        self.login()
++        self.doctor()
++
++    def issue_token(self):
++        path = "/api/token/"
++        require(self.request("GET", path)["total"] == 0, "Token list must start empty")
++        self.request("POST", path, {"name": NAME, "remain_quota": QUOTA,
++                                   "unlimited_quota": False, "expired_time": -1})
++        rows = self.request("GET", path + "search?keyword=" + NAME)
++        require(rows["total"] == 1, "Expected one matching token")
++        row = rows["items"][0]
++        token_id = row["id"]
++        detail = self.request("GET", path + str(token_id))
++        require(detail["name"] == NAME and detail["remain_quota"] == QUOTA
++                and detail["expired_time"] == -1 and not detail["unlimited_quota"], "Wrong token settings")
++        key = self.request("POST", f"{path}{token_id}/key")["key"]
++        require(key and "*" not in key and row["key"] == detail["key"] != key
++                and "*" in row["key"], "Expected masked list/detail and a usable full key")
++        self.record(token_id=token_id, masked=True)
++        return token_id, key
++
++    def tokens(self):
++        token_id, key = self.issue_token()
++        usage = self.request("GET", "/api/usage/token/", token=key)
++        require(usage["name"] == NAME and usage["total_granted"] == usage["total_available"] == QUOTA
++                and usage["total_used"] == usage["expires_at"] == 0, "Wrong initial token usage")
++        self.request("DELETE", f"/api/token/{token_id}")
++        require(self.request("GET", "/api/token/")["total"] == 0, "Token was not removed")
++        self.request("GET", "/v1/models", token=key, status=401)
++
++    def add_channel(self, base_url, key):
++        channel = {"name": "verify-channel", "type": 1, "group": "default",
++                   "models": MODEL, "key": key, "base_url": base_url}
++        self.request("POST", "/api/channel/", {"mode": "single", "channel": channel})
++        rows = self.request("GET", "/api/channel/")["items"]
++        require(len(rows) == 1 and rows[0]["name"] == channel["name"]
++                and rows[0]["models"] == MODEL and rows[0]["base_url"] == base_url,
++                "Stored channel differs from submitted channel")
++        return rows[0]["id"]
++
++    def channels(self):
++        token_id, key = self.issue_token()
++        require(self.request("GET", "/v1/models", token=key)["data"] == [], "Expected empty catalog")
++        channel_id = self.add_channel(f"http://{HOST}", secrets.token_hex(16))
++        models = self.request("GET", "/v1/models", token=key)["data"]
++        require([m["id"] for m in models] == [MODEL], "Channel model not visible to token")
++        self.request("DELETE", f"/api/channel/{channel_id}")
++        require(self.request("GET", "/api/channel/")["total"] == 0, "Channel was not removed")
++        require(self.request("GET", "/v1/models", token=key)["data"] == [], "Deleted model still listed")
++        self.request("DELETE", f"/api/token/{token_id}")
++
++    def chat(self):
++        token_id, key = self.issue_token()
++        before = self.request("GET", "/api/user/self")
++        with HTTPServer((HOST, 0), Provider) as upstream:
++            upstream.key = secrets.token_hex(16)
++            upstream.hits = 0
++            channel_id = self.add_channel(f"http://{HOST}:{upstream.server_port}", upstream.key)
++            thread = Thread(target=upstream.serve_forever, daemon=True)
++            thread.start()
++            try:
++                result = self.request("POST", "/v1/chat/completions",
++                                      {"model": MODEL, "messages": PROMPT, "stream": False}, token=key)
++                request_id = self.request_id
++            finally:
++                upstream.shutdown()
++                thread.join()
++            self.record(provider_hits=upstream.hits)
++            require(upstream.hits == 1, "Expected one matching request at the local provider")
++        require(result["choices"][0]["message"]["content"] == "verify-ok"
++                and result["usage"] == USAGE, "Unexpected completion or usage")
++        require(request_id, "Missing chat request ID")
++        logs = self.request("GET", "/api/log/self?type=2&request_id=" + request_id)
++        require(logs["total"] == 1, "Expected one consumption log for the chat request")
++        log = logs["items"][0]
++        require(log["request_id"] == request_id and log["token_name"] == NAME
++                and log["model_name"] == MODEL and log["quota"] > 0
++                and log["prompt_tokens"] == USAGE["prompt_tokens"]
++                and log["completion_tokens"] == USAGE["completion_tokens"], "Incorrect consumption record")
++        after = self.request("GET", "/api/user/self")
++        usage = self.request("GET", "/api/usage/token/", token=key)
++        require(before["quota"] - after["quota"] == log["quota"] == usage["total_used"]
++                == QUOTA - usage["total_available"], "Wallet, consumption log and token disagree")
++        self.request("DELETE", f"/api/channel/{channel_id}")
++        self.request("DELETE", f"/api/token/{token_id}")
++
++    def run(self, feature):
++        actions = {"doctor": self.doctor, "session": self.session, "tokens": self.tokens,
++                   "channels": self.channels, "chat": self.chat}
++        if feature not in actions:
++            self.feature = "command"
++            raise ValueError("Expected doctor, session, tokens, channels or chat. Use cleanup at the prompt.")
++        self.feature = feature
++        actions[feature]()
++        self.record(result="PASS")
++        print("PASS", feature, flush=True)
++
++
++class Provider(BaseHTTPRequestHandler):
++    def do_POST(self):
++        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
++        if (self.path != "/v1/chat/completions" or body.get("model") != MODEL
++                or body.get("messages") != PROMPT or body.get("stream")
++                or self.headers.get("Authorization") != "Bearer " + self.server.key):
++            self.send_error(400, "Unexpected upstream request")
++            return
++        self.server.hits += 1
++        reply = {"id": "chatcmpl-verify", "object": "chat.completion", "model": MODEL,
++                 "created": int(time.time()), "usage": USAGE,
++                 "choices": [{"index": 0, "finish_reason": "stop",
++                              "message": {"role": "assistant", "content": "verify-ok"}}]}
++        data = json.dumps(reply).encode()
++        self.send_response(200)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(data)))
++        self.end_headers()
++        self.wfile.write(data)
++
++
++def main():
++    require(Path.cwd() == Path("/tmp") and PROOF.is_dir() and Path("new-api").is_file(),
++            "Use the verify launcher")
++    version = "verify-" + (PROOF / "build.sha256").read_text().strip()[:16]
++    env = {"HOME": "/tmp", "PORT": str(PORT), "SQLITE_PATH": "gateway.db",
++           "SESSION_SECRET": secrets.token_hex(32), "VERSION": version}
++    with open("server.log", "wb") as log:
++        process = subprocess.Popen(["./new-api"], env=env, stdout=log, stderr=subprocess.STDOUT)
++        gateway = Gateway(process, version)
++        try:
++            gateway.launch()
++            print(f"READY {version} http://{HOST}:{PORT} (private)", flush=True)
++            if sys.argv[1:]:
++                for feature in sys.argv[1:]:
++                    gateway.run(feature)
++            else:
++                while True:
++                    try:
++                        feature = input("verify> ").strip()
++                    except EOFError:
++                        break
++                    if feature == "cleanup":
++                        break
++                    if feature:
++                        gateway.run(feature)
++        except BaseException as exc:
++            gateway.record(result="FAIL", reason=str(exc))
++            raise
++        finally:
++            process.terminate()
++            try:
++                process.wait(timeout=10)
++            except subprocess.TimeoutExpired:
++                process.kill()
++                process.wait()
++            gateway.feature = "cleanup"
++            gateway.record(stopped=True, exit_code=process.returncode)
++        require(process.returncode == 0, f"Gateway shutdown returned {process.returncode}")
++
++
++if __name__ == "__main__":
++    signal.signal(signal.SIGTERM, signal.default_int_handler)
++    main()
+diff --git a/.agents/skills/verify-new-api/features/README.md b/.agents/skills/verify-new-api/features/README.md
+new file mode 100644
+index 00000000..798a49bd
+--- /dev/null
++++ b/.agents/skills/verify-new-api/features/README.md
+@@ -0,0 +1,22 @@
++# New API 验证地图
++
++这里维护 HTTP 用户路径、前置条件和验收证据。先按 [SKILL.md](../SKILL.md) 启动，再在同一 `verify>` 输入功能名。每份说明中的批处理命令也可从仓库根目录单独运行。
++
++## Baseline preconditions
++
++- `PASS doctor` 和 `READY` 已出现。新 SQLite 库中有一个已登录的 `verifyroot`，没有令牌和渠道。无需生产凭据。
++- `doctor` 只检查当前实例。操作失败时保留证据，下一次从空库重新开始。不要在开发环境中补数据。
++- 每项结束会恢复登录状态或删除新建令牌和渠道。`chat` 留下的消费流水与额度变化只存在于临时库，涉及初始账目的验证应另起实例。
++
++## Features
++
++| 命令 | 要核对的用户路径 |
++| --- | --- |
++| [session](session.md) | 初始设置、登录、退出后的访问限制和再次登录 |
++| [tokens](tokens.md) | 创建、搜索、查看密钥、查询余额和撤销 |
++| [channels](channels.md) | 渠道增删和持有令牌的用户看到的模型目录 |
++| [chat](chat.md) | 非流式聊天、上游收到的请求、个人消费流水及钱包和令牌额度 |
++
++## Proof and skip reporting
++
++每份说明列出的入口都要覆盖。以 `events.jsonl` 中的方法、路径、请求 ID 和回读结果说明发生了什么。记录功能名、命令、构建摘要、退出码及证据目录。前置条件缺失时报告失败及原因，未走过的入口明确标为未验证。不要用另一条路径的成功代替。
+diff --git a/.agents/skills/verify-new-api/features/channels.md b/.agents/skills/verify-new-api/features/channels.md
+new file mode 100644
+index 00000000..2d17f27a
+--- /dev/null
++++ b/.agents/skills/verify-new-api/features/channels.md
+@@ -0,0 +1,30 @@
++# 渠道与可用模型
++
++管理员增加或删除渠道后，持有可用令牌的客户端可以看到模型目录随之变化。
++
++## Sub-features
++
++- `channel-add` 创建单密钥的 OpenAI 兼容渠道并回读。
++- `catalog` 用相同令牌观察可用模型的变化。
++- `channel-remove` 删除渠道并检查管理列表和客户端目录。
++
++## How to get to it (user POV)
++
++- 管理员通过 `/api/channel/` 管理渠道。
++- 客户端通过 `GET /v1/models` 列出可用模型。
++
++## Driving it with verify
++
++Preconditions:
++
++- `doctor` 已通过，当前账号没有令牌，实例没有渠道。驱动通过[令牌创建入口](tokens.md)准备客户端。
++
++- **读取基线。** 运行 `.agents/skills/verify-new-api/verify channels`，或在 `verify>` 输入 `channels`。首次 `GET /v1/models` 应返回空数组。
++- **新增渠道。** 核对 `POST /api/channel/` 的 `mode=single`，渠道名为 `verify-channel`，类型为 1，分组为 `default`。在 `GET /api/channel/` 的唯一记录中确认模型为 `gpt-4o-mini`，地址为 `http://127.0.0.1`。
++- **检查目录。** 持相同令牌再次请求 `GET /v1/models`，应只出现 `gpt-4o-mini`。
++- **删除渠道。** 用列表返回的 ID 执行 `DELETE /api/channel/:id`。检查渠道列表和模型目录均恢复为空，再删除临时令牌。核对 `PASS channels`。
++
++## Gotchas
++
++- 该路径只发布模型目录，不需要可响应的供应商。转发和扣费由 [chat](chat.md) 验证。
++- `/api/models` 提供控制台的候选模型。确认调用者可用性时要查看 `/v1/models`。
+diff --git a/.agents/skills/verify-new-api/features/chat.md b/.agents/skills/verify-new-api/features/chat.md
+new file mode 100644
+index 00000000..66b2476d
+--- /dev/null
++++ b/.agents/skills/verify-new-api/features/chat.md
+@@ -0,0 +1,30 @@
++# 聊天中转与消费核对
++
++客户端发出一次非流式聊天请求，收到回答后，用户可以在个人日志、钱包及令牌用量中核对这笔消费。
++
++## Sub-features
++
++- `chat-relay` 用令牌发起聊天并核对上游收到的请求和客户端回答。
++- `chat-log` 从个人日志按请求 ID 查找唯一一次消费。
++- `chat-quota` 核对钱包扣减和令牌用量。
++
++## How to get to it (user POV)
++
++- OpenAI 兼容客户端通过 `POST /v1/chat/completions` 发消息。
++- 登录用户通过 `GET /api/log/self` 及 `GET /api/user/self` 查看消费和钱包，令牌持有者通过 `GET /api/usage/token/` 查余额。
++
++## Driving it with verify
++
++Preconditions:
++
++- `doctor` 已通过，账号有可用余额，令牌和渠道为空。驱动通过[令牌](tokens.md)和[渠道](channels.md)管理接口创建测试资源，并为供应商分配私有回环端口。
++
++- **发起聊天。** 运行 `.agents/skills/verify-new-api/verify chat`，或在 `verify>` 输入 `chat`。检查请求前的钱包余额。对 `gpt-4o-mini` 发送 `Reply with verify-ok.`，设置 `stream=false`。
++- **核对转发。** 上游仅接受匹配的路径、模型、用户消息和渠道凭据。`provider_hits` 应为 1，客户端收到 `verify-ok`，用量为输入 80、输出 20、合计 100 个 token。
++- **按单查账。** 将响应头 `X-Oneapi-Request-Id` 对应的 `request_id` 与 `GET /api/log/self?type=2&request_id=…` 返回的唯一一笔消费配对，逐项核对令牌名、模型和输入输出数量。
++- **交叉核对。** 钱包前后差额、日志 `quota`、令牌 `total_used` 和 `500000 - total_available` 均相等且大于零。驱动删除渠道和令牌，输出 `PASS chat`。
++
++## Gotchas
++
++- 按聊天请求的 ID 匹配日志。读取日志这个请求也有自己的 ID。
++- 只有供应商响应由本地替身提供。真实供应商可用性、流式返回、生产价格均未覆盖。若缺少模型定价或额度不足，保留失败记录，不能改成只检查模型目录。
+diff --git a/.agents/skills/verify-new-api/features/session.md b/.agents/skills/verify-new-api/features/session.md
+new file mode 100644
+index 00000000..1dbddfb2
+--- /dev/null
++++ b/.agents/skills/verify-new-api/features/session.md
+@@ -0,0 +1,29 @@
++# 初始化与管理员会话
++
++首次使用者完成安装并登录控制台，退出后失去个人资料访问权限，再次登录可取回原账号。
++
++## Sub-features
++
++- `setup` 在空库中创建首个管理员。
++- `login` 登录并读取个人资料。
++- `logout` 退出后验证访问受限，再次登录确认身份不变。
++
++## How to get to it (user POV)
++
++- 首次安装时，通过 `GET /api/setup` 查看进度，通过 `POST /api/setup` 创建管理员。
++- 已安装时，通过 `POST /api/user/login` 登录，打开 `GET /api/user/self`，通过 `GET /api/user/logout` 退出。
++
++## Driving it with verify
++
++Preconditions:
++
++- 使用全新实例。首次设置与第一次登录由启动器完成，证据中的功能名为 `launch` 和 `doctor`。
++
++- **启动并检查。** 运行 `.agents/skills/verify-new-api/verify session`，或从新开的 `verify>` 输入 `session`。核对初始 `status=false`、`root_init=false`、`database_type=sqlite`。设置后 `status=true`，个人资料中 `username=verifyroot`、`role=100`。
++- **退出。** 检查 `session` 下的 `GET /api/user/logout` 成功。使用响应更新后的 Cookie 再读 `GET /api/user/self`，应返回 HTTP 401 和 `success=false`。
++- **重新登录。** 跟踪第二次 `POST /api/user/login` 和随后的 `GET /api/user/self`。两次登录和资料中的用户 ID 一致，账号启用，最终出现 `PASS session`。
++
++## Gotchas
++
++- 初始化完成后以 `status` 为准，`root_init` 和 `database_type` 可能恢复为零值。
++- 会话请求还需要匹配的 `New-Api-User`。退出后应携带服务端更新的 Cookie 检查权限。手工丢弃 Cookie 会掩盖退出失败。
+diff --git a/.agents/skills/verify-new-api/features/tokens.md b/.agents/skills/verify-new-api/features/tokens.md
+new file mode 100644
+index 00000000..974cce36
+--- /dev/null
++++ b/.agents/skills/verify-new-api/features/tokens.md
+@@ -0,0 +1,30 @@
++# 令牌创建、用量与撤销
++
++用户创建有额度上限的 API 令牌，查看它的可用额度，撤销后原密钥无法继续访问网关。
++
++## Sub-features
++
++- `token-create` 创建、搜索并回读令牌。
++- `token-key` 确认常规查询只返回掩码，显式取钥后可以查用量。
++- `token-revoke` 删除并验证旧凭据失效。
++
++## How to get to it (user POV)
++
++- 用登录会话访问 `/api/token/` 列表和创建入口，通过 `/api/token/search` 查找令牌，再打开详情和取钥入口。
++- 以令牌持有者身份访问 `GET /api/usage/token/` 或 `GET /v1/models`。
++
++## Driving it with verify
++
++Preconditions:
++
++- `doctor` 已通过，当前账号的令牌列表为空。
++
++- **创建。** 运行 `.agents/skills/verify-new-api/verify tokens`，或在 `verify>` 输入 `tokens`。核对 `POST /api/token/` 提交了 `verify-token`、`remain_quota=500000`、`unlimited_quota=false` 和 `expired_time=-1`。
++- **定位并取钥。** `GET /api/token/search?keyword=verify-token` 应只匹配一条。按返回的 ID 请求 `GET /api/token/:id` 和 `POST /api/token/:id/key`。详情设置应与提交值一致，搜索和详情都只显示掩码。证据中应有 `masked=true`。
++- **独立查余额。** `GET /api/usage/token/` 使用完整令牌，返回同名账户用量，已授和可用额度均为 500000，已用额度为 0。
++- **撤销。** `DELETE /api/token/:id` 后，`GET /api/token/` 返回零条记录，原令牌访问 `GET /v1/models` 返回 HTTP 401。核对 `PASS tokens`。
++
++## Gotchas
++
++- 创建接口不返回新 ID。搜索时核对匹配条数，不能假定 ID 为 1。
++- 用量接口返回 `code=true`，永不过期显示为 `expires_at=0`。密钥仅用于内存中的请求，证据不会包含它。
+diff --git a/.agents/skills/verify-new-api/verify b/.agents/skills/verify-new-api/verify
+new file mode 100755
+index 00000000..c14a03a4
+--- /dev/null
++++ b/.agents/skills/verify-new-api/verify
+@@ -0,0 +1,39 @@
++#!/usr/bin/env bash
++set -euo pipefail
++umask 077
++
++here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "$here/../../.."
++for tool in go python3 bwrap sha256sum; do
++  command -v "$tool" >/dev/null || { printf 'Missing %s\n' "$tool" >&2; exit 1; }
++done
++for theme in default classic; do
++  if [[ ! -s web/$theme/dist/index.html ]]; then
++    printf 'Missing web/%s/dist/index.html. Run make build-all-web first.\n' "$theme" >&2
++    exit 1
++  fi
++done
++
++mkdir -p .tmp-newapi-verify
++proof="$(mktemp -d "$PWD/.tmp-newapi-verify/run-XXXXXXXX")"
++printf 'Evidence %s\n' "$proof"
++build="$(mktemp -d)"
++cleanup() {
++  local status=$?
++  rm -rf -- "$build"
++  printf '%s\n' "$status" > "$proof/exit-code"
++  printf 'Cleanup complete. Exit %s. Evidence %s\n' "$status" "$proof"
++}
++trap cleanup EXIT
++
++go build -mod=readonly -o "$build/new-api" .
++digest="$(sha256sum "$build/new-api")"
++printf '%s\n' "${digest%% *}" > "$proof/build.sha256"
++git rev-parse HEAD > "$proof/revision"
++
++# main.go binds :PORT. Keep even the uninitialized setup wizard off the host network.
++bwrap --unshare-net --unshare-pid --die-with-parent --ro-bind / / --dev /dev --proc /proc \
++  --tmpfs /tmp --ro-bind "$build/new-api" /tmp/new-api \
++  --ro-bind "$here/drive.py" /tmp/drive.py --bind "$proof" /tmp/proof \
++  --chdir /tmp --clearenv --setenv HOME /tmp \
++  "$(command -v python3)" -I /tmp/drive.py "$@"

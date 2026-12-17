@@ -2,25 +2,39 @@ package relay
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel"
-	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+)
+
+const (
+	taskFetchFailureCode   = "fail_to_fetch_task"
+	taskPersistFailureCode = "persist_failed"
+)
+
+var (
+	taskUpstreamCodePattern  = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,160}$`)
+	taskUpstreamStatusPrefix = regexp.MustCompile(`^status_code=\d{3},\s*`)
 )
 
 type TaskSubmitResult struct {
@@ -57,7 +71,7 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	}
 
 	// 查找原始任务
-	originTask, exist, err := model.GetByTaskId(info.UserId, info.OriginTaskID)
+	originTask, exist, err := model.GetAuthorizedTask(info.UserId, info.TokenId, info.ManagedToken, info.OriginTaskID)
 	if err != nil {
 		return service.TaskErrorWrapper(err, "get_origin_task_failed", http.StatusInternalServerError)
 	}
@@ -238,8 +252,16 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		return nil, service.TaskErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
 	}
 	if resp != nil && resp.StatusCode != http.StatusOK {
-		responseBody, _ := io.ReadAll(resp.Body)
-		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode)
+		defer resp.Body.Close()
+		responseBody, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			return nil, service.TaskErrorWrapper(readErr, taskFetchFailureCode, http.StatusBadGateway)
+		}
+		code := extractTaskUpstreamErrorCode(responseBody)
+		if code == "" {
+			code = taskFetchFailureCode
+		}
+		return nil, service.TaskErrorWrapper(errors.New(string(responseBody)), code, resp.StatusCode)
 	}
 
 	// 10. 返回 OtherRatios 给下游（header 必须在 DoResponse 写 body 之前设置）
@@ -273,6 +295,107 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		Platform:       platform,
 		Quota:          finalQuota,
 	}, nil
+}
+
+func extractTaskUpstreamErrorCode(body []byte) string {
+	const maxWrapperDepth = 2
+	var wrapperCode string
+	for depth := 0; depth <= maxWrapperDepth; depth++ {
+		var envelope map[string]json.RawMessage
+		if err := common.Unmarshal(bytes.TrimSpace(body), &envelope); err != nil {
+			break
+		}
+		code := taskUpstreamCode(envelope["code"])
+		if strings.EqualFold(code, taskPersistFailureCode) {
+			return taskPersistFailureCode
+		}
+		rawMessage := envelope["message"]
+		rejectionType := taskExplicitRejectionType(envelope["type"])
+		var detail map[string]json.RawMessage
+		if raw := envelope["error"]; raw != nil && common.Unmarshal(raw, &detail) == nil {
+			detailCode := taskUpstreamCode(detail["code"])
+			if strings.EqualFold(detailCode, taskPersistFailureCode) {
+				return taskPersistFailureCode
+			}
+			detailType := taskExplicitRejectionType(detail["type"])
+			if detailCode != "" {
+				code, rawMessage = detailCode, detail["message"]
+				rejectionType = detailType
+			} else if code == "" && detailType != "" {
+				rejectionType = detailType
+			}
+		}
+		switch strings.ToLower(code) {
+		case taskFetchFailureCode, string(types.ErrorCodeBadResponseStatusCode):
+			wrapperCode = code
+		default:
+			if rejectionType != "" && !isTaskExplicitRejectionCode(code) {
+				return rejectionType
+			}
+			if code == "" {
+				return wrapperCode
+			}
+			return code
+		}
+		var message string
+		if depth == maxWrapperDepth || common.Unmarshal(rawMessage, &message) != nil {
+			break
+		}
+		body = []byte(taskUpstreamStatusPrefix.ReplaceAllString(strings.TrimSpace(message), ""))
+	}
+	return wrapperCode
+}
+
+func taskExplicitRejectionType(raw json.RawMessage) string {
+	errorType := strings.ToLower(taskUpstreamCode(raw))
+	switch errorType {
+	case "authentication_error", "billing_hard_limit_reached", "content_policy_violation",
+		"insufficient_quota", "invalid_request_error", "not_found_error", "permission_error", "tokens_limit_reached":
+		return errorType
+	}
+	return ""
+}
+
+// TaskError 只传递一个 code。提交客户端能识别的具体拒绝码优先于通用 type。
+func isTaskExplicitRejectionCode(code string) bool {
+	switch strings.ToLower(code) {
+	case "400", "401", "402", "403", "422", "451",
+		"authentication_error", "not_found_error", "permission_error", "tokens_limit_reached",
+		"access_denied", "account_deactivated", "bad_request", "billing_hard_limit_reached",
+		"build_request_failed", "channel_disabled", "channel_not_found", "content_policy_violation",
+		"duration_out_of_range", "gen_relay_info_failed", "get_channel_failed", "group_not_found",
+		"insufficient_balance", "insufficient_quota", "insufficient_user_quota",
+		"invalid_api_key", "invalid_api_platform", "invalid_image", "invalid_image_url",
+		"invalid_model", "invalid_parameter", "invalid_prompt", "invalid_request_error", "invalid_token",
+		"invalid_video", "invalid_video_pricing", "invalid_video_url", "media_preparation_failed",
+		"model_disabled", "model_mapping_failed", "model_not_found", "model_price_error", "moderation_blocked",
+		"no_available_channel", "no_eligible_gateway", "permission_denied", "quota_exceeded",
+		"safety_blocked", "sensitive_words", "setup_locked_channel_failed", "token_quota_not_enough",
+		"unprocessable_entity", "unsupported_model", "upstream_catalog_failed", "user_quota_not_enough", "validation_error":
+		return true
+	}
+	return false
+}
+
+func taskUpstreamCode(raw json.RawMessage) string {
+	var code string
+	switch common.GetJsonType(raw) {
+	case "string":
+		code = common.JsonRawMessageToString(raw)
+	case "number":
+		// 直接保留整数字面量，避免大整数经 float64 舍入后变成另一个错误码。
+		trimmed := bytes.TrimSpace(raw)
+		if bytes.ContainsAny(trimmed, ".eE") {
+			return ""
+		}
+		code = string(trimmed)
+	default:
+		return ""
+	}
+	if !taskUpstreamCodePattern.MatchString(code) {
+		return ""
+	}
+	return code
 }
 
 // recalcQuotaFromRatios 根据 adjustedRatios 重新计算 quota。
@@ -345,7 +468,7 @@ func sunoFetchRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *dto.Ta
 	}
 	var tasks []any
 	if len(condition.IDs) > 0 {
-		taskModels, err := model.GetByTaskIds(userId, condition.IDs)
+		taskModels, err := model.GetAuthorizedTasks(userId, c.GetInt("token_id"), common.GetContextKeyBool(c, constant.ContextKeyManagedToken), condition.IDs)
 		if err != nil {
 			taskResp = service.TaskErrorWrapper(err, "get_tasks_failed", http.StatusInternalServerError)
 			return
@@ -367,7 +490,7 @@ func sunoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *dt
 	taskId := c.Param("id")
 	userId := c.GetInt("id")
 
-	originTask, exist, err := model.GetByTaskId(userId, taskId)
+	originTask, exist, err := model.GetAuthorizedTask(userId, c.GetInt("token_id"), common.GetContextKeyBool(c, constant.ContextKeyManagedToken), taskId)
 	if err != nil {
 		taskResp = service.TaskErrorWrapper(err, "get_task_failed", http.StatusInternalServerError)
 		return
@@ -391,7 +514,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 	}
 	userId := c.GetInt("id")
 
-	originTask, exist, err := model.GetByTaskId(userId, taskId)
+	originTask, exist, err := model.GetAuthorizedTask(userId, c.GetInt("token_id"), common.GetContextKeyBool(c, constant.ContextKeyManagedToken), taskId)
 	if err != nil {
 		taskResp = service.TaskErrorWrapper(err, "get_task_failed", http.StatusInternalServerError)
 		return
@@ -404,7 +527,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 	isOpenAIVideoAPI := strings.HasPrefix(c.Request.RequestURI, "/v1/videos/")
 
 	// Gemini/Vertex 支持实时查询：用户 fetch 时直接从上游拉取最新状态
-	if realtimeResp := tryRealtimeFetch(originTask, isOpenAIVideoAPI); len(realtimeResp) > 0 {
+	if realtimeResp := tryRealtimeFetch(c.Request.Context(), originTask, isOpenAIVideoAPI); len(realtimeResp) > 0 {
 		respBody = realtimeResp
 		return
 	}
@@ -443,7 +566,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 // tryRealtimeFetch 尝试从上游实时拉取 Gemini/Vertex 任务状态。
 // 仅当渠道类型为 Gemini 或 Vertex 时触发；其他渠道或出错时返回 nil。
 // 当非 OpenAI Video API 时，还会构建自定义格式的响应体。
-func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
+func tryRealtimeFetch(ctx context.Context, task *model.Task, isOpenAIVideoAPI bool) []byte {
 	channelModel, err := model.GetChannelById(task.ChannelId, true)
 	if err != nil {
 		return nil
@@ -462,7 +585,12 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		return nil
 	}
 
-	resp, err := adaptor.FetchTask(baseURL, channelModel.Key, map[string]any{
+	key := common.GetStringIfEmpty(task.PrivateData.Key, channelModel.Key)
+	adaptor.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+		ChannelType: channelModel.Type, ChannelId: channelModel.Id, ChannelBaseUrl: baseURL,
+		ApiKey: key, ChannelSetting: channelModel.GetSetting(), HeadersOverride: channelModel.GetHeaderOverride(),
+	}})
+	resp, err := adaptor.FetchTask(baseURL, key, map[string]any{
 		"task_id": task.GetUpstreamTaskID(),
 		"action":  task.Action,
 	}, proxy)
@@ -470,6 +598,9 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		return nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil
@@ -480,27 +611,12 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		return nil
 	}
 
-	snap := task.Snapshot()
-
-	// 将上游最新状态更新到 task
-	if ti.Status != "" {
-		task.Status = model.TaskStatus(ti.Status)
+	updated := *task
+	if err := service.ApplyVideoTaskResult(ctx, adaptor, &updated, ti, body); err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("video task %s status update pending: %v", task.TaskID, err))
+		return nil
 	}
-	if ti.Progress != "" {
-		task.Progress = ti.Progress
-	}
-	if strings.HasPrefix(ti.Url, "data:") {
-		// data: URI — kept in Data, not ResultURL
-	} else if ti.Url != "" {
-		task.PrivateData.ResultURL = ti.Url
-	} else if task.Status == model.TaskStatusSuccess {
-		// No URL from adaptor — construct proxy URL using public task ID
-		task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
-	}
-
-	if !snap.Equal(task.Snapshot()) {
-		_, _ = task.UpdateWithStatus(snap.Status)
-	}
+	*task = updated
 
 	// OpenAI Video API 由调用者的 ConvertToOpenAIVideo 分支处理
 	if isOpenAIVideoAPI {

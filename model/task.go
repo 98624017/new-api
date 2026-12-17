@@ -98,16 +98,30 @@ func (m Properties) Value() (driver.Value, error) {
 	return common.Marshal(m)
 }
 
+// TaskSettlement is stored in private_data with the terminal result. Quota
+// on a failed task still denotes the original debit, as in historical rows.
+type TaskSettlement struct {
+	OriginalQuota int  `json:"original_quota"`
+	FinalQuota    int  `json:"final_quota"`
+	TokenAdjusted bool `json:"token_adjusted,omitempty"`
+	TokenMissing  bool `json:"token_missing,omitempty"`
+}
+
 type TaskPrivateData struct {
 	Key            string `json:"key,omitempty"`
 	UpstreamTaskID string `json:"upstream_task_id,omitempty"` // 上游真实 task ID
 	ResultURL      string `json:"result_url,omitempty"`       // 任务成功后的结果 URL（视频地址等）
 	// 计费上下文：用于异步退款/差额结算（轮询阶段读取）
-	BillingSource  string              `json:"billing_source,omitempty"`  // "wallet" 或 "subscription"
-	SubscriptionId int                 `json:"subscription_id,omitempty"` // 订阅 ID，用于订阅退款
-	TokenId        int                 `json:"token_id,omitempty"`        // 令牌 ID，用于令牌额度退款
-	NodeName       string              `json:"node_name,omitempty"`       // 发起任务的节点名，轮询结算阶段据此归属日志而非最后查询节点
-	BillingContext *TaskBillingContext `json:"billing_context,omitempty"` // 计费参数快照（用于轮询阶段重新计算）
+	BillingSource     string                `json:"billing_source,omitempty"`  // "wallet" 或 "subscription"
+	SubscriptionId    int                   `json:"subscription_id,omitempty"` // 订阅 ID，用于订阅退款
+	TokenId           int                   `json:"token_id,omitempty"`        // 令牌 ID，用于令牌额度退款
+	ManagedToken      bool                  `json:"managed_token,omitempty"`
+	ManagedOutcome    string                `json:"managed_outcome,omitempty"`
+	ManagedQuotaIssue common.QuotaClampKind `json:"managed_quota_issue,omitempty"`
+	ManagedFinalQuota int                   `json:"managed_final_quota,omitempty"`
+	Settlement        *TaskSettlement       `json:"settlement,omitempty"`
+	NodeName          string                `json:"node_name,omitempty"`       // 发起任务的节点名，轮询结算阶段据此归属日志而非最后查询节点
+	BillingContext    *TaskBillingContext   `json:"billing_context,omitempty"` // 计费参数快照（用于轮询阶段重新计算）
 }
 
 // TaskBillingContext 记录任务提交时的计费参数，以便轮询阶段可以重新计算额度。
@@ -174,9 +188,12 @@ type SyncTaskQueryParams struct {
 }
 
 func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) *Task {
+	if relayInfo == nil {
+		return nil
+	}
 	properties := Properties{}
-	privateData := TaskPrivateData{}
-	if relayInfo != nil && relayInfo.ChannelMeta != nil {
+	privateData := TaskPrivateData{ManagedToken: relayInfo.ManagedToken}
+	if relayInfo.ChannelMeta != nil {
 		if relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeGemini ||
 			relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeVertexAi {
 			privateData.Key = relayInfo.ChannelMeta.ApiKey
@@ -246,8 +263,7 @@ func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) []*
 
 func GetTimedOutUnfinishedTasks(cutoffUnix int64, limit int) []*Task {
 	var tasks []*Task
-	err := DB.Where("progress != ?", "100%").
-		Where("status NOT IN ?", []string{TaskStatusFailure, TaskStatusSuccess}).
+	err := unfinishedSyncTasks().
 		Where("submit_time < ?", cutoffUnix).
 		Order("submit_time").
 		Limit(limit).
@@ -260,13 +276,16 @@ func GetTimedOutUnfinishedTasks(cutoffUnix int64, limit int) []*Task {
 
 func GetAllUnFinishSyncTasks(limit int) []*Task {
 	var tasks []*Task
-	var err error
-	// get all tasks progress is not 100%
-	err = DB.Where("progress != ?", "100%").Where("status != ?", TaskStatusFailure).Where("status != ?", TaskStatusSuccess).Limit(limit).Order("id").Find(&tasks).Error
+	err := unfinishedSyncTasks().Limit(limit).Order("id").Find(&tasks).Error
 	if err != nil {
 		return nil
 	}
 	return tasks
+}
+
+// Upstream progress may reach 100% before a terminal state is available.
+func unfinishedSyncTasks() *gorm.DB {
+	return DB.Model(&Task{}).Where("status NOT IN ?", []string{TaskStatusFailure, TaskStatusSuccess})
 }
 
 // HasUnfinishedSyncTasks reports whether at least one async (Suno/video) task is
@@ -275,10 +294,7 @@ func GetAllUnFinishSyncTasks(limit int) []*Task {
 // the scheduler skips creating a row entirely.
 func HasUnfinishedSyncTasks() bool {
 	var id int64
-	err := DB.Model(&Task{}).
-		Where("progress != ?", "100%").
-		Where("status != ?", TaskStatusFailure).
-		Where("status != ?", TaskStatusSuccess).
+	err := unfinishedSyncTasks().
 		Limit(1).
 		Pluck("id", &id).Error
 	return err == nil && id != 0
@@ -328,14 +344,30 @@ func GetByUserTokenTaskId(userId int, tokenId int, taskId string) (*Task, bool, 
 	return task, exist, err
 }
 
-func GetByTaskIds(userId int, taskIds []any) ([]*Task, error) {
+// 仅受管用户共享同一计费身份，其他用户继续沿用原有历史任务可见范围。
+func GetAuthorizedTask(userID, tokenID int, managed bool, taskID string) (*Task, bool, error) {
+	if !managed {
+		return GetByTaskId(userID, taskID)
+	}
+	if tokenID <= 0 {
+		return nil, false, nil
+	}
+	return GetByUserTokenTaskId(userID, tokenID, taskID)
+}
+
+func GetAuthorizedTasks(userId, tokenID int, managed bool, taskIds []any) ([]*Task, error) {
 	if len(taskIds) == 0 {
 		return nil, nil
 	}
 	var task []*Task
-	var err error
-	err = DB.Where("user_id = ? and task_id in (?)", userId, taskIds).
-		Find(&task).Error
+	query := DB.Where("user_id = ? and task_id in (?)", userId, taskIds)
+	if managed {
+		if tokenID <= 0 {
+			return nil, nil
+		}
+		query = query.Where("token_id = ?", tokenID)
+	}
+	err := query.Find(&task).Error
 	if err != nil {
 		return nil, err
 	}
@@ -398,7 +430,14 @@ func (t *Task) UpdateQuota() error {
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
 // zero rows, which silently bypasses the CAS guard.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
-	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
+	return t.updateWithStatusTx(DB, fromStatus)
+}
+
+func (t *Task) updateWithStatusTx(tx *gorm.DB, fromStatus TaskStatus) (bool, error) {
+	if t.ID <= 0 {
+		return false, gorm.ErrRecordNotFound
+	}
+	result := tx.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
 	if result.Error != nil {
 		return false, result.Error
 	}

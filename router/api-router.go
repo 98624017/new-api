@@ -16,7 +16,10 @@ func SetApiRouter(router *gin.Engine) {
 	apiRouter.Use(middleware.RouteTag("api"))
 	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
 	apiRouter.Use(middleware.BodyStorageCleanup()) // 清理请求体存储
+	// 网关共享出口的内部控制流量使用独立限额，不能消耗普通 API 名额。
+	apiRouter.POST("/internal/parent-task", middleware.ParentTaskRateLimit(), controller.ParentTaskControl)
 	apiRouter.Use(middleware.GlobalAPIRateLimit())
+	registerParentRoutes(apiRouter)
 	anonymousRequestBodyLimit := middleware.AnonymousRequestBodyLimit()
 	{
 		apiRouter.GET("/setup", controller.GetSetup)
@@ -254,7 +257,7 @@ func SetApiRouter(router *gin.Engine) {
 		}
 
 		// 通过 API Key (sk-xxx) 免登录兑换，供外部工具（如 neko-api-key-tool）使用
-		apiRouter.POST("/token/redeem", middleware.CORS(), middleware.TokenAuthAttemptRateLimit(), middleware.TokenAuthReadOnly(), middleware.TokenCriticalRateLimit(), controller.TokenRedeem)
+		apiRouter.POST("/token/redeem", middleware.CORS(), middleware.TokenAuthAttemptRateLimit(), middleware.TokenRedeemAuth(), middleware.TokenCriticalRateLimit(), controller.TokenRedeem)
 
 		redemptionRoute := apiRouter.Group("/redemption")
 		redemptionRoute.Use(middleware.AdminAuth())

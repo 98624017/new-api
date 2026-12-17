@@ -43,7 +43,8 @@
     "remark-math": "^6.0.0",
     "sse.js": "catalog:",
     "unist-util-visit": "^5.0.0",
-    "use-debounce": "^10.0.4"
+    "use-debounce": "^10.0.4",
+    "zod": "^4.4.3"
   },
   "scripts": {
     "dev": "rsbuild dev",

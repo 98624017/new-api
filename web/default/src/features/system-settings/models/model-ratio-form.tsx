@@ -58,6 +58,7 @@ type ModelFormValues = {
   AudioCompletionRatio: string
   ExposeRatioEnabled: boolean
   BillingMode: string
+  VideoReferenceRatio: string
   BillingExpr: string
 }
 
@@ -271,6 +272,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
               savedAudioRatio={savedValues.AudioRatio}
               savedAudioCompletionRatio={savedValues.AudioCompletionRatio}
               savedBillingMode={savedValues.BillingMode}
+              savedVideoReferenceRatio={savedValues.VideoReferenceRatio}
               savedBillingExpr={savedValues.BillingExpr}
               modelPrice={form.watch('ModelPrice')}
               modelRatio={form.watch('ModelRatio')}
@@ -281,6 +283,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
               audioRatio={form.watch('AudioRatio')}
               audioCompletionRatio={form.watch('AudioCompletionRatio')}
               billingMode={form.watch('BillingMode')}
+              videoReferenceRatio={form.watch('VideoReferenceRatio')}
               billingExpr={form.watch('BillingExpr')}
               candidateModelNames={
                 isUnsetVariant ? enabledModelsQuery.data?.data : undefined
@@ -294,6 +297,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
               onChange={(field, value) => {
                 const fieldMap: Record<string, keyof ModelFormValues> = {
                   'billing_setting.billing_mode': 'BillingMode',
+                  'billing_setting.video_reference_ratio': 'VideoReferenceRatio',
                   'billing_setting.billing_expr': 'BillingExpr',
                 }
                 const formField =

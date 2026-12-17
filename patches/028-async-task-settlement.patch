@@ -1,0 +1,2590 @@
+diff --git a/controller/relay.go b/controller/relay.go
+index 64247a1458cec9a4c67549b00d65704657346b28..f17a08731bcef12a8e7c9b6fd110d6664fc5d671 100644
+--- a/controller/relay.go
++++ b/controller/relay.go
+@@ -6,6 +6,7 @@ import (
+ 	"io"
+ 	"log"
+ 	"net/http"
++	"regexp"
+ 	"strings"
+ 	"time"
+ 
+@@ -616,6 +617,8 @@ func taskChannelSelectionError(channelErr *types.NewAPIError) *dto.TaskError {
+ 	return service.TaskErrorWrapperLocal(channelErr.Err, code, statusCode)
+ }
+ 
++var taskAuditID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,512}$`)
++
+ func recordSubmittedTask(c *gin.Context, relayInfo *relaycommon.RelayInfo, result *relay.TaskSubmitResult) {
+ 	chargedQuota := result.Quota
+ 	if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
+@@ -623,7 +626,6 @@ func recordSubmittedTask(c *gin.Context, relayInfo *relaycommon.RelayInfo, resul
+ 		logger.LogError(c, fmt.Sprintf("task %s settlement failed (quoted=%d, charged=%d): %s", relayInfo.PublicTaskID, result.Quota, chargedQuota, settleErr))
+ 	}
+ 	relayInfo.PriceData.Quota = chargedQuota
+-	service.LogTaskConsumption(c, relayInfo)
+ 
+ 	task := model.InitTask(result.Platform, relayInfo)
+ 	task.PrivateData.UpstreamTaskID = result.UpstreamTaskID
+@@ -645,9 +647,24 @@ func recordSubmittedTask(c *gin.Context, relayInfo *relaycommon.RelayInfo, resul
+ 	task.Data = result.TaskData
+ 	task.Action = relayInfo.Action
+ 	if insertErr := task.Insert(); insertErr != nil {
+-		logger.LogError(c, fmt.Sprintf("insert task %s failed after submission (channel=%d charged=%d): %v",
+-			relayInfo.PublicTaskID, relayInfo.ChannelId, chargedQuota, insertErr))
++		// 上游已受理。插入结果不确定时只留核对依据，禁止重提或自动退款。
++		fingerprint := fmt.Sprintf("%x", common.Sha256Raw([]byte(result.UpstreamTaskID)))
++		logger.LogError(c, fmt.Sprintf("task %s needs reconciliation after submission (channel=%d token=%d charged=%d upstream_sha256=%s insert=%T)",
++			task.TaskID, task.ChannelId, task.TokenId, chargedQuota, fingerprint, insertErr))
++		admin := map[string]any{
++			"task_id": task.TaskID, "http_request_id": relayInfo.RequestId, "upstream_sha256": fingerprint,
++			"charged_quota": chargedQuota, "billing_source": relayInfo.BillingSource, "subscription_id": relayInfo.SubscriptionId,
++		}
++		if taskAuditID.MatchString(result.UpstreamTaskID) {
++			admin["upstream_task_id"] = result.UpstreamTaskID
++		}
++		model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
++			ManagedOrderID: task.TaskID, UserId: task.UserId, TokenId: task.TokenId, ChannelId: task.ChannelId,
++			ModelName: relayInfo.OriginModelName, LogType: model.LogTypeSystem, Content: "任务已受理，入库结果待核对",
++			Other: map[string]any{"admin_info": admin},
++		})
+ 	}
++	service.LogTaskConsumption(c, relayInfo)
+ }
+ 
+ // respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
+diff --git a/controller/task_settlement_test.go b/controller/task_settlement_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..005f0f633d7dac9241f12ae627ed8a4b21529d34
+--- /dev/null
++++ b/controller/task_settlement_test.go
+@@ -0,0 +1,82 @@
++package controller
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/dto"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/QuantumNous/new-api/relay"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/QuantumNous/new-api/service"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestTaskSettlementSubmissionInsertFailure(t *testing.T) {
++	prev := common.LogConsumeEnabled
++	t.Cleanup(func() { common.LogConsumeEnabled = prev })
++	for _, tc := range []struct {
++		name, upstream string
++		logConsume     bool
++	}{
++		{"accepted", "upstream-123", true},
++		{"untrusted identifier", "https://example.test/result?secret=private", false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			common.LogConsumeEnabled = tc.logConsume
++			db := setupTokenControllerTestDB(t)
++			// 不建 tasks 表，模拟上游已返回受理号后本地插入失败。
++			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Channel{}, &model.Log{}))
++			user := model.User{Username: "submitted-customer", Quota: 100}
++			require.NoError(t, db.Create(&user).Error)
++			token := model.Token{UserId: user.Id, Key: "submission-key", RemainQuota: 100}
++			require.NoError(t, db.Create(&token).Error)
++			c, _ := gin.CreateTestContext(httptest.NewRecorder())
++			c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
++			info := &relaycommon.RelayInfo{
++				UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ForcePreConsume: true, RequestId: "submit",
++				OriginModelName: "video", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
++				TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: model.GenerateTaskID()},
++				ChannelMeta:   &relaycommon.ChannelMeta{ChannelId: 8},
++			}
++			require.Nil(t, service.PreConsumeBilling(c, 40, info))
++			recordSubmittedTask(c, info, &relay.TaskSubmitResult{Quota: 40, UpstreamTaskID: tc.upstream})
++			require.NoError(t, db.First(&user, user.Id).Error)
++			require.NoError(t, db.First(&token, token.Id).Error)
++			assert.Equal(t, 60, user.Quota)
++			assert.Equal(t, 60, token.RemainQuota)
++			assert.Equal(t, 40, user.UsedQuota)
++			assert.Equal(t, 1, user.RequestCount)
++			var audit model.Log
++			require.NoError(t, db.Where("type = ? AND request_id = ?", model.LogTypeSystem, info.PublicTaskID).First(&audit).Error)
++			assert.Equal(t, 8, audit.ChannelId)
++			assert.Equal(t, token.Id, audit.TokenId)
++			assert.Zero(t, audit.Quota)
++			assert.Contains(t, audit.Other, "upstream_sha256")
++			assert.Contains(t, audit.Other, `"charged_quota":40`)
++			if tc.logConsume {
++				assert.Contains(t, audit.Other, tc.upstream)
++			} else {
++				assert.NotContains(t, audit.Other, "private")
++			}
++			logs, err := model.GetLogByTokenId(token.Id, 0, 0, 0, 10)
++			require.NoError(t, err)
++			charged := 0
++			for _, row := range logs {
++				assert.NotContains(t, row.Other, tc.upstream)
++				assert.NotContains(t, row.Other, "admin_info")
++				assert.NotEqual(t, model.LogTypeRefund, row.Type)
++				charged += row.Quota
++			}
++			if tc.logConsume {
++				assert.Equal(t, 40, charged)
++			} else {
++				assert.Zero(t, charged)
++			}
++		})
++	}
++}
+diff --git a/model/parent_recovery.go b/model/parent_recovery.go
+index 22cbf749754adcc49760a95807eca83ad947a6fc..3c054c5de0580508969f533e2fa43e0cc7680fa5 100644
+--- a/model/parent_recovery.go
++++ b/model/parent_recovery.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"slices"
+ 	"strconv"
+ 	"time"
+ 
+@@ -37,6 +38,77 @@ func ParentRecoveryEnabled() bool {
+ 	return count > 0
+ }
+ 
++// 只接续升级前已有的异步扣款。新安装不创建 parent_charges，正常请求不查旧表。
++func recoverParentCharges(ctx context.Context) error {
++	db := parentDB().WithContext(ctx)
++	// HasTable 不能区分缺表和探测失败，后者必须交给系统任务记录并重试。
++	tables, err := db.Migrator().GetTables()
++	if err != nil {
++		return parentRecoveryFailure{"检查历史扣款表", err}
++	}
++	if !slices.Contains(tables, "parent_charges") {
++		return nil
++	}
++	var tasks []Task
++	err = db.Table("tasks").Select("tasks.*").
++		Joins("JOIN parent_charges c ON c.order_id = tasks.task_id AND c.token_id = tasks.token_id").
++		Where("c.async = ? AND c.status IN ? AND tasks.status IN ?", true, []string{"held", "pending"}, []TaskStatus{TaskStatusSuccess, TaskStatusFailure}).
++		Order("c.updated_at, c.id").Limit(parentRecoveryLimit).Find(&tasks).Error
++	if err != nil {
++		return parentRecoveryFailure{"读取未结历史任务", err}
++	}
++	var failures []error
++	for i := range tasks {
++		if ctx.Err() != nil {
++			return errors.Join(append(failures, ctx.Err())...)
++		}
++		if err := recoverLegacyParentTask(db, &tasks[i]); err != nil {
++			failures = append(failures, parentRecoveryFailure{fmt.Sprintf("恢复历史任务 task_id=%d", tasks[i].ID), err})
++		}
++	}
++	return errors.Join(failures...)
++}
++
++func recoverLegacyParentTask(db *gorm.DB, task *Task) error {
++	if !task.PrivateData.ManagedToken || task.TokenId <= 0 || task.TaskID == "" {
++		return ErrParentAsset
++	}
++	var charge struct {
++		ID       int
++		NetQuota int64
++	}
++	query := db.Table("parent_charges").Where("order_id = ? AND token_id = ? AND async = ? AND status IN ?", task.TaskID, task.TokenId, true, []string{"held", "pending"})
++	r := query.Select("id, net_quota").Limit(1).Find(&charge)
++	if r.Error != nil || r.RowsAffected == 0 {
++		return r.Error
++	}
++	outcome, final := task.PrivateData.ManagedOutcome, task.PrivateData.ManagedFinalQuota
++	switch {
++	case task.PrivateData.Settlement != nil:
++		final = task.PrivateData.Settlement.FinalQuota
++		outcome = "settled"
++		if task.Status == TaskStatusFailure {
++			outcome = "refunded"
++		}
++	case outcome == "" && task.Status == TaskStatusSuccess:
++		outcome, final = "settled", task.Quota
++	case outcome == "refunded" && task.Status == TaskStatusFailure && final == 0,
++		outcome == "settled" && task.Status == TaskStatusSuccess && final >= 0:
++		if int64(task.Quota) != charge.NetQuota {
++			return ErrParentAmount
++		}
++		// 已经取得明确结果，旧版的退款固定恢复 Key。失败保留原单供下轮重试。
++		won, err := task.CommitSettlement(task.Status, final, true)
++		if err != nil || !won {
++			return err
++		}
++	default:
++		return db.Table("parent_charges").Where("id = ? AND status IN ?", charge.ID, []string{"held", "pending"}).Update("status", "unknown").Error
++	}
++	return db.Table("parent_charges").Where("id = ? AND status IN ?", charge.ID, []string{"held", "pending"}).
++		Updates(map[string]any{"status": outcome, "net_quota": final, "updated_at": common.GetTimestamp()}).Error
++}
++
+ func RecoverParentLedger(ctx context.Context) error {
+ 	if err := ctx.Err(); err != nil {
+ 		return err
+@@ -61,6 +133,9 @@ func RecoverParentLedger(ctx context.Context) error {
+ 			failures = append(failures, parentRecoveryFailure{step.name, err})
+ 		}
+ 	}
++	if err := recoverParentCharges(ctx); err != nil {
++		failures = append(failures, err)
++	}
+ 	var codes []Redemption
+ 	if err := db.Select("id", "parent_id").Where("parent_id > 0 AND status = ? AND expired_time > 0 AND expired_time <= ?", common.RedemptionCodeStatusEnabled, now).Order("expired_time").Limit(parentRecoveryLimit).Find(&codes).Error; err != nil {
+ 		return errors.Join(append(failures, parentRecoveryFailure{"读取过期兑换码", err})...)
+diff --git a/model/parent_settlement_test.go b/model/parent_settlement_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..3db720f937e1836a868037dbac7cf63405a2862f
+--- /dev/null
++++ b/model/parent_settlement_test.go
+@@ -0,0 +1,183 @@
++package model
++
++import (
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestParentLedgerRedemptionSettlementAndArchive(t *testing.T) {
++	p := setupParentLedger(t)
++	depositLedger(t, p, "12000")
++	keys := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "3000"}, ParentOrderLine{Points: "3000"})
++	first := ledgerKey(t, keys.Items[0].TokenID)
++	second := ledgerKey(t, keys.Items[1].TokenID)
++	codes := ledgerOrder(t, p, "issue_code", ParentOrderLine{Points: "600"}, ParentOrderLine{Points: "600"})
++	code := ledgerSecret(t, p, codes, 0)
++	require.NoError(t, DB.Create(&User{Id: 20, Username: "legacy", AffCode: "leg", Status: common.UserStatusEnabled}).Error)
++	require.NoError(t, DB.Create(&Token{Id: 20, UserId: 20, Key: "legacy-token", Status: common.TokenStatusExhausted, ExpiredTime: -1}).Error)
++	_, err := Redeem(code, 20)
++	require.Error(t, err)
++	for i := 0; i < 2; i++ {
++		amount, err := RedeemByTokenAttempt(code, 20, 20, "legacy-token", "token-attempt")
++		require.NoError(t, err)
++		assert.Equal(t, 5000000, amount)
++	}
++	assert.Equal(t, common.TokenStatusEnabled, ledgerKey(t, 20).Status)
++	assert.Equal(t, 5000000, ledgerKey(t, 20).RemainQuota)
++	ledgerOrder(t, p, "void", ParentOrderLine{CodeID: codes.Items[1].CodeID})
++	assertLedgerBalances(t, p, 45000000, 50000000, 0)
++	require.NoError(t, DB.Create(&Redemption{Key: "external-code", Quota: 5000000}).Error)
++	_, err = RedeemByToken("external-code", p.BillingUserID, first.Id, first.Key)
++	require.NoError(t, err)
++	task := debitParentTestTask(t, first, 7500000)
++	assertLedgerBalances(t, p, 45000000, 47500000, 0)
++	task.Status = TaskStatusSuccess
++	won, err := task.CommitSettlement(TaskStatusInProgress, 6000000, true)
++	require.NoError(t, err)
++	require.True(t, won)
++	won, err = task.CommitSettlement(TaskStatusInProgress, 6000000, true)
++	require.NoError(t, err)
++	assert.False(t, won)
++	ledgerOrder(t, p, "pause", ParentOrderLine{TokenID: first.Id})
++	ledgerOrder(t, p, "archive", ParentOrderLine{TokenID: first.Id})
++	current := ledgerKey(t, first.Id)
++	assert.True(t, current.Archived)
++	assert.Equal(t, 24000000, current.RemainQuota)
++	assert.Equal(t, 25000000, ledgerKey(t, second.Id).RemainQuota)
++	assertLedgerBalances(t, p, 45000000, 49000000, 0)
++	ledgerOrder(t, p, "unarchive", ParentOrderLine{TokenID: first.Id})
++	current = ledgerKey(t, first.Id)
++	assert.False(t, current.Archived)
++	assert.Equal(t, "paused", current.ManagedStatus)
++	_, err = ValidateUserToken(first.Key)
++	assert.Error(t, err)
++	ledgerOrder(t, p, "resume", ParentOrderLine{TokenID: first.Id})
++	ledgerOrder(t, p, "archive", ParentOrderLine{TokenID: first.Id})
++	current = ledgerKey(t, first.Id)
++	assert.True(t, current.Archived)
++	assert.Equal(t, "active", current.ManagedStatus)
++	_, err = ValidateUserToken(first.Key)
++	require.NoError(t, err)
++	assertLedgerBalances(t, p, 45000000, 49000000, 0)
++	require.NoError(t, ReconcileParentLedger(p.ParentID, 7))
++}
++
++func TestParentRefundRecoversExhaustedKeyOnlyAfterRestrictionsEnd(t *testing.T) {
++	p := setupParentLedger(t)
++	depositLedger(t, p, "180")
++	order := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"}, ParentOrderLine{Points: "60"}, ParentOrderLine{Points: "60"})
++	expiring := ledgerKey(t, order.Items[0].TokenID)
++	disabled := ledgerKey(t, order.Items[1].TokenID)
++	paused := ledgerKey(t, order.Items[2].TokenID)
++	tasks := make(map[int]Task)
++	for _, key := range []Token{expiring, disabled, paused} {
++		tasks[key.Id] = debitParentTestTask(t, key, key.RemainQuota)
++		require.NoError(t, DB.Model(&Token{}).Where("id = ?", key.Id).Update("status", common.TokenStatusExhausted).Error)
++	}
++	refund := func(id int) {
++		task := tasks[id]
++		task.Status = TaskStatusFailure
++		won, err := task.CommitSettlement(TaskStatusInProgress, 0, true)
++		require.NoError(t, err)
++		require.True(t, won)
++	}
++	require.NoError(t, DB.Model(&expiring).Update("expired_time", common.GetTimestamp()-1).Error)
++	refund(expiring.Id)
++	_, err := ValidateUserToken(expiring.Key)
++	require.Error(t, err)
++	current := ledgerKey(t, expiring.Id)
++	version, err := parentKeyConfigVersion(&current)
++	require.NoError(t, err)
++	ledgerOrder(t, p, "edit", ParentOrderLine{TokenID: expiring.Id, ConfigVersion: version, ExpiresAt: common.GetTimestamp() + 3600})
++	_, err = ValidateUserToken(expiring.Key)
++	assert.NoError(t, err)
++
++	ledgerOrder(t, p, "pause", ParentOrderLine{TokenID: paused.Id})
++	change := ParentChange{ParentProfile: ParentProfile{Name: "A", Email: "billing-1@example.test", MaxBatch: 10},
++		ParentID: p.ParentID, Version: p.Version, TokensDisabled: true, ConfirmDisable: true}
++	a, err := UpdateParentAccount(7, change)
++	require.NoError(t, err)
++	for _, key := range []Token{disabled, paused} {
++		refund(key.Id)
++		after := ledgerKey(t, key.Id)
++		assert.Error(t, CheckManagedToken(&after))
++	}
++	change.TokensDisabled = false
++	change.Version = a.Version
++	_, err = UpdateParentAccount(7, change)
++	require.NoError(t, err)
++	_, err = ValidateUserToken(disabled.Key)
++	assert.NoError(t, err)
++	_, err = ValidateUserToken(paused.Key)
++	assert.Error(t, err)
++	assertLedgerBalances(t, p, 0, 1500000, 0)
++}
++
++func TestParentCombinedCreditAndSignedBalance(t *testing.T) {
++	p := setupParentLedger(t)
++	depositLedger(t, p, "160")
++	o := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "100"}, ParentOrderLine{Points: "60"})
++	key, other := ledgerKey(t, o.Items[0].TokenID), ledgerKey(t, o.Items[1].TokenID)
++	require.NoError(t, DB.Create(&Redemption{Key: "external", Quota: 666667}).Error)
++	_, err := RedeemByToken("external", key.UserId, key.Id, key.Key)
++	require.NoError(t, err)
++	task := debitParentTestTask(t, key, 1250000)
++	task.Status = TaskStatusSuccess
++	won, err := task.CommitSettlement(TaskStatusInProgress, 583333, true)
++	require.NoError(t, err)
++	require.True(t, won)
++	assert.Equal(t, 916667, ledgerKey(t, key.Id).RemainQuota)
++	require.NoError(t, DecreaseUserQuota(key.UserId, 916677, false))
++	require.NoError(t, DecreaseTokenQuota(key.Id, TokenQuotaKey(key.Id, key.Key, true), 916677))
++	for i, delta := range []int{6, 9} {
++		current := ledgerKey(t, key.Id)
++		assert.Equal(t, []int{-10, -4}[i], current.RemainQuota)
++		require.NoError(t, CheckManagedToken(&current))
++		_, err := ValidateUserToken(key.Key)
++		require.Error(t, err)
++		code := Redemption{Key: common.GetUUID(), Quota: delta}
++		require.NoError(t, DB.Create(&code).Error)
++		_, err = RedeemByToken(code.Key, key.UserId, key.Id, key.Key)
++		require.NoError(t, err)
++	}
++	got, err := ValidateUserToken(key.Key)
++	require.NoError(t, err)
++	assert.Equal(t, 5, got.RemainQuota)
++	assert.Equal(t, other.RemainQuota, ledgerKey(t, other.Id).RemainQuota)
++	assertLedgerBalances(t, p, 0, 500005, 0)
++	require.NoError(t, ReconcileParentLedger(p.ParentID, 7))
++}
++
++func TestParentBulkAddPreservesDebitAndResetReceivesOriginalRefund(t *testing.T) {
++	p := setupParentLedger(t)
++	depositLedger(t, p, "1800")
++	issued := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "368"}, ParentOrderLine{Points: "60"})
++	first, second := issued.Items[0], issued.Items[1]
++	input := ParentOrderInput{Action: "add", RequestID: common.GetUUID(), RateVersion: ParentRateVersion(), Items: []ParentOrderLine{
++		{TokenID: first.TokenID, Points: "500"}, {TokenID: second.TokenID, Points: "500"},
++	}}
++	quote, err := PrepareParentOrder(p, input)
++	require.NoError(t, err)
++	require.Equal(t, int64(8333334), quote.TotalQuota)
++	assert.Equal(t, int64(3066667), quote.Items[0].RemainQuota)
++	// 报价后消费。提交时按实际余额追加，禁止用待确认单中的余额覆盖消费。
++	task := debitParentTestTask(t, ledgerKey(t, first.TokenID), 500000)
++	_, err = CommitParentOrder(p, quote.OrderID, ledgerPassword)
++	require.NoError(t, err)
++	assert.Equal(t, 6733334, ledgerKey(t, first.TokenID).RemainQuota)
++	assert.Equal(t, 4666667, ledgerKey(t, second.TokenID).RemainQuota)
++	assertLedgerBalances(t, p, 3099999, 11400001, 0)
++	ledgerOrder(t, p, "reset", ParentOrderLine{TokenID: first.TokenID, ConfigVersion: first.ConfigVersion})
++	task.Status = TaskStatusFailure
++	for _, want := range []bool{true, false} {
++		won, err := task.CommitSettlement(TaskStatusInProgress, 0, true)
++		require.NoError(t, err)
++		assert.Equal(t, want, won)
++	}
++	assert.Equal(t, 7233334, ledgerKey(t, first.TokenID).RemainQuota)
++	assert.Equal(t, 4666667, ledgerKey(t, second.TokenID).RemainQuota)
++	assertLedgerBalances(t, p, 3099999, 11900001, 0)
++}
+diff --git a/model/subscription.go b/model/subscription.go
+index 29eb57c4987c9a5b78cbea940929188193b7327d..d0b2db625f4b7d484f0183cd90a19ad750c5a931 100644
+--- a/model/subscription.go
++++ b/model/subscription.go
+@@ -1516,7 +1516,14 @@ func postConsumeUserSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, del
+ 	if err := lockForUpdate(tx).Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
+ 		return err
+ 	}
++	return sub.applyQuotaDeltaTx(tx, delta)
++}
++
++func (sub *UserSubscription) applyQuotaDeltaTx(tx *gorm.DB, delta int64) error {
+ 	newUsed := sub.AmountUsed + delta
++	if delta > 0 && newUsed < sub.AmountUsed {
++		return ErrTaskFundingQuota
++	}
+ 	if newUsed < 0 {
+ 		newUsed = 0
+ 	}
+@@ -1524,5 +1531,5 @@ func postConsumeUserSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, del
+ 		return fmt.Errorf("subscription used exceeds total, used=%d total=%d: %w", newUsed, sub.AmountTotal, ErrTaskFundingQuota)
+ 	}
+ 	sub.AmountUsed = newUsed
+-	return tx.Save(&sub).Error
++	return tx.Save(sub).Error
+ }
+diff --git a/model/task.go b/model/task.go
+index 9bc6ece61e5557cd7312e5ef3d43f56ee19b943a..eb0790f7eb62342b86946fa71b5089843b6cfdc5 100644
+--- a/model/task.go
++++ b/model/task.go
+@@ -430,7 +430,14 @@ func (t *Task) UpdateQuota() error {
+ // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
+ // zero rows, which silently bypasses the CAS guard.
+ func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
+-	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
++	return t.updateWithStatusTx(DB, fromStatus)
++}
++
++func (t *Task) updateWithStatusTx(tx *gorm.DB, fromStatus TaskStatus) (bool, error) {
++	if t.ID <= 0 {
++		return false, gorm.ErrRecordNotFound
++	}
++	result := tx.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
+ 	if result.Error != nil {
+ 		return false, result.Error
+ 	}
+diff --git a/model/task_settlement.go b/model/task_settlement.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae20c204132ed5143373f061650a562fdcf58357
+--- /dev/null
++++ b/model/task_settlement.go
+@@ -0,0 +1,127 @@
++package model
++
++import (
++	"errors"
++	"fmt"
++
++	"github.com/QuantumNous/new-api/common"
++	"gorm.io/gorm"
++)
++
++// CommitSettlement commits the observed result and both balances together.
++// A failed update leaves the original task eligible for the next poll.
++func (t *Task) CommitSettlement(from TaskStatus, final int, restoreToken bool) (bool, error) {
++	if t.ID <= 0 || t.UserId <= 0 || t.Quota < 0 || t.Quota > common.MaxQuota || final < 0 || final > common.MaxQuota {
++		return false, ErrTaskFundingQuota
++	}
++	if t.PrivateData.Settlement != nil {
++		return false, nil
++	}
++	tokenID := t.PrivateData.TokenId
++	if tokenID == 0 {
++		tokenID = t.TokenId
++	} else if t.TokenId != 0 && t.TokenId != tokenID {
++		return false, ErrTaskTokenQuota
++	}
++	delta := final - t.Quota
++	walletID := t.UserId
++	if t.PrivateData.BillingSource == "subscription" && t.PrivateData.SubscriptionId > 0 {
++		walletID = 0
++	}
++	adjustToken := restoreToken && tokenID > 0 && delta != 0
++	var key string
++	var cache nativeCreditSnapshot
++	if common.RedisEnabled && delta != 0 {
++		if adjustToken {
++			token, err := GetTokenById(tokenID)
++			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
++				return false, err
++			}
++			if err == nil {
++				key = TokenQuotaKey(token.Id, token.Key, token.ParentID > 0)
++			}
++		}
++		cache = captureNativeCredit(walletID, key)
++		defer cache.release()
++	}
++
++	next := *t
++	next.PrivateData.TokenId = tokenID
++	receipt := &TaskSettlement{OriginalQuota: t.Quota, FinalQuota: final}
++	next.PrivateData.Settlement = receipt
++	if final > 0 {
++		next.Quota = final
++	}
++	var token *Token
++	var won bool
++	err := DB.Transaction(func(tx *gorm.DB) error {
++		var saved Task
++		if err := lockForUpdate(tx).Omit("data").First(&saved, t.ID).Error; err != nil {
++			return err
++		}
++		if saved.Status != from || saved.PrivateData.Settlement != nil {
++			return nil
++		}
++		if saved.UserId != t.UserId || saved.TaskID != t.TaskID || saved.Quota != t.Quota ||
++			saved.ChannelId != t.ChannelId || saved.TokenId != t.TokenId || saved.PrivateData.ManagedToken != t.PrivateData.ManagedToken ||
++			saved.PrivateData.TokenId != t.PrivateData.TokenId ||
++			saved.PrivateData.BillingSource != t.PrivateData.BillingSource ||
++			saved.PrivateData.SubscriptionId != t.PrivateData.SubscriptionId {
++			return errors.New("task billing identity changed")
++		}
++		if delta != 0 {
++			parentID := 0
++			if saved.PrivateData.ManagedToken {
++				var owner User
++				if err := lockForUpdate(tx).Select("id", "parent_id").Where("id = ?", t.UserId).First(&owner).Error; err != nil {
++					return err
++				}
++				if owner.ParentID <= 0 || walletID == 0 || tokenID <= 0 {
++					return ErrTaskFundingQuota
++				}
++				parentID = owner.ParentID
++			}
++			if err := t.settleFundingTx(tx, walletID, parentID, delta); err != nil {
++				return err
++			}
++			if adjustToken {
++				var err error
++				token, err = settleTaskTokenTx(tx, t.UserId, tokenID, parentID, delta)
++				if err != nil {
++					return err
++				}
++				receipt.TokenAdjusted = token != nil
++				receipt.TokenMissing = token == nil
++			}
++		}
++		ok, err := next.updateWithStatusTx(tx, from)
++		if err != nil {
++			return err
++		}
++		if !ok {
++			return errors.New("task changed during settlement")
++		}
++		won = true
++		return nil
++	})
++	if err != nil || !won {
++		return false, err
++	}
++	*t = next
++	if receipt.TokenMissing {
++		common.SysLog(fmt.Sprintf("task %d settled without deleted token %d", t.ID, tokenID))
++	}
++	cache.sync(walletID, -int64(delta), token)
++	return true, nil
++}
++
++func (t *Task) settleFundingTx(tx *gorm.DB, walletID, parentID, delta int) error {
++	if walletID == 0 {
++		var sub UserSubscription
++		if err := lockForUpdate(tx).Where("id = ? AND user_id = ?", t.PrivateData.SubscriptionId, t.UserId).First(&sub).Error; err != nil {
++			return err
++		}
++		return sub.applyQuotaDeltaTx(tx, int64(delta))
++	}
++	return settleWalletTx(tx, walletID, parentID, delta)
++}
+diff --git a/model/task_settlement_test.go b/model/task_settlement_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ba559a94226cd1a54821b84344c4adec2bd1d97
+--- /dev/null
++++ b/model/task_settlement_test.go
+@@ -0,0 +1,142 @@
++package model
++
++import (
++	"errors"
++	"strconv"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"gorm.io/gorm"
++)
++
++// 模拟早期 026 留存的表。新安装不创建，生产恢复只处理有可信凭据的历史记录。
++type legacyTaskCharge struct {
++	ID        int
++	TokenID   int
++	OrderID   string
++	Status    string
++	NetQuota  int64
++	Async     bool
++	UpdatedAt int64
++}
++
++func (legacyTaskCharge) TableName() string { return "parent_charges" }
++
++func TestTaskSettlementManagedRecoveryRetriesKnownFailure(t *testing.T) {
++	p := setupParentLedger(t)
++	require.False(t, DB.Migrator().HasTable("parent_charges"))
++	require.NoError(t, recoverParentCharges(t.Context()))
++	require.NoError(t, DB.AutoMigrate(&legacyTaskCharge{}))
++	depositLedger(t, p, "60")
++	order := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"})
++	token := ledgerKey(t, order.Items[0].TokenID)
++	task := debitParentTestTask(t, token, 12)
++	task.Status, task.PrivateData.ManagedOutcome = TaskStatusFailure, "refunded"
++	require.NoError(t, task.Update())
++	charge := legacyTaskCharge{TokenID: token.Id, OrderID: task.TaskID, Async: true, Status: "pending", NetQuota: 12}
++	require.NoError(t, DB.Create(&charge).Error)
++	probeErr := errors.New("private metadata error")
++	require.NoError(t, DB.Callback().Row().Before("gorm:row").Register("test:legacy_probe", func(tx *gorm.DB) {
++		tx.AddError(probeErr)
++	}))
++	err := RecoverParentLedger(t.Context())
++	require.NoError(t, DB.Callback().Row().Remove("test:legacy_probe"))
++	require.ErrorIs(t, err, probeErr)
++	assert.Contains(t, err.Error(), "检查历史扣款表")
++	assert.NotContains(t, err.Error(), probeErr.Error())
++	require.NoError(t, DB.First(&charge, charge.ID).Error)
++	assert.Equal(t, "pending", charge.Status)
++	assert.Equal(t, token.RemainQuota-12, ledgerKey(t, token.Id).RemainQuota)
++
++	require.NoError(t, DB.Model(&token).Update("parent_id", p.ParentID+1).Error)
++	for range 2 {
++		err := recoverParentCharges(t.Context())
++		require.Error(t, err)
++		assert.Contains(t, err.Error(), "历史任务")
++		assert.Contains(t, err.Error(), "task_id="+strconv.FormatInt(task.ID, 10))
++		assert.NotContains(t, err.Error(), token.Key)
++		assert.Equal(t, token.RemainQuota-12, ledgerKey(t, token.Id).RemainQuota)
++	}
++	require.NoError(t, DB.Model(&token).Update("parent_id", p.ParentID).Error)
++	for range 2 {
++		require.NoError(t, recoverParentCharges(t.Context()))
++		assert.Equal(t, token.RemainQuota, ledgerKey(t, token.Id).RemainQuota)
++	}
++	require.NoError(t, DB.First(&charge, charge.ID).Error)
++	assert.Equal(t, "refunded", charge.Status)
++	assert.Zero(t, charge.NetQuota)
++	assertLedgerBalances(t, p, 0, 500000, 0)
++}
++
++func TestTaskSettlementConcurrentTerminalWriters(t *testing.T) {
++	setupParentLedger(t)
++	u := User{Id: 48, Username: "task", AffCode: "task", Quota: 88}
++	k := Token{Id: 48, UserId: u.Id, Key: common.GetUUID(), RemainQuota: 88, UsedQuota: 12}
++	require.NoError(t, DB.Create(&u).Error)
++	require.NoError(t, DB.Create(&k).Error)
++	task := Task{TaskID: "local", UserId: u.Id, TokenId: k.Id, Status: TaskStatusInProgress, Quota: 12,
++		PrivateData: TaskPrivateData{TokenId: k.Id, BillingSource: "wallet"}}
++	require.NoError(t, DB.Create(&task).Error)
++	type outcome struct {
++		won bool
++		err error
++	}
++	start, finished := make(chan struct{}), make(chan outcome, 2)
++	for range 2 {
++		go func(next Task) {
++			<-start
++			next.Status = TaskStatusFailure
++			won, err := next.CommitSettlement(TaskStatusInProgress, 0, true)
++			finished <- outcome{won, err}
++		}(task)
++	}
++	close(start)
++	first, second := <-finished, <-finished
++	require.NoError(t, first.err)
++	require.NoError(t, second.err)
++	assert.NotEqual(t, first.won, second.won)
++	var saved Task
++	require.NoError(t, DB.First(&saved, task.ID).Error)
++	assert.EqualValues(t, TaskStatusFailure, saved.Status)
++	require.NotNil(t, saved.PrivateData.Settlement)
++	assert.Equal(t, 12, saved.PrivateData.Settlement.OriginalQuota)
++	assert.True(t, saved.PrivateData.Settlement.TokenAdjusted)
++	require.NoError(t, DB.First(&u, u.Id).Error)
++	assert.Equal(t, 100, u.Quota)
++	assert.Equal(t, 100, ledgerKey(t, k.Id).RemainQuota)
++	assert.Zero(t, ledgerKey(t, k.Id).UsedQuota)
++}
++
++func TestTaskSettlementCachePreservesPendingBatch(t *testing.T) {
++	setupParentCache(t)
++	t.Cleanup(func() { require.NoError(t, common.RDB.Close()) })
++	u := User{Id: 49, Username: "cached", Quota: 88}
++	k := Token{Id: 49, UserId: u.Id, Key: common.GetUUID(), Status: common.TokenStatusEnabled, RemainQuota: 88, UsedQuota: 12}
++	require.NoError(t, DB.Create(&u).Error)
++	require.NoError(t, DB.Create(&k).Error)
++	require.NoError(t, populateUserCache(u))
++	require.NoError(t, cacheSetToken(k))
++	require.NoError(t, cacheNativeBatchQuota(BatchUpdateTypeUserQuota, u.Id, "", -7))
++	require.NoError(t, cacheNativeBatchQuota(BatchUpdateTypeTokenQuota, k.Id, k.Key, -7))
++	task := Task{TaskID: "cached", UserId: u.Id, TokenId: k.Id, Status: TaskStatusInProgress, Quota: 12}
++	require.NoError(t, DB.Create(&task).Error)
++	task.Status = TaskStatusFailure
++	stale := task
++	won, err := task.CommitSettlement(TaskStatusInProgress, 0, true)
++	require.NoError(t, err)
++	require.True(t, won)
++	won, err = stale.CommitSettlement(TaskStatusInProgress, 0, true)
++	require.NoError(t, err)
++	require.False(t, won)
++	wallet, err := cacheGetUserBase(u.Id)
++	require.NoError(t, err)
++	token, err := cacheGetTokenByKey(k.Key)
++	require.NoError(t, err)
++	assert.Equal(t, 93, wallet.Quota)
++	assert.Equal(t, 93, token.RemainQuota)
++	require.NoError(t, DB.First(&u, u.Id).Error)
++	assert.Equal(t, 100, u.Quota)
++	assert.Equal(t, 100, ledgerKey(t, k.Id).RemainQuota)
++}
+diff --git a/relay/parent_video_test.go b/relay/parent_video_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0115d0f7cb54d682e0b8d62db13153410c122980
+--- /dev/null
++++ b/relay/parent_video_test.go
+@@ -0,0 +1,158 @@
++package relay
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"sync/atomic"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
++	"github.com/QuantumNous/new-api/service"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestTaskSettlementVideoPollRetriesTemporaryErrors(t *testing.T) {
++	previous, limit := service.GetTaskAdaptorFunc, constant.TaskQueryLimit
++	restore, cache := common.TaskRefundRestoreTokenQuota, common.MemoryCacheEnabled
++	t.Cleanup(func() {
++		service.GetTaskAdaptorFunc, constant.TaskQueryLimit = previous, limit
++		common.TaskRefundRestoreTokenQuota, common.MemoryCacheEnabled = restore, cache
++	})
++	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor {
++		return GetTaskAdaptor(platform)
++	}
++	constant.TaskQueryLimit = 10
++	common.TaskRefundRestoreTokenQuota, common.MemoryCacheEnabled = true, false
++	for _, tc := range []struct {
++		name          string
++		channel, code int
++		first, final  string
++		status        model.TaskStatus
++		balance       int
++	}{
++		{"rate limited", constant.ChannelTypeOpenAI, 429, `{"error":{"code":"429","message":"rate limited"}}`, `{"status":"completed"}`, model.TaskStatusSuccess, 900},
++		{"unavailable", constant.ChannelTypeSora, 503, `{"error":{"message":"unavailable"}}`, `{"status":"failed","error":{"message":"render failed"}}`, model.TaskStatusFailure, 1000},
++		{"gateway timeout", constant.ChannelTypeSora, 504, `{"message":"gateway timeout"}`, `{"status":"completed"}`, model.TaskStatusSuccess, 900},
++		{"request timeout", constant.ChannelTypeOpenAI, 408, `{"error":{"message":"timeout"}}`, `{"status":"completed"}`, model.TaskStatusSuccess, 900},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			db := managedRelayDB(t)
++			var queries atomic.Int32
++			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				assert.Equal(t, http.MethodGet, r.Method)
++				assert.Equal(t, "/v1/videos/video_123", r.URL.Path)
++				if queries.Add(1) == 1 {
++					w.WriteHeader(tc.code)
++					_, _ = io.WriteString(w, tc.first)
++					return
++				}
++				_, _ = io.WriteString(w, tc.final)
++			}))
++			defer provider.Close()
++			require.NoError(t, db.Create(&model.Channel{Id: 1, Type: tc.channel, Key: "mock", BaseURL: &provider.URL}).Error)
++			task := model.Task{
++				UserId: 1, TokenId: 1, ChannelId: 1, Quota: 100, TaskID: "task_video", SubmitTime: common.GetTimestamp(),
++				Platform: constant.TaskPlatform(strconv.Itoa(tc.channel)), Status: model.TaskStatusInProgress,
++				PrivateData: model.TaskPrivateData{ManagedToken: true, TokenId: 1, UpstreamTaskID: "video_123"},
++			}
++			require.NoError(t, db.Create(&task).Error)
++			require.NoError(t, model.TaskQuotaAccount{UserID: 1, TokenID: 1}.Adjust(100))
++			service.RunTaskPollingOnce(t.Context(), nil)
++			var pending model.Task
++			require.NoError(t, db.First(&pending, task.ID).Error)
++			require.EqualValues(t, model.TaskStatusInProgress, pending.Status)
++			assert.Nil(t, pending.PrivateData.Settlement)
++			var user model.User
++			var token model.Token
++			require.NoError(t, db.First(&user, 1).Error)
++			require.NoError(t, db.First(&token, 1).Error)
++			assert.Equal(t, 900, user.Quota)
++			assert.Equal(t, 900, token.RemainQuota)
++
++			service.RunTaskPollingOnce(t.Context(), nil)
++			service.RunTaskPollingOnce(t.Context(), nil)
++			require.NoError(t, db.First(&pending, task.ID).Error)
++			require.NoError(t, db.First(&user, 1).Error)
++			require.NoError(t, db.First(&token, 1).Error)
++			assert.EqualValues(t, 2, queries.Load())
++			assert.Equal(t, tc.status, pending.Status)
++			require.NotNil(t, pending.PrivateData.Settlement)
++			assert.Equal(t, 100, pending.PrivateData.Settlement.OriginalQuota)
++			assert.Equal(t, 1000-tc.balance, pending.PrivateData.Settlement.FinalQuota)
++			assert.Equal(t, tc.status == model.TaskStatusFailure, pending.PrivateData.Settlement.TokenAdjusted)
++			assert.Equal(t, tc.balance, user.Quota)
++			assert.Equal(t, tc.balance, token.RemainQuota)
++		})
++	}
++}
++
++func TestManagedVideoRealtimeFirstTerminalResult(t *testing.T) {
++	for _, tc := range []struct {
++		name, response, status string
++		httpStatus, final      int
++	}{
++		{"success", `{"name":"operations/demo","done":true,"response":{}}`, model.TaskStatusSuccess, 200, 100},
++		{"failure", `{"name":"operations/demo","done":true,"error":{"message":"provider refused"}}`, model.TaskStatusFailure, 200, 0},
++		{"status query unavailable", `{"error":{"message":"query failed"}}`, model.TaskStatusInProgress, 502, 100},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			db := managedRelayDB(t)
++			var queries atomic.Int32
++			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				query := queries.Add(1)
++				assert.Equal(t, http.MethodGet, r.Method)
++				assert.Equal(t, "original-channel-key", r.Header.Get("x-goog-api-key"))
++				w.WriteHeader(tc.httpStatus)
++				if query > 1 {
++					_, _ = io.WriteString(w, `{"name":"operations/demo","done":false}`)
++					return
++				}
++				_, _ = io.WriteString(w, tc.response)
++			}))
++			defer provider.Close()
++			require.NoError(t, db.Create(&model.Channel{Id: 1, Type: constant.ChannelTypeGemini, Key: "replacement-key", BaseURL: &provider.URL}).Error)
++			task := model.Task{
++				UserId: 1, TokenId: 1, ChannelId: 1, Quota: 100, TaskID: "video-realtime",
++				Platform: constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeGemini)), Status: model.TaskStatusInProgress,
++				PrivateData: model.TaskPrivateData{Key: "original-channel-key", ManagedToken: true, TokenId: 1, UpstreamTaskID: taskcommon.EncodeLocalTaskID("operations/demo")},
++			}
++			require.NoError(t, db.Create(&task).Error)
++			oldRestore := common.TaskRefundRestoreTokenQuota
++			common.TaskRefundRestoreTokenQuota = true
++			t.Cleanup(func() { common.TaskRefundRestoreTokenQuota = oldRestore })
++			require.NoError(t, model.TaskQuotaAccount{UserID: 1, TokenID: 1, TokenKey: model.TokenQuotaKey(1, "testkey", true)}.Adjust(100))
++			stale := task
++			tryRealtimeFetch(context.Background(), &task, false)
++			assert.EqualValues(t, 1, queries.Load())
++			var saved model.Task
++			require.NoError(t, db.First(&saved, task.ID).Error)
++			assert.EqualValues(t, tc.status, saved.Status)
++			if tc.status != model.TaskStatusInProgress {
++				// A later response cannot roll back the first committed result.
++				tryRealtimeFetch(context.Background(), &stale, true)
++				assert.Equal(t, saved.Status, stale.Status)
++				assert.Equal(t, saved.PrivateData.Settlement, stale.PrivateData.Settlement)
++			}
++			var user model.User
++			var token model.Token
++			require.NoError(t, db.First(&user, 1).Error)
++			require.NoError(t, db.First(&token, 1).Error)
++			assert.Equal(t, 1000-tc.final, user.Quota)
++			assert.Equal(t, 1000-tc.final, token.RemainQuota)
++			assert.Equal(t, tc.final, token.UsedQuota)
++			if tc.status == model.TaskStatusFailure {
++				require.NotNil(t, saved.PrivateData.Settlement)
++				assert.Equal(t, 100, saved.PrivateData.Settlement.OriginalQuota)
++				assert.Zero(t, saved.PrivateData.Settlement.FinalQuota)
++				assert.True(t, saved.PrivateData.Settlement.TokenAdjusted)
++			}
++		})
++	}
++}
+diff --git a/relay/relay_task.go b/relay/relay_task.go
+index 09925f8a92fe5fde5f9190e2e023ac9bf84b91e9..aa534c8b616ff6f9330feecedac7dfb9c11dfb6a 100644
+--- a/relay/relay_task.go
++++ b/relay/relay_task.go
+@@ -2,6 +2,7 @@ package relay
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -14,9 +15,9 @@ import (
+ 	"github.com/QuantumNous/new-api/common"
+ 	"github.com/QuantumNous/new-api/constant"
+ 	"github.com/QuantumNous/new-api/dto"
++	"github.com/QuantumNous/new-api/logger"
+ 	"github.com/QuantumNous/new-api/model"
+ 	"github.com/QuantumNous/new-api/relay/channel"
+-	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
+ 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+ 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+ 	"github.com/QuantumNous/new-api/relay/helper"
+@@ -251,7 +252,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
+ 		return nil, service.TaskErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
+ 	}
+ 	if resp != nil && resp.StatusCode != http.StatusOK {
+-		responseBody, _ := io.ReadAll(resp.Body)
++		defer resp.Body.Close()
++		responseBody, readErr := io.ReadAll(resp.Body)
++		if readErr != nil {
++			return nil, service.TaskErrorWrapper(readErr, taskFetchFailureCode, http.StatusBadGateway)
++		}
+ 		code := extractTaskUpstreamErrorCode(responseBody)
+ 		if code == "" {
+ 			code = taskFetchFailureCode
+@@ -355,6 +360,7 @@ func taskExplicitRejectionType(raw json.RawMessage) string {
+ func isTaskExplicitRejectionCode(code string) bool {
+ 	switch strings.ToLower(code) {
+ 	case "400", "401", "402", "403", "422", "451",
++		"authentication_error", "not_found_error", "permission_error", "tokens_limit_reached",
+ 		"access_denied", "account_deactivated", "bad_request", "billing_hard_limit_reached",
+ 		"build_request_failed", "channel_disabled", "channel_not_found", "content_policy_violation",
+ 		"duration_out_of_range", "gen_relay_info_failed", "get_channel_failed", "group_not_found",
+@@ -521,7 +527,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
+ 	isOpenAIVideoAPI := strings.HasPrefix(c.Request.RequestURI, "/v1/videos/")
+ 
+ 	// Gemini/Vertex 支持实时查询：用户 fetch 时直接从上游拉取最新状态
+-	if realtimeResp := tryRealtimeFetch(originTask, isOpenAIVideoAPI); len(realtimeResp) > 0 {
++	if realtimeResp := tryRealtimeFetch(c.Request.Context(), originTask, isOpenAIVideoAPI); len(realtimeResp) > 0 {
+ 		respBody = realtimeResp
+ 		return
+ 	}
+@@ -560,7 +566,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
+ // tryRealtimeFetch 尝试从上游实时拉取 Gemini/Vertex 任务状态。
+ // 仅当渠道类型为 Gemini 或 Vertex 时触发；其他渠道或出错时返回 nil。
+ // 当非 OpenAI Video API 时，还会构建自定义格式的响应体。
+-func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
++func tryRealtimeFetch(ctx context.Context, task *model.Task, isOpenAIVideoAPI bool) []byte {
+ 	channelModel, err := model.GetChannelById(task.ChannelId, true)
+ 	if err != nil {
+ 		return nil
+@@ -579,7 +585,12 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
+ 		return nil
+ 	}
+ 
+-	resp, err := adaptor.FetchTask(baseURL, channelModel.Key, map[string]any{
++	key := common.GetStringIfEmpty(task.PrivateData.Key, channelModel.Key)
++	adaptor.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
++		ChannelType: channelModel.Type, ChannelId: channelModel.Id, ChannelBaseUrl: baseURL,
++		ApiKey: key, ChannelSetting: channelModel.GetSetting(), HeadersOverride: channelModel.GetHeaderOverride(),
++	}})
++	resp, err := adaptor.FetchTask(baseURL, key, map[string]any{
+ 		"task_id": task.GetUpstreamTaskID(),
+ 		"action":  task.Action,
+ 	}, proxy)
+@@ -587,6 +598,9 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
+ 		return nil
+ 	}
+ 	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return nil
++	}
+ 	body, err := io.ReadAll(resp.Body)
+ 	if err != nil {
+ 		return nil
+@@ -597,27 +611,12 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
+ 		return nil
+ 	}
+ 
+-	snap := task.Snapshot()
+-
+-	// 将上游最新状态更新到 task
+-	if ti.Status != "" {
+-		task.Status = model.TaskStatus(ti.Status)
+-	}
+-	if ti.Progress != "" {
+-		task.Progress = ti.Progress
+-	}
+-	if strings.HasPrefix(ti.Url, "data:") {
+-		// data: URI — kept in Data, not ResultURL
+-	} else if ti.Url != "" {
+-		task.PrivateData.ResultURL = ti.Url
+-	} else if task.Status == model.TaskStatusSuccess {
+-		// No URL from adaptor — construct proxy URL using public task ID
+-		task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
+-	}
+-
+-	if !snap.Equal(task.Snapshot()) {
+-		_, _ = task.UpdateWithStatus(snap.Status)
++	updated := *task
++	if err := service.ApplyVideoTaskResult(ctx, adaptor, &updated, ti, body); err != nil {
++		logger.LogWarn(ctx, fmt.Sprintf("video task %s status update pending: %v", task.TaskID, err))
++		return nil
+ 	}
++	*task = updated
+ 
+ 	// OpenAI Video API 由调用者的 ConvertToOpenAIVideo 分支处理
+ 	if isOpenAIVideoAPI {
+diff --git a/scripts/verify_patches.sh b/scripts/verify_patches.sh
+index c04a126858fbd1b319de3ddec16d1cc87ba55b67..201d81a9b047b47c2f16a0fa3cc3c53c69bcf0d6 100644
+--- a/scripts/verify_patches.sh
++++ b/scripts/verify_patches.sh
+@@ -167,8 +167,8 @@ run_replay_check "验证 026 母账号超管授权与接口" bun test \
+ run_replay_check "编译 default 前端" bun run --cwd web/default build:check
+ run_replay_check "编译 classic 前端" bun run --cwd web/classic build
+ run_replay_check "编译 patch 重放后的 Go 项目" go build ./...
+-run_replay_check "验证 025/026 任务拒绝、母账号授权、受管账本与派发" \
+-  go test ./model ./controller ./middleware ./service ./relay ./router -run '(Parent|Managed|VideoProxy|SunoResumedProgress|ExtractTaskUpstreamErrorCode|TaskChannelSelectionError|RelayTaskPreservesUpstreamErrorWhenRetryHasNoChannel)' -count=1
++run_replay_check "验证 025/026/028 任务拒绝、母账号授权、受管账本与异步结算" \
++  go test ./model ./controller ./middleware ./service ./relay ./router -run '(Parent|Managed|TaskSettlement|VideoProxy|SunoResumedProgress|ExtractTaskUpstreamErrorCode|TaskChannelSelectionError|RelayTaskPreservesUpstreamErrorWhenRetryHasNoChannel)' -count=1
+ 
+ test_pids=()
+ run_replay_check "验证 001/008/020/021/023/024 API Key 自助、任务、日志与渠道取钥" \
+diff --git a/service/parent_task_settlement_test.go b/service/parent_task_settlement_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f07635e5f5d9161777b2cfe7d985c07edce6cadb
+--- /dev/null
++++ b/service/parent_task_settlement_test.go
+@@ -0,0 +1,228 @@
++package service
++
++import (
++	"context"
++	"io"
++	"math"
++	"net/http"
++	"strings"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	"github.com/QuantumNous/new-api/model"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/QuantumNous/new-api/setting/ratio_setting"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func seedManagedPendingTask(t *testing.T) *model.Task {
++	t.Helper()
++	seedManagedBilling(t, 1000)
++	seedVideoChannel(t, 1, constant.ChannelTypeSora, "http://mock.test")
++	task := makeTask(1, 1, 100, 1, BillingSourceWallet, 0)
++	task.TaskID, task.TokenId, task.PrivateData.ManagedToken = "managed-task", 1, true
++	task.Platform = constant.TaskPlatformSuno
++	task.Progress = "100%"
++	task.SubmitTime = 100
++	require.NoError(t, model.DB.Create(task).Error)
++	setRestoreTokenQuotaOnRefund(t, true)
++	require.NoError(t, model.TaskQuotaAccount{UserID: 1, TokenID: 1, TokenKey: model.TokenQuotaKey(1, "session-secret", true)}.Adjust(task.Quota))
++	return task
++}
++
++func TestManagedTaskQuotaSaturationUsesNativeSettlement(t *testing.T) {
++	for _, path := range []string{"poll", "adjustment"} {
++		t.Run(path, func(t *testing.T) {
++			task := seedManagedPendingTask(t)
++			if path == "poll" {
++				original := ratio_setting.ModelRatio2JSONString()
++				t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(original)) })
++				require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":3}`))
++				result := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, TotalTokens: common.MaxQuota}
++				stale := *task
++				for _, reader := range []*model.Task{task, &stale} {
++					require.NoError(t, ApplyVideoTaskResult(context.Background(), &mockAdaptor{}, reader, result, []byte("{}")))
++				}
++				var saved model.Task
++				require.NoError(t, model.DB.First(&saved, task.ID).Error)
++				require.NotNil(t, saved.PrivateData.Settlement)
++				assert.Equal(t, common.MaxQuota, saved.PrivateData.Settlement.FinalQuota)
++			} else {
++				quota, clamp := common.QuotaFromFloatChecked(math.Inf(1))
++				RecalculateTaskQuota(context.Background(), task, quota, "adjustment", clamp)
++			}
++			assert.Equal(t, 1000-common.MaxQuota, getUserQuota(t, 1))
++			assert.Equal(t, 1000-common.MaxQuota, getTokenRemainQuota(t, 1))
++			var logs []model.Log
++			require.NoError(t, model.DB.Find(&logs).Error)
++			require.Len(t, logs, 1)
++			assert.Equal(t, model.LogTypeConsume, logs[0].Type)
++			assert.Equal(t, task.TaskID, logs[0].RequestId)
++			assert.Equal(t, common.MaxQuota-100, logs[0].Quota)
++			var marker struct {
++				TaskID string `json:"task_id"`
++				Admin  struct {
++					Clamp struct {
++						Kind string `json:"kind"`
++					} `json:"quota_saturation"`
++				} `json:"admin_info"`
++			}
++			require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &marker))
++			assert.Equal(t, task.TaskID, marker.TaskID)
++			assert.Equal(t, "overflow", marker.Admin.Clamp.Kind)
++		})
++	}
++}
++
++func TestManagedTaskRollbackBeforeRetryAfterRotation(t *testing.T) {
++	task := seedManagedPendingTask(t)
++	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", 1).Updates(map[string]any{"key": "replacement", "credential_version": 2}).Error)
++	require.NoError(t, model.DB.Exec("CREATE TRIGGER fail_managed_refund BEFORE UPDATE OF remain_quota ON tokens BEGIN SELECT RAISE(ABORT, 'refund fault'); END").Error)
++	t.Cleanup(func() { require.NoError(t, model.DB.Exec("DROP TRIGGER IF EXISTS fail_managed_refund").Error) })
++	result := &relaycommon.TaskInfo{Status: model.TaskStatusFailure, Reason: "failed"}
++	require.Error(t, ApplyVideoTaskResult(t.Context(), &mockAdaptor{}, task, result, []byte("{}")))
++	assert.Equal(t, 900, getUserQuota(t, 1))
++	assert.Equal(t, 900, getTokenRemainQuota(t, 1))
++	assert.Zero(t, countLogs(t))
++	require.NoError(t, model.DB.Exec("DROP TRIGGER fail_managed_refund").Error)
++	retry := model.GetAllUnFinishSyncTasks(1)
++	require.Len(t, retry, 1)
++	for _, reader := range []*model.Task{retry[0], task} {
++		require.NoError(t, ApplyVideoTaskResult(t.Context(), &mockAdaptor{}, reader, result, []byte("{}")))
++		require.NotNil(t, reader.PrivateData.Settlement)
++		assert.True(t, reader.PrivateData.Settlement.TokenAdjusted)
++	}
++	assert.Equal(t, 1000, getUserQuota(t, 1))
++	assert.Equal(t, 1000, getTokenRemainQuota(t, 1))
++	assert.EqualValues(t, 1, countLogs(t))
++}
++
++type sunoResultAdaptor struct {
++	mockAdaptor
++	body string
++}
++
++func (a *sunoResultAdaptor) FetchTask(string, string, map[string]any, string) (*http.Response, error) {
++	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(a.body))}, nil
++}
++
++func TestManagedSunoProgressIsNotASettlementDecision(t *testing.T) {
++	task := seedManagedPendingTask(t)
++	original := GetTaskAdaptorFunc
++	t.Cleanup(func() { GetTaskAdaptorFunc = original })
++	adaptor := &sunoResultAdaptor{}
++	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return adaptor }
++	for _, status := range []string{"IN_PROGRESS", "FAILURE"} {
++		require.True(t, model.HasUnfinishedSyncTasks())
++		require.Len(t, model.GetTimedOutUnfinishedTasks(200, 10), 1)
++		rows := model.GetAllUnFinishSyncTasks(10)
++		require.Len(t, rows, 1)
++		adaptor.body = `{"code":"success","data":[{"task_id":"managed-task","status":"` + status + `"}]}`
++		require.NoError(t, updateSunoTasks(context.Background(), 1, []string{task.TaskID}, map[string]*model.Task{task.TaskID: rows[0]}))
++		if status == model.TaskStatusInProgress {
++			assert.Equal(t, 900, getTokenRemainQuota(t, 1))
++			assert.Nil(t, rows[0].PrivateData.Settlement)
++		}
++	}
++	assert.False(t, model.HasUnfinishedSyncTasks())
++	assert.Empty(t, model.GetTimedOutUnfinishedTasks(200, 10))
++	assert.Equal(t, 1000, getTokenRemainQuota(t, 1))
++	assert.Equal(t, 1000, getUserQuota(t, 1))
++}
++
++func TestSunoResumedProgressCannotRepeatLegacyRefund(t *testing.T) {
++	truncate(t)
++	setRestoreTokenQuotaOnRefund(t, true)
++	seedUser(t, 1, 1000)
++	seedToken(t, 1, 1, "legacy-suno", 1000)
++	seedVideoChannel(t, 1, constant.ChannelTypeSora, "http://mock.test")
++	task := makeTask(1, 1, 100, 1, BillingSourceWallet, 0)
++	task.TaskID, task.Platform = "legacy", constant.TaskPlatformSuno
++	task.Progress, task.FailReason = "100%", "previously refunded"
++	require.NoError(t, model.DB.Create(task).Error)
++	original := GetTaskAdaptorFunc
++	t.Cleanup(func() { GetTaskAdaptorFunc = original })
++	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor {
++		return &sunoResultAdaptor{body: `{"code":"success","data":[{"task_id":"legacy","status":"FAILURE","fail_reason":"final"}]}`}
++	}
++	require.NoError(t, updateSunoTasks(context.Background(), 1, []string{task.TaskID}, map[string]*model.Task{task.TaskID: task}))
++	assert.False(t, model.HasUnfinishedSyncTasks())
++	assert.Equal(t, 1000, getUserQuota(t, 1))
++	assert.Equal(t, 1000, getTokenRemainQuota(t, 1))
++}
++
++func TestManagedChannelLookupFailureDoesNotTerminateTasksOrOverwriteAResult(t *testing.T) {
++	task := seedManagedPendingTask(t)
++	require.NoError(t, model.DB.Where("id = ?", task.ChannelId).Delete(&model.Channel{}).Error)
++	regular := seedPollingTask(t, task.ChannelId, "regular", "regular-remote")
++	completed := seedPollingTask(t, task.ChannelId, "done", "done-remote")
++	require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", completed.ID).
++		Update("status", model.TaskStatusSuccess).Error)
++	tasks := map[string]*model.Task{task.TaskID: task, "regular-remote": regular, "done-remote": completed}
++	ids := []string{task.TaskID, "regular-remote", "done-remote"}
++	require.Error(t, updateVideoTasks(context.Background(), "test", task.ChannelId, ids, tasks))
++	require.Error(t, updateSunoTasks(context.Background(), task.ChannelId, ids, tasks))
++	for _, check := range []struct {
++		id     int64
++		status model.TaskStatus
++	}{
++		{task.ID, task.Status}, {regular.ID, regular.Status}, {completed.ID, model.TaskStatusSuccess},
++	} {
++		var saved model.Task
++		require.NoError(t, model.DB.First(&saved, check.id).Error)
++		assert.Equal(t, check.status, saved.Status)
++	}
++	require.NoError(t, ApplyVideoTaskResult(context.Background(), &mockAdaptor{}, task,
++		&relaycommon.TaskInfo{Status: model.TaskStatusFailure}, []byte("{}")))
++	assert.Equal(t, 1000, getTokenRemainQuota(t, 1))
++}
++
++func TestManagedTaskSettlementAfterRotationAndPause(t *testing.T) {
++	for _, tc := range []struct {
++		name      string
++		restore   bool
++		final     int
++		wantToken int
++	}{
++		{"failure", true, 0, 1000},
++		{"wallet only refund", false, 0, 900},
++		{"partial refund", false, 70, 930},
++		{"additional charge", true, 150, 850},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			task := seedManagedPendingTask(t)
++			setRestoreTokenQuotaOnRefund(t, tc.restore)
++			require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", 1).Updates(map[string]any{
++				"key": "rotated", "credential_version": 2, "status": common.TokenStatusDisabled, "managed_status": "paused", "archived": true,
++			}).Error)
++			stale := *task
++			for _, reader := range []*model.Task{task, &stale} {
++				if tc.final == 0 {
++					require.NoError(t, ApplyVideoTaskResult(context.Background(), &mockAdaptor{}, reader, &relaycommon.TaskInfo{Status: model.TaskStatusFailure}, []byte("{}")))
++				} else {
++					RecalculateTaskQuota(context.Background(), reader, tc.final, "reprice")
++				}
++			}
++			var token model.Token
++			require.NoError(t, model.DB.First(&token, 1).Error)
++			assert.Equal(t, 1000-tc.final, getUserQuota(t, 1))
++			assert.Equal(t, tc.wantToken, token.RemainQuota)
++			assert.Equal(t, common.TokenStatusDisabled, token.Status)
++			assert.Equal(t, "rotated", token.Key)
++			assert.True(t, token.Archived)
++			var logs []model.Log
++			require.NoError(t, model.LOG_DB.Where("request_id = ?", task.TaskID).Find(&logs).Error)
++			require.Len(t, logs, 1)
++			assert.Equal(t, 1, logs[0].TokenId)
++			if tc.final < 100 {
++				assert.Equal(t, model.LogTypeRefund, logs[0].Type)
++				assert.Equal(t, 100-tc.final, logs[0].Quota)
++			} else {
++				assert.Equal(t, model.LogTypeConsume, logs[0].Type)
++				assert.Equal(t, tc.final-100, logs[0].Quota)
++			}
++		})
++	}
++}
+diff --git a/service/task_billing.go b/service/task_billing.go
+index f9bea4acd5d17ea4ff807b246d3c3c4bc045c9ff..ad9a9c627612bed46f51ddcaca906698cf8f537c 100644
+--- a/service/task_billing.go
++++ b/service/task_billing.go
+@@ -78,54 +78,6 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
+ // 异步任务计费辅助函数
+ // ---------------------------------------------------------------------------
+ 
+-// resolveTokenKey 通过 TokenId 运行时获取令牌 Key（用于 Redis 缓存操作）。
+-// 如果令牌已被删除或查询失败，返回空字符串。
+-func resolveTokenKey(ctx context.Context, tokenId int, taskID string) string {
+-	token, err := model.GetTokenById(tokenId)
+-	if err != nil {
+-		logger.LogWarn(ctx, fmt.Sprintf("获取令牌 key 失败 (tokenId=%d, task=%s): %s", tokenId, taskID, err.Error()))
+-		return ""
+-	}
+-	return token.Key
+-}
+-
+-// taskIsSubscription 判断任务是否通过订阅计费。
+-func taskIsSubscription(task *model.Task) bool {
+-	return task.PrivateData.BillingSource == BillingSourceSubscription && task.PrivateData.SubscriptionId > 0
+-}
+-
+-// taskAdjustFunding 调整任务的资金来源（钱包或订阅），delta > 0 表示扣费，delta < 0 表示退还。
+-func taskAdjustFunding(task *model.Task, delta int) error {
+-	if taskIsSubscription(task) {
+-		return model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+-	}
+-	if delta > 0 {
+-		return model.DecreaseUserQuota(task.UserId, delta, false)
+-	}
+-	return model.IncreaseUserQuota(task.UserId, -delta, false)
+-}
+-
+-// taskAdjustTokenQuota 调整任务的令牌额度，delta > 0 表示扣费，delta < 0 表示退还。
+-// 需要通过 resolveTokenKey 运行时获取 key（不从 PrivateData 中读取）。
+-func taskAdjustTokenQuota(ctx context.Context, task *model.Task, delta int) {
+-	if task.PrivateData.TokenId <= 0 || delta == 0 {
+-		return
+-	}
+-	tokenKey := resolveTokenKey(ctx, task.PrivateData.TokenId, task.TaskID)
+-	if tokenKey == "" {
+-		return
+-	}
+-	var err error
+-	if delta > 0 {
+-		err = model.DecreaseTokenQuota(task.PrivateData.TokenId, tokenKey, delta)
+-	} else {
+-		err = model.IncreaseTokenQuota(task.PrivateData.TokenId, tokenKey, -delta)
+-	}
+-	if err != nil {
+-		logger.LogWarn(ctx, fmt.Sprintf("调整令牌额度失败 (delta=%d, task=%s): %s", delta, task.TaskID, err.Error()))
+-	}
+-}
+-
+ // taskBillingOther 从 task 的 BillingContext 构建日志 Other 字段。
+ func taskBillingOther(task *model.Task) map[string]interface{} {
+ 	other := make(map[string]interface{})
+@@ -175,38 +127,49 @@ func taskModelName(task *model.Task) string {
+ // 当异步任务失败时，将预扣的 quota 退还给用户（支持钱包和订阅）。
+ // 若启用 TASK_REFUND_RESTORE_TOKEN_QUOTA，则同时恢复令牌额度。
+ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) {
+-	quota := task.Quota
+-	if quota == 0 {
+-		return
++	if _, err := refundNativeTask(ctx, task, task.Status, reason); err != nil {
++		logger.LogError(ctx, fmt.Sprintf("task %s refund failed: %v", task.TaskID, err))
+ 	}
++}
+ 
+-	// 1. 退还资金来源（钱包或订阅）
+-	if err := taskAdjustFunding(task, -quota); err != nil {
+-		logger.LogWarn(ctx, fmt.Sprintf("退还资金来源失败 task %s: %s", task.TaskID, err.Error()))
+-		return
++func refundNativeTask(ctx context.Context, task *model.Task, from model.TaskStatus, reason string) (bool, error) {
++	quota := task.Quota
++	if quota == 0 {
++		if task.Status == from {
++			return false, nil
++		}
++		return task.UpdateWithStatus(from)
+ 	}
+-
+-	// 2. 按开关决定是否退还令牌额度
+-	if common.TaskRefundRestoreTokenQuota {
+-		taskAdjustTokenQuota(ctx, task, -quota)
++	restore := common.TaskRefundRestoreTokenQuota
++	won, err := task.CommitSettlement(from, 0, restore)
++	if err != nil || !won {
++		return false, err
+ 	}
+-
+-	// 3. 记录日志
+ 	other := taskBillingOther(task)
+ 	other["task_id"] = task.TaskID
+ 	other["reason"] = reason
+-	other["restore_token_quota"] = common.TaskRefundRestoreTokenQuota
++	other["restore_token_quota"] = restore
++	other["token_quota_restored"] = task.PrivateData.Settlement.TokenAdjusted
+ 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
+-		UserId:    task.UserId,
+-		LogType:   model.LogTypeRefund,
+-		Content:   "",
+-		ChannelId: task.ChannelId,
+-		ModelName: taskModelName(task),
+-		Quota:     quota,
+-		TokenId:   task.PrivateData.TokenId,
+-		Group:     task.Group,
+-		Other:     other,
++		ManagedOrderID: managedTaskOrderID(task),
++		UserId:         task.UserId,
++		LogType:        model.LogTypeRefund,
++		Content:        "",
++		ChannelId:      task.ChannelId,
++		ModelName:      taskModelName(task),
++		Quota:          quota,
++		TokenId:        task.PrivateData.TokenId,
++		Group:          task.Group,
++		Other:          other,
+ 	})
++	return true, nil
++}
++
++func managedTaskOrderID(task *model.Task) string {
++	if task.PrivateData.ManagedToken {
++		return task.TaskID
++	}
++	return ""
+ }
+ 
+ // RecalculateTaskQuota 通用的异步差额结算。
+@@ -217,37 +180,33 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
+ 	if actualQuota <= 0 {
+ 		return
+ 	}
++	if _, err := settleNativeTask(ctx, task, task.Status, actualQuota, reason, clamps...); err != nil {
++		logger.LogError(ctx, fmt.Sprintf("task %s adjustment failed: %v", task.TaskID, err))
++	}
++}
++
++func settleNativeTask(ctx context.Context, task *model.Task, from model.TaskStatus, actualQuota int, reason string, clamps ...*common.QuotaClamp) (bool, error) {
+ 	preConsumedQuota := task.Quota
+ 	quotaDelta := actualQuota - preConsumedQuota
+-
+ 	if quotaDelta == 0 {
+-		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 预扣费准确（%s，%s）",
+-			task.TaskID, logger.LogQuota(actualQuota), reason))
+-		return
+-	}
+-
+-	logger.LogInfo(ctx, fmt.Sprintf("任务 %s 差额结算：delta=%s（实际：%s，预扣：%s，%s）",
+-		task.TaskID,
+-		logger.LogQuota(quotaDelta),
+-		logger.LogQuota(actualQuota),
+-		logger.LogQuota(preConsumedQuota),
+-		reason,
+-	))
+-
+-	// 调整资金来源
+-	if err := taskAdjustFunding(task, quotaDelta); err != nil {
+-		logger.LogError(ctx, fmt.Sprintf("差额结算资金调整失败 task %s: %s", task.TaskID, err.Error()))
+-		return
++		if from == task.Status {
++			return false, nil
++		}
++		// 视频已在提交时足额扣款，回执与成功状态只需同一次条件更新。
++		next := *task
++		if next.Status == model.TaskStatusSuccess && preConsumedQuota > 0 && next.PrivateData.Settlement == nil {
++			next.PrivateData.Settlement = &model.TaskSettlement{OriginalQuota: preConsumedQuota, FinalQuota: actualQuota}
++		}
++		won, err := next.UpdateWithStatus(from)
++		if won {
++			*task = next
++		}
++		return won, err
+ 	}
+-
+-	// 调整令牌额度
+-	taskAdjustTokenQuota(ctx, task, quotaDelta)
+-
+-	task.Quota = actualQuota
+-	if err := task.UpdateQuota(); err != nil {
+-		logger.LogError(ctx, fmt.Sprintf("差额结算回写 quota 失败 task %s: %s", task.TaskID, err.Error()))
++	won, err := task.CommitSettlement(from, actualQuota, true)
++	if err != nil || !won {
++		return false, err
+ 	}
+-
+ 	var logType int
+ 	var logQuota int
+ 	if quotaDelta > 0 {
+@@ -267,25 +226,34 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
+ 		attachQuotaSaturationToOther(other, clamp)
+ 	}
+ 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
+-		UserId:    task.UserId,
+-		LogType:   logType,
+-		Content:   reason,
+-		ChannelId: task.ChannelId,
+-		ModelName: taskModelName(task),
+-		Quota:     logQuota,
+-		TokenId:   task.PrivateData.TokenId,
+-		Group:     task.Group,
+-		Other:     other,
+-		NodeName:  task.PrivateData.NodeName,
++		ManagedOrderID: managedTaskOrderID(task),
++		UserId:         task.UserId,
++		LogType:        logType,
++		Content:        reason,
++		ChannelId:      task.ChannelId,
++		ModelName:      taskModelName(task),
++		Quota:          logQuota,
++		TokenId:        task.PrivateData.TokenId,
++		Group:          task.Group,
++		Other:          other,
++		NodeName:       task.PrivateData.NodeName,
+ 	})
++	return true, nil
+ }
+ 
+ // RecalculateTaskQuotaByTokens 根据实际 token 消耗重新计费（异步差额结算）。
+ // 当任务成功且返回了 totalTokens 时，根据模型倍率和分组倍率重新计算实际扣费额度，
+ // 与预扣费的差额进行补扣或退还。支持钱包和订阅计费来源。
+ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTokens int) {
++	actualQuota, reason, clamp := taskQuotaByTokens(task, totalTokens)
++	if actualQuota > 0 || clamp != nil {
++		RecalculateTaskQuota(ctx, task, actualQuota, reason, clamp)
++	}
++}
++
++func taskQuotaByTokens(task *model.Task, totalTokens int) (int, string, *common.QuotaClamp) {
+ 	if totalTokens <= 0 {
+-		return
++		return 0, "", nil
+ 	}
+ 
+ 	modelName := taskModelName(task)
+@@ -294,7 +262,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
+ 	modelRatio, hasRatioSetting, _ := ratio_setting.GetModelRatio(modelName)
+ 	// 只有配置了倍率(非固定价格)时才按 token 重新计费
+ 	if !hasRatioSetting || modelRatio <= 0 {
+-		return
++		return 0, "", nil
+ 	}
+ 
+ 	// 获取用户和组的倍率信息
+@@ -306,7 +274,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
+ 		}
+ 	}
+ 	if group == "" {
+-		return
++		return 0, "", nil
+ 	}
+ 
+ 	groupRatio := ratio_setting.GetGroupRatio(group)
+@@ -329,5 +297,5 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
+ 	actualQuota, clamp := common.QuotaFromFloatChecked(float64(totalTokens) * modelRatio * finalGroupRatio * otherMultiplier)
+ 
+ 	reason := fmt.Sprintf("token重算：tokens=%d, modelRatio=%.2f, groupRatio=%.2f, otherMultiplier=%.4f", totalTokens, modelRatio, finalGroupRatio, otherMultiplier)
+-	RecalculateTaskQuota(ctx, task, actualQuota, reason, clamp)
++	return actualQuota, reason, clamp
+ }
+diff --git a/service/task_billing_test.go b/service/task_billing_test.go
+index 72972950d4275b3588902bfbb5af698639f5a8d4..7019b2fbede42f22779dfa48cf9cc7dd3e250377 100644
+--- a/service/task_billing_test.go
++++ b/service/task_billing_test.go
+@@ -334,6 +334,7 @@ func TestRefundTaskQuota_Wallet(t *testing.T) {
+ 
+ 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+ 
++	require.NoError(t, model.DB.Create(task).Error)
+ 	RefundTaskQuota(ctx, task, "task failed: upstream error")
+ 
+ 	// User quota should increase by preConsumed
+@@ -366,6 +367,7 @@ func TestRefundTaskQuota_Wallet_RestoreTokenEnabled(t *testing.T) {
+ 
+ 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+ 
++	require.NoError(t, model.DB.Create(task).Error)
+ 	RefundTaskQuota(ctx, task, "task failed: upstream error")
+ 
+ 	assert.Equal(t, initQuota+preConsumed, getUserQuota(t, userID))
+@@ -390,6 +392,7 @@ func TestRefundTaskQuota_Subscription(t *testing.T) {
+ 
+ 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceSubscription, subID)
+ 
++	require.NoError(t, model.DB.Create(task).Error)
+ 	RefundTaskQuota(ctx, task, "subscription task failed")
+ 
+ 	// Subscription used should decrease by preConsumed
+@@ -412,6 +415,7 @@ func TestRefundTaskQuota_ZeroQuota(t *testing.T) {
+ 
+ 	task := makeTask(userID, 0, 0, 0, BillingSourceWallet, 0)
+ 
++	require.NoError(t, model.DB.Create(task).Error)
+ 	RefundTaskQuota(ctx, task, "zero quota task")
+ 
+ 	// No change to user quota
+@@ -433,6 +437,7 @@ func TestRefundTaskQuota_NoToken(t *testing.T) {
+ 
+ 	task := makeTask(userID, channelID, preConsumed, 0, BillingSourceWallet, 0) // TokenId=0
+ 
++	require.NoError(t, model.DB.Create(task).Error)
+ 	RefundTaskQuota(ctx, task, "no token task failed")
+ 
+ 	// User quota refunded
+@@ -463,6 +468,7 @@ func TestRecalculate_PositiveDelta(t *testing.T) {
+ 
+ 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+ 
++	require.NoError(t, model.DB.Create(task).Error)
+ 	RecalculateTaskQuota(ctx, task, actualQuota, "adaptor adjustment")
+ 
+ 	// User quota should decrease by the delta (1000 additional charge)
+@@ -496,6 +502,7 @@ func TestRecalculate_NegativeDelta(t *testing.T) {
+ 
+ 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+ 
++	require.NoError(t, model.DB.Create(task).Error)
+ 	RecalculateTaskQuota(ctx, task, actualQuota, "adaptor adjustment")
+ 
+ 	// User quota should increase by abs(delta) = 2000 (refund overpayment)
+@@ -525,6 +532,7 @@ func TestRecalculate_ZeroDelta(t *testing.T) {
+ 
+ 	task := makeTask(userID, 0, preConsumed, 0, BillingSourceWallet, 0)
+ 
++	require.NoError(t, model.DB.Create(task).Error)
+ 	RecalculateTaskQuota(ctx, task, preConsumed, "exact match")
+ 
+ 	// No change to user quota
+@@ -545,6 +553,7 @@ func TestRecalculate_ActualQuotaZero(t *testing.T) {
+ 
+ 	task := makeTask(userID, 0, 5000, 0, BillingSourceWallet, 0)
+ 
++	require.NoError(t, model.DB.Create(task).Error)
+ 	RecalculateTaskQuota(ctx, task, 0, "zero actual")
+ 
+ 	// No change (early return)
+@@ -569,6 +578,7 @@ func TestRecalculate_Subscription_NegativeDelta(t *testing.T) {
+ 
+ 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceSubscription, subID)
+ 
++	require.NoError(t, model.DB.Create(task).Error)
+ 	RecalculateTaskQuota(ctx, task, actualQuota, "subscription over-charge")
+ 
+ 	// Subscription used should decrease by delta (refund 3000)
+@@ -586,58 +596,8 @@ func TestRecalculate_Subscription_NegativeDelta(t *testing.T) {
+ 
+ // ===========================================================================
+ // CAS + Billing integration tests
+-// Simulates the flow in updateVideoSingleTask (service/task_polling.go)
+ // ===========================================================================
+ 
+-// simulatePollBilling reproduces the CAS + billing logic from updateVideoSingleTask.
+-// It takes a persisted task (already in DB), applies the new status, and performs
+-// the conditional update + billing exactly as the polling loop does.
+-func simulatePollBilling(ctx context.Context, task *model.Task, newStatus model.TaskStatus, actualQuota int) {
+-	snap := task.Snapshot()
+-
+-	shouldRefund := false
+-	shouldSettle := false
+-	quota := task.Quota
+-
+-	task.Status = newStatus
+-	switch string(newStatus) {
+-	case model.TaskStatusSuccess:
+-		task.Progress = "100%"
+-		task.FinishTime = 9999
+-		shouldSettle = true
+-	case model.TaskStatusFailure:
+-		task.Progress = "100%"
+-		task.FinishTime = 9999
+-		task.FailReason = "upstream error"
+-		if quota != 0 {
+-			shouldRefund = true
+-		}
+-	default:
+-		task.Progress = "50%"
+-	}
+-
+-	isDone := task.Status == model.TaskStatus(model.TaskStatusSuccess) || task.Status == model.TaskStatus(model.TaskStatusFailure)
+-	if isDone && snap.Status != task.Status {
+-		won, err := task.UpdateWithStatus(snap.Status)
+-		if err != nil {
+-			shouldRefund = false
+-			shouldSettle = false
+-		} else if !won {
+-			shouldRefund = false
+-			shouldSettle = false
+-		}
+-	} else if !snap.Equal(task.Snapshot()) {
+-		_, _ = task.UpdateWithStatus(snap.Status)
+-	}
+-
+-	if shouldSettle && actualQuota > 0 {
+-		RecalculateTaskQuota(ctx, task, actualQuota, "test settle")
+-	}
+-	if shouldRefund {
+-		RefundTaskQuota(ctx, task, task.FailReason)
+-	}
+-}
+-
+ func TestCASGuardedRefund_Win(t *testing.T) {
+ 	truncate(t)
+ 	ctx := context.Background()
+@@ -655,7 +615,8 @@ func TestCASGuardedRefund_Win(t *testing.T) {
+ 	task.Status = model.TaskStatus(model.TaskStatusInProgress)
+ 	require.NoError(t, model.DB.Create(task).Error)
+ 
+-	simulatePollBilling(ctx, task, model.TaskStatus(model.TaskStatusFailure), 0)
++	require.NoError(t, ApplyVideoTaskResult(ctx, &mockAdaptor{adjustReturn: 0}, task,
++		&relaycommon.TaskInfo{Status: model.TaskStatusFailure, Progress: "50%"}, []byte("{}")))
+ 
+ 	// CAS wins: task in DB should now be FAILURE
+ 	var reloaded model.Task
+@@ -693,7 +654,8 @@ func TestCASGuardedRefund_Lose(t *testing.T) {
+ 
+ 	// Our process still has the old in-memory state (IN_PROGRESS) and tries to transition
+ 	// task.Status is still IN_PROGRESS in the snapshot
+-	simulatePollBilling(ctx, task, model.TaskStatus(model.TaskStatusFailure), 0)
++	require.NoError(t, ApplyVideoTaskResult(ctx, &mockAdaptor{adjustReturn: 0}, task,
++		&relaycommon.TaskInfo{Status: model.TaskStatusFailure, Progress: "50%"}, []byte("{}")))
+ 
+ 	// CAS lost: user quota should NOT change (no double refund)
+ 	assert.Equal(t, initQuota, getUserQuota(t, userID))
+@@ -720,7 +682,8 @@ func TestCASGuardedSettle_Win(t *testing.T) {
+ 	task.Status = model.TaskStatus(model.TaskStatusInProgress)
+ 	require.NoError(t, model.DB.Create(task).Error)
+ 
+-	simulatePollBilling(ctx, task, model.TaskStatus(model.TaskStatusSuccess), actualQuota)
++	require.NoError(t, ApplyVideoTaskResult(ctx, &mockAdaptor{adjustReturn: actualQuota}, task,
++		&relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Progress: "50%"}, []byte("{}")))
+ 
+ 	// CAS wins: task should be SUCCESS
+ 	var reloaded model.Task
+@@ -751,7 +714,8 @@ func TestNonTerminalUpdate_NoBilling(t *testing.T) {
+ 	require.NoError(t, model.DB.Create(task).Error)
+ 
+ 	// Simulate a non-terminal poll update (still IN_PROGRESS, progress changed)
+-	simulatePollBilling(ctx, task, model.TaskStatus(model.TaskStatusInProgress), 0)
++	require.NoError(t, ApplyVideoTaskResult(ctx, &mockAdaptor{adjustReturn: 0}, task,
++		&relaycommon.TaskInfo{Status: model.TaskStatusInProgress, Progress: "50%"}, []byte("{}")))
+ 
+ 	// User quota should NOT change
+ 	assert.Equal(t, initQuota, getUserQuota(t, userID))
+@@ -834,7 +798,7 @@ func TestUpdateVideoTasks_FailureRefund(t *testing.T) {
+ }
+ 
+ // ===========================================================================
+-// Mock adaptor for settleTaskBillingOnComplete tests
++// Task result adapters
+ // ===========================================================================
+ 
+ type mockAdaptor struct {
+@@ -899,7 +863,8 @@ func TestSettle_PerCallBilling_SkipsAdaptorAdjust(t *testing.T) {
+ 	adaptor := &mockAdaptor{adjustReturn: 2000}
+ 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}
+ 
+-	settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
++	require.NoError(t, model.DB.Create(task).Error)
++	require.NoError(t, ApplyVideoTaskResult(ctx, adaptor, task, taskResult, []byte("{}")))
+ 
+ 	// Per-call: no adjustment despite adaptor returning 2000
+ 	assert.Equal(t, initQuota, getUserQuota(t, userID))
+@@ -926,7 +891,8 @@ func TestSettle_PerCallBilling_SkipsTotalTokens(t *testing.T) {
+ 	adaptor := &mockAdaptor{adjustReturn: 0}
+ 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, TotalTokens: 9999}
+ 
+-	settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
++	require.NoError(t, model.DB.Create(task).Error)
++	require.NoError(t, ApplyVideoTaskResult(ctx, adaptor, task, taskResult, []byte("{}")))
+ 
+ 	// Per-call: no recalculation by tokens
+ 	assert.Equal(t, initQuota, getUserQuota(t, userID))
+@@ -954,7 +920,8 @@ func TestSettle_NonPerCallBilling_AppliesAdaptorAdjustment(t *testing.T) {
+ 	adaptor := &mockAdaptor{adjustReturn: adaptorQuota}
+ 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}
+ 
+-	settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
++	require.NoError(t, model.DB.Create(task).Error)
++	require.NoError(t, ApplyVideoTaskResult(ctx, adaptor, task, taskResult, []byte("{}")))
+ 
+ 	// Non-per-call: adaptor adjustment applies (refund 2000)
+ 	assert.Equal(t, initQuota+(preConsumed-adaptorQuota), getUserQuota(t, userID))
+diff --git a/service/task_polling.go b/service/task_polling.go
+index 179fa73420822c4ecef76a43e3a08a7234c2ad5f..46c53eb4142c56e3a00269b48e1381fb4a94c32f 100644
+--- a/service/task_polling.go
++++ b/service/task_polling.go
+@@ -20,7 +20,6 @@ import (
+ 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+ 
+ 	"github.com/bytedance/gopkg/util/gopool"
+-	"github.com/samber/lo"
+ )
+ 
+ // TaskPollingAdaptor 定义轮询所需的最小适配器接口，避免 service -> relay 的循环依赖
+@@ -58,6 +57,7 @@ func sweepTimedOutTasks(ctx context.Context) {
+ 
+ 	for _, task := range tasks {
+ 		isLegacy := task.SubmitTime > 0 && task.SubmitTime < legacyTaskCutoff
++		alreadyRefunded := legacySunoRefund(task)
+ 
+ 		oldStatus := task.Status
+ 		task.Status = model.TaskStatusFailure
+@@ -69,7 +69,13 @@ func sweepTimedOutTasks(ctx context.Context) {
+ 			task.FailReason = reason
+ 		}
+ 
+-		won, err := task.UpdateWithStatus(oldStatus)
++		var won bool
++		var err error
++		if !isLegacy && !alreadyRefunded && task.Quota != 0 {
++			won, err = refundNativeTask(ctx, task, oldStatus, reason)
++		} else {
++			won, err = task.UpdateWithStatus(oldStatus)
++		}
+ 		if err != nil {
+ 			logger.LogError(ctx, fmt.Sprintf("sweepTimedOutTasks CAS update error for task %s: %v", task.TaskID, err))
+ 			continue
+@@ -79,9 +85,6 @@ func sweepTimedOutTasks(ctx context.Context) {
+ 			continue
+ 		}
+ 		timedOutCount++
+-		if !isLegacy && task.Quota != 0 {
+-			RefundTaskQuota(ctx, task, reason)
+-		}
+ 	}
+ 
+ 	if timedOutCount > 0 {
+@@ -144,8 +147,10 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int))
+ 				nullTaskIds = append(nullTaskIds, task.ID)
+ 				continue
+ 			}
+-			taskM[upstreamID] = task
+-			taskChannelM[task.ChannelId] = append(taskChannelM[task.ChannelId], upstreamID)
++			// 上游 ID 只在本渠道内唯一。用本地行 ID 分派，出站时才取上游 ID。
++			localID := fmt.Sprint(task.ID)
++			taskM[localID] = task
++			taskChannelM[task.ChannelId] = append(taskChannelM[task.ChannelId], localID)
+ 		}
+ 		if len(nullTaskIds) > 0 {
+ 			summary.NullTasksFailed += len(nullTaskIds)
+@@ -195,7 +200,18 @@ func UpdateSunoTasks(ctx context.Context, taskChannelM map[int][]string, taskM m
+ 		if ctx.Err() != nil {
+ 			return ctx.Err()
+ 		}
+-		err := updateSunoTasks(ctx, channelId, taskIds, taskM)
++		upstream := make(map[string]*model.Task, len(taskIds))
++		ids := make([]string, 0, len(taskIds))
++		for _, id := range taskIds {
++			task := taskM[id]
++			if task == nil || task.ChannelId != channelId {
++				continue
++			}
++			remoteID := task.GetUpstreamTaskID()
++			upstream[remoteID] = task
++			ids = append(ids, remoteID)
++		}
++		err := updateSunoTasks(ctx, channelId, ids, upstream)
+ 		if err != nil {
+ 			logger.LogError(ctx, fmt.Sprintf("渠道 #%d 更新异步任务失败: %s", channelId, err.Error()))
+ 		}
+@@ -203,6 +219,7 @@ func UpdateSunoTasks(ctx context.Context, taskChannelM map[int][]string, taskM m
+ 	return nil
+ }
+ 
++// 渠道查询故障不能代替上游终态。保留原任务，交给下轮轮询或超时处理。
+ func updateSunoTasks(ctx context.Context, channelId int, taskIds []string, taskM map[string]*model.Task) error {
+ 	logger.LogInfo(ctx, fmt.Sprintf("渠道 #%d 未完成的任务有: %d", channelId, len(taskIds)))
+ 	if ctx.Err() != nil {
+@@ -213,23 +230,7 @@ func updateSunoTasks(ctx context.Context, channelId int, taskIds []string, taskM
+ 	}
+ 	ch, err := model.CacheGetChannel(channelId)
+ 	if err != nil {
+-		common.SysLog(fmt.Sprintf("CacheGetChannel: %v", err))
+-		// Collect DB primary key IDs for bulk update (taskIds are upstream IDs, not task_id column values)
+-		var failedIDs []int64
+-		for _, upstreamID := range taskIds {
+-			if t, ok := taskM[upstreamID]; ok {
+-				failedIDs = append(failedIDs, t.ID)
+-			}
+-		}
+-		err = model.TaskBulkUpdateByID(failedIDs, map[string]any{
+-			"fail_reason": fmt.Sprintf("获取渠道信息失败，请联系管理员，渠道ID：%d", channelId),
+-			"status":      "FAILURE",
+-			"progress":    "100%",
+-		})
+-		if err != nil {
+-			common.SysLog(fmt.Sprintf("UpdateSunoTask error: %v", err))
+-		}
+-		return err
++		return fmt.Errorf("polling channel %d unavailable: %w", channelId, err)
+ 	}
+ 	adaptor := GetTaskAdaptorFunc(constant.TaskPlatformSuno)
+ 	if adaptor == nil {
+@@ -243,11 +244,11 @@ func updateSunoTasks(ctx context.Context, channelId int, taskIds []string, taskM
+ 		common.SysLog(fmt.Sprintf("Get Task Do req error: %v", err))
+ 		return err
+ 	}
++	defer resp.Body.Close()
+ 	if resp.StatusCode != http.StatusOK {
+ 		logger.LogError(ctx, fmt.Sprintf("Get Task status code: %d", resp.StatusCode))
+ 		return fmt.Errorf("Get Task status code: %d", resp.StatusCode)
+ 	}
+-	defer resp.Body.Close()
+ 	responseBody, err := io.ReadAll(resp.Body)
+ 	if err != nil {
+ 		common.SysLog(fmt.Sprintf("Get Suno Task parse body error: %v", err))
+@@ -264,78 +265,72 @@ func updateSunoTasks(ctx context.Context, channelId int, taskIds []string, taskM
+ 		return err
+ 	}
+ 
++	var batchErr error
+ 	for _, responseItem := range responseItems.Data {
+ 		if ctx.Err() != nil {
+ 			return ctx.Err()
+ 		}
+ 		task := taskM[responseItem.TaskID]
+-		if task == nil {
++		if task == nil || task.ChannelId != channelId {
+ 			logger.LogWarn(ctx, fmt.Sprintf("Suno task response ignored: unknown task_id=%s", responseItem.TaskID))
+ 			continue
+ 		}
+-		if !taskNeedsUpdate(task, responseItem) {
++		if task.Status == model.TaskStatusFailure || task.Status == model.TaskStatusSuccess {
+ 			continue
+ 		}
+ 
+-		task.Status = lo.If(model.TaskStatus(responseItem.Status) != "", model.TaskStatus(responseItem.Status)).Else(task.Status)
+-		task.FailReason = lo.If(responseItem.FailReason != "", responseItem.FailReason).Else(task.FailReason)
+-		task.SubmitTime = lo.If(responseItem.SubmitTime != 0, responseItem.SubmitTime).Else(task.SubmitTime)
+-		task.StartTime = lo.If(responseItem.StartTime != 0, responseItem.StartTime).Else(task.StartTime)
+-		task.FinishTime = lo.If(responseItem.FinishTime != 0, responseItem.FinishTime).Else(task.FinishTime)
+-		if responseItem.FailReason != "" || task.Status == model.TaskStatusFailure {
+-			logger.LogInfo(ctx, task.TaskID+" 构建失败，"+task.FailReason)
+-			task.Progress = "100%"
+-			RefundTaskQuota(ctx, task, task.FailReason)
+-		}
+-		if responseItem.Status == model.TaskStatusSuccess {
+-			task.Progress = "100%"
+-		}
+-		task.Data = responseItem.Data
+-
+-		err = task.Update()
+-		if err != nil {
+-			common.SysLog("UpdateSunoTask task error: " + err.Error())
++		if err := applySunoResult(ctx, task, responseItem); err != nil {
++			batchErr = errors.Join(batchErr, fmt.Errorf("suno task %d: %w", task.ID, err))
+ 		}
+ 	}
+-	return nil
++	return batchErr
+ }
+ 
+-// taskNeedsUpdate 检查 Suno 任务是否需要更新
+-func taskNeedsUpdate(oldTask *model.Task, newTask dto.SunoDataResponse) bool {
+-	if oldTask.SubmitTime != newTask.SubmitTime {
+-		return true
++func applySunoResult(ctx context.Context, current *model.Task, item dto.SunoDataResponse) error {
++	next := *current
++	if item.Status != "" {
++		next.Status = model.TaskStatus(item.Status)
+ 	}
+-	if oldTask.StartTime != newTask.StartTime {
+-		return true
++	if item.SubmitTime != 0 {
++		next.SubmitTime = item.SubmitTime
+ 	}
+-	if oldTask.FinishTime != newTask.FinishTime {
+-		return true
++	if item.StartTime != 0 {
++		next.StartTime = item.StartTime
+ 	}
+-	if string(oldTask.Status) != newTask.Status {
+-		return true
++	if item.FinishTime != 0 {
++		next.FinishTime = item.FinishTime
+ 	}
+-	if oldTask.FailReason != newTask.FailReason {
+-		return true
++	next.Data = item.Data
++	if item.FailReason != "" && next.Status != model.TaskStatusSuccess {
++		next.Status = model.TaskStatusFailure
+ 	}
+-
+-	if (oldTask.Status == model.TaskStatusFailure || oldTask.Status == model.TaskStatusSuccess) && oldTask.Progress != "100%" {
+-		return true
++	switch next.Status {
++	case model.TaskStatusFailure:
++		next.FailReason, next.Progress = item.FailReason, "100%"
++	case model.TaskStatusSuccess:
++		next.Progress, next.FailReason = "100%", ""
+ 	}
+-
+-	oldData, _ := common.Marshal(oldTask.Data)
+-	newData, _ := common.Marshal(newTask.Data)
+-
+-	sort.Slice(oldData, func(i, j int) bool {
+-		return oldData[i] < oldData[j]
+-	})
+-	sort.Slice(newData, func(i, j int) bool {
+-		return newData[i] < newData[j]
+-	})
+-
+-	if string(oldData) != string(newData) {
+-		return true
++	if next.SubmitTime == current.SubmitTime && next.Snapshot().Equal(current.Snapshot()) {
++		return nil
++	}
++	var won bool
++	var err error
++	if !legacySunoRefund(current) && next.Status == model.TaskStatusFailure {
++		won, err = refundNativeTask(ctx, &next, current.Status, next.FailReason)
++	} else {
++		won, err = next.UpdateWithStatus(current.Status)
++	}
++	if err != nil || !won {
++		return err
+ 	}
+-	return false
++	*current = next
++	return nil
++}
++
++// Older Suno pollers refunded ordinary keys before saving an interim reason
++// with progress 100%. Reopening those rows must not issue a second refund.
++func legacySunoRefund(task *model.Task) bool {
++	return !task.PrivateData.ManagedToken && task.Platform == constant.TaskPlatformSuno && task.Progress == "100%" && task.FailReason != ""
+ }
+ 
+ // UpdateVideoTasks 按渠道更新所有视频任务
+@@ -379,22 +374,7 @@ func updateVideoTasks(ctx context.Context, platform constant.TaskPlatform, chann
+ 	}
+ 	cacheGetChannel, err := model.CacheGetChannel(channelId)
+ 	if err != nil {
+-		// Collect DB primary key IDs for bulk update (taskIds are upstream IDs, not task_id column values)
+-		var failedIDs []int64
+-		for _, upstreamID := range taskIds {
+-			if t, ok := taskM[upstreamID]; ok {
+-				failedIDs = append(failedIDs, t.ID)
+-			}
+-		}
+-		errUpdate := model.TaskBulkUpdateByID(failedIDs, map[string]any{
+-			"fail_reason": fmt.Sprintf("Failed to get channel info, channel ID: %d", channelId),
+-			"status":      "FAILURE",
+-			"progress":    "100%",
+-		})
+-		if errUpdate != nil {
+-			common.SysLog(fmt.Sprintf("UpdateVideoTask error: %v", errUpdate))
+-		}
+-		return fmt.Errorf("CacheGetChannel failed: %w", err)
++		return fmt.Errorf("polling channel %d unavailable: %w", channelId, err)
+ 	}
+ 	adaptor := GetTaskAdaptorFunc(platform)
+ 	if adaptor == nil {
+@@ -439,9 +419,8 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
+ 	proxy := ch.GetSetting().Proxy
+ 
+ 	task := taskM[taskId]
+-	if task == nil {
+-		logger.LogError(ctx, fmt.Sprintf("Task %s not found in taskM", taskId))
+-		return fmt.Errorf("task %s not found", taskId)
++	if task == nil || task.ChannelId != ch.Id {
++		return fmt.Errorf("video task %s not found in channel %d", taskId, ch.Id)
+ 	}
+ 	key := ch.Key
+ 
+@@ -457,40 +436,54 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
+ 		return fmt.Errorf("fetchTask failed for task %s: %w", taskId, err)
+ 	}
+ 	defer resp.Body.Close()
++	// OpenAI 兼容网关的查询错误与视频生成失败都可能携带 error.message。
++	if ch.Type == constant.ChannelTypeOpenAI || ch.Type == constant.ChannelTypeSora {
++		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 && resp.StatusCode < 600 {
++			return fmt.Errorf("video status query returned HTTP %d", resp.StatusCode)
++		}
++	}
+ 	responseBody, err := io.ReadAll(resp.Body)
+ 	if err != nil {
+ 		return fmt.Errorf("readAll failed for task %s: %w", taskId, err)
+ 	}
+ 
+-	logger.LogDebug(ctx, "updateVideoSingleTask response: %s", responseBody)
+-
+-	snap := task.Snapshot()
+-
+ 	taskResult := &relaycommon.TaskInfo{}
+ 	// try parse as New API response format
+ 	var responseItems dto.TaskResponse[model.Task]
+ 	if err = common.Unmarshal(responseBody, &responseItems); err == nil && responseItems.IsSuccess() {
+-		logger.LogDebug(ctx, "updateVideoSingleTask parsed as new api response format: %+v", responseItems)
+ 		t := responseItems.Data
+ 		taskResult.TaskID = t.TaskID
+ 		taskResult.Status = string(t.Status)
+ 		taskResult.Url = t.GetResultURL()
+ 		taskResult.Progress = t.Progress
+ 		taskResult.Reason = t.FailReason
+-		task.Data = t.Data
+ 	} else if taskResult, err = adaptor.ParseTaskResult(responseBody); err != nil {
+ 		return fmt.Errorf("parseTaskResult failed for task %s: %w", taskId, err)
+ 	}
++	return ApplyVideoTaskResult(ctx, adaptor, task, taskResult, responseBody)
++}
+ 
++// ApplyVideoTaskResult commits the same terminal evidence and billing decision
++// whether a detail request or the background poller first observed the result.
++func ApplyVideoTaskResult(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo, responseBody []byte) error {
++	if task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
++		return nil
++	}
++	if taskResult == nil {
++		return errors.New("missing upstream task status")
++	}
++	current := task
++	next := *current
++	task = &next
++	taskId := task.TaskID
++	snap := task.Snapshot()
+ 	task.Data = redactVideoResponseBody(responseBody)
+ 
+-	logger.LogDebug(ctx, "updateVideoSingleTask taskResult: %+v", taskResult)
+-
+ 	now := time.Now().Unix()
+ 	if taskResult.Status == "" {
+ 		//taskResult = relaycommon.FailTaskInfo("upstream returned empty status")
+ 		errorResult := &dto.GeneralErrorResponse{}
+-		if err = common.Unmarshal(responseBody, &errorResult); err == nil {
++		if err := common.Unmarshal(responseBody, &errorResult); err == nil {
+ 			openaiError := errorResult.TryToOpenAIError()
+ 			if openaiError != nil {
+ 				// 返回规范的 OpenAI 错误格式，提取错误信息，判断错误是否为任务失败
+@@ -509,10 +502,6 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
+ 		}
+ 	}
+ 
+-	shouldRefund := false
+-	shouldSettle := false
+-	quota := task.Quota
+-
+ 	task.Status = model.TaskStatus(taskResult.Status)
+ 	switch taskResult.Status {
+ 	case model.TaskStatusSubmitted:
+@@ -524,70 +513,58 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
+ 		if task.StartTime == 0 {
+ 			task.StartTime = now
+ 		}
+-	case model.TaskStatusSuccess:
++	case model.TaskStatusSuccess, model.TaskStatusFailure:
+ 		task.Progress = taskcommon.ProgressComplete
+ 		if task.FinishTime == 0 {
+ 			task.FinishTime = now
+ 		}
+-		if strings.HasPrefix(taskResult.Url, "data:") {
+-			// data: URI (e.g. Vertex base64 encoded video) — keep in Data, not in ResultURL
++		if task.Status == model.TaskStatusFailure {
++			task.FailReason = taskResult.Reason
++			logger.LogInfo(ctx, fmt.Sprintf("Task %s failed", task.TaskID))
++		} else if taskResult.Url == "" || strings.HasPrefix(taskResult.Url, "data:") {
+ 			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
+-		} else if taskResult.Url != "" {
+-			// Direct upstream URL (e.g. Kling, Ali, Doubao, etc.)
+-			task.PrivateData.ResultURL = taskResult.Url
+ 		} else {
+-			// No URL from adaptor — construct proxy URL using public task ID
+-			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
+-		}
+-		shouldSettle = true
+-	case model.TaskStatusFailure:
+-		logger.LogJson(ctx, fmt.Sprintf("Task %s failed", taskId), task)
+-		task.Status = model.TaskStatusFailure
+-		task.Progress = taskcommon.ProgressComplete
+-		if task.FinishTime == 0 {
+-			task.FinishTime = now
+-		}
+-		task.FailReason = taskResult.Reason
+-		logger.LogInfo(ctx, fmt.Sprintf("Task %s failed: %s", task.TaskID, task.FailReason))
+-		taskResult.Progress = taskcommon.ProgressComplete
+-		if quota != 0 {
+-			shouldRefund = true
++			task.PrivateData.ResultURL = taskResult.Url
+ 		}
+ 	default:
+ 		return fmt.Errorf("unknown task status %s for task %s", taskResult.Status, task.TaskID)
+ 	}
+-	if taskResult.Progress != "" {
+-		task.Progress = taskResult.Progress
+-	}
+ 
+ 	isDone := task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure
+-	if isDone && snap.Status != task.Status {
+-		won, err := task.UpdateWithStatus(snap.Status)
+-		if err != nil {
+-			logger.LogError(ctx, fmt.Sprintf("UpdateWithStatus failed for task %s: %s", task.TaskID, err.Error()))
+-			shouldRefund = false
+-			shouldSettle = false
+-		} else if !won {
+-			logger.LogWarn(ctx, fmt.Sprintf("Task %s already transitioned by another process, skip billing", task.TaskID))
+-			shouldRefund = false
+-			shouldSettle = false
+-		}
+-	} else if !snap.Equal(task.Snapshot()) {
+-		if _, err := task.UpdateWithStatus(snap.Status); err != nil {
+-			logger.LogError(ctx, fmt.Sprintf("Failed to update task %s: %s", task.TaskID, err.Error()))
+-		}
+-	} else {
+-		// No changes, skip update
+-		logger.LogDebug(ctx, "No update needed for task %s", task.TaskID)
++	if !isDone && taskResult.Progress != "" {
++		task.Progress = taskResult.Progress
+ 	}
+-
+-	if shouldSettle {
+-		settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
++	if snap.Equal(task.Snapshot()) {
++		return nil
+ 	}
+-	if shouldRefund {
+-		RefundTaskQuota(ctx, task, task.FailReason)
++	var won bool
++	var err error
++	switch {
++	case !isDone:
++		won, err = task.UpdateWithStatus(snap.Status)
++	case task.Status == model.TaskStatusFailure:
++		won, err = refundNativeTask(ctx, task, snap.Status, task.FailReason)
++	default:
++		actual, reason, issue := completedTaskQuota(task, adaptor, taskResult)
++		won, err = settleNativeTask(ctx, task, snap.Status, actual, reason, issue)
+ 	}
+-
++	if err != nil {
++		return fmt.Errorf("persist video task %s: %w", task.TaskID, err)
++	}
++	if !won {
++		// A competing reader already committed its result. Return that status
++		// even if this provider response arrived later with conflicting data.
++		saved, found, err := model.GetAuthorizedTask(task.UserId, task.TokenId, task.PrivateData.ManagedToken, task.TaskID)
++		if err != nil {
++			return err
++		}
++		if !found || saved.ID != task.ID {
++			return fmt.Errorf("video task %s no longer available", task.TaskID)
++		}
++		*current = *saved
++		return nil
++	}
++	*current = *task
+ 	return nil
+ }
+ 
+@@ -625,26 +602,17 @@ func truncateBase64(s string) string {
+ 	return s[:maxKeep] + "..."
+ }
+ 
+-// settleTaskBillingOnComplete 任务完成时的统一计费调整。
+-// 优先级：1. adaptor.AdjustBillingOnComplete 返回正数 → 使用 adaptor 计算的额度
+-//
+-//  2. taskResult.TotalTokens > 0 → 按 token 重算
+-//  3. 都不满足 → 保持预扣额度不变
+-func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo) {
+-	// 0. 按次计费的任务不做差额结算
++// 按次定价优先，其次沿用适配器报价，最后才按上游用量结算。
++func completedTaskQuota(task *model.Task, adaptor TaskPollingAdaptor, result *relaycommon.TaskInfo) (int, string, *common.QuotaClamp) {
+ 	if bc := task.PrivateData.BillingContext; bc != nil && bc.PerCallBilling {
+-		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 按次计费，跳过差额结算", task.TaskID))
+-		return
++		return task.Quota, "", nil
+ 	}
+-	// 1. 优先让 adaptor 决定最终额度
+-	if actualQuota := adaptor.AdjustBillingOnComplete(task, taskResult); actualQuota > 0 {
+-		RecalculateTaskQuota(ctx, task, actualQuota, "adaptor计费调整")
+-		return
++	if amount := adaptor.AdjustBillingOnComplete(task, result); amount > 0 {
++		return amount, "adaptor计费调整", nil
+ 	}
+-	// 2. 回退到 token 重算
+-	if taskResult.TotalTokens > 0 {
+-		RecalculateTaskQuotaByTokens(ctx, task, taskResult.TotalTokens)
+-		return
++	amount, reason, issue := taskQuotaByTokens(task, result.TotalTokens)
++	if amount <= 0 {
++		amount = task.Quota
+ 	}
+-	// 3. 无调整，保持预扣额度
++	return amount, reason, issue
+ }
+diff --git a/service/task_settlement_test.go b/service/task_settlement_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..af0b6b09297134e299e4fba81be7a80deec831ca
+--- /dev/null
++++ b/service/task_settlement_test.go
+@@ -0,0 +1,305 @@
++package service
++
++import (
++	"context"
++	"net/http"
++	"testing"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	"github.com/QuantumNous/new-api/model"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestTaskSettlementRollbackAndReplay(t *testing.T) {
++	for _, tc := range []struct {
++		name         string
++		status       string
++		actual       int
++		delta        int
++		subscription bool
++	}{
++		{"failed", model.TaskStatusFailure, 0, -12, false},
++		{"discount", model.TaskStatusSuccess, 7, -5, false},
++		{"additional", model.TaskStatusSuccess, 16, 4, false},
++		{"subscription", model.TaskStatusFailure, 0, -12, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			truncate(t)
++			setRestoreTokenQuotaOnRefund(t, tc.status == model.TaskStatusFailure)
++			seedUser(t, 1, 88)
++			seedToken(t, 1, 1, "task-token", 88)
++			seedChannel(t, 1)
++			task := makeTask(1, 1, 12, 1, BillingSourceWallet, 0)
++			task.TokenId = 1
++			if tc.subscription {
++				seedSubscription(t, 1, 1, 100, 12)
++				task.PrivateData.BillingSource, task.PrivateData.SubscriptionId = BillingSourceSubscription, 1
++			}
++			require.NoError(t, model.DB.Create(task).Error)
++			stale := *task
++			apply := func(row *model.Task) error {
++				return ApplyVideoTaskResult(t.Context(), &mockAdaptor{adjustReturn: tc.actual}, row,
++					&relaycommon.TaskInfo{Status: tc.status, Reason: "provider failure"}, []byte("{}"))
++			}
++			require.NoError(t, model.DB.Exec("CREATE TRIGGER fail_task_credit BEFORE UPDATE ON tokens BEGIN SELECT RAISE(ABORT, 'token fault'); END").Error)
++			t.Cleanup(func() { require.NoError(t, model.DB.Exec("DROP TRIGGER IF EXISTS fail_task_credit").Error) })
++			require.Error(t, apply(task))
++			assert.Equal(t, 88, getUserQuota(t, 1))
++			if tc.subscription {
++				assert.EqualValues(t, 12, getSubscriptionUsed(t, 1))
++			}
++			assert.Equal(t, 88, getTokenRemainQuota(t, 1))
++			assert.Zero(t, countLogs(t))
++			require.NoError(t, model.DB.Exec("DROP TRIGGER fail_task_credit").Error)
++
++			rows := model.GetAllUnFinishSyncTasks(1)
++			require.Len(t, rows, 1)
++			require.NoError(t, apply(rows[0]))
++			require.NoError(t, apply(&stale))
++			assert.EqualValues(t, tc.status, stale.Status)
++			assert.Empty(t, model.GetAllUnFinishSyncTasks(1))
++			if tc.subscription {
++				assert.Equal(t, 88, getUserQuota(t, 1))
++				assert.Zero(t, getSubscriptionUsed(t, 1))
++			} else {
++				assert.Equal(t, 88-tc.delta, getUserQuota(t, 1))
++			}
++			assert.Equal(t, 88-tc.delta, getTokenRemainQuota(t, 1))
++			assert.EqualValues(t, 1, countLogs(t))
++			if tc.actual > 0 {
++				assert.Equal(t, tc.actual, stale.Quota)
++			}
++		})
++	}
++}
++
++func TestTaskSettlementFixedPriceVideoReceipt(t *testing.T) {
++	truncate(t)
++	seedUser(t, 1, 900)
++	seedToken(t, 1, 1, "fixed-video", 900)
++	seedChannel(t, 1)
++	task := makeTask(1, 1, 100, 1, BillingSourceWallet, 0)
++	task.TokenId = 1
++	task.PrivateData.BillingContext.PerCallBilling = true
++	require.NoError(t, model.DB.Create(task).Error)
++	stale := *task
++	success := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Url: "https://result.example.test/video"}
++	apply := func(reader *model.Task, result *relaycommon.TaskInfo) error {
++		return ApplyVideoTaskResult(t.Context(), &mockAdaptor{adjustReturn: 77}, reader, result, []byte("{}"))
++	}
++
++	// 写入失败时不得留下伪回执。重试成功后，迟到的失败结果也只能读回获胜者。
++	require.NoError(t, model.DB.Exec("CREATE TRIGGER fail_fixed BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'task fault'); END").Error)
++	t.Cleanup(func() { require.NoError(t, model.DB.Exec("DROP TRIGGER IF EXISTS fail_fixed").Error) })
++	require.Error(t, apply(task, success))
++	assert.EqualValues(t, model.TaskStatusInProgress, task.Status)
++	assert.Nil(t, task.PrivateData.Settlement)
++	require.NoError(t, model.DB.Exec("DROP TRIGGER fail_fixed").Error)
++	require.NoError(t, apply(task, success))
++	require.NoError(t, apply(&stale, &relaycommon.TaskInfo{Status: model.TaskStatusFailure}))
++	require.NoError(t, apply(task, success))
++	var saved model.Task
++	require.NoError(t, model.DB.First(&saved, task.ID).Error)
++	for _, record := range []*model.Task{task, &stale, &saved} {
++		assert.EqualValues(t, model.TaskStatusSuccess, record.Status)
++		assert.Equal(t, 100, record.Quota)
++		assert.Equal(t, &model.TaskSettlement{OriginalQuota: 100, FinalQuota: 100}, record.PrivateData.Settlement)
++		assert.Equal(t, success.Url, record.PrivateData.ResultURL)
++	}
++	var user model.User
++	var channel model.Channel
++	require.NoError(t, model.DB.First(&user, 1).Error)
++	require.NoError(t, model.DB.First(&channel, 1).Error)
++	assert.Equal(t, 900, user.Quota)
++	assert.Zero(t, user.UsedQuota)
++	assert.Zero(t, user.RequestCount)
++	assert.Zero(t, channel.UsedQuota)
++	assert.Equal(t, 900, getTokenRemainQuota(t, 1))
++	assert.Zero(t, countLogs(t))
++}
++
++func TestTaskSettlementTimeoutCommitsBeforeBatchFlush(t *testing.T) {
++	truncate(t)
++	setRestoreTokenQuotaOnRefund(t, true)
++	beforeBatch, beforeTimeout := common.BatchUpdateEnabled, constant.TaskTimeoutMinutes
++	common.BatchUpdateEnabled, constant.TaskTimeoutMinutes = true, 1
++	t.Cleanup(func() { common.BatchUpdateEnabled, constant.TaskTimeoutMinutes = beforeBatch, beforeTimeout })
++	seedUser(t, 1, 88)
++	seedToken(t, 1, 1, "exhausted", 0)
++	_, err := model.ValidateUserToken("exhausted")
++	require.ErrorIs(t, err, model.ErrTokenInvalid)
++	task := makeTask(1, 1, 12, 1, BillingSourceWallet, 0)
++	task.SubmitTime = time.Now().Add(-time.Hour).Unix()
++	require.NoError(t, model.DB.Create(task).Error)
++	sweepTimedOutTasks(context.Background())
++	sweepTimedOutTasks(context.Background())
++	assert.Equal(t, 100, getUserQuota(t, 1))
++	assert.Equal(t, 12, getTokenRemainQuota(t, 1))
++	_, err = model.ValidateUserToken("exhausted")
++	require.NoError(t, err)
++	assert.EqualValues(t, 1, countLogs(t))
++}
++
++func TestTaskSettlementMissingRowCannotFinishOtherTasks(t *testing.T) {
++	truncate(t)
++	saved := seedPollingTask(t, 1, "persisted", "provider")
++	unsaved := makeTask(1, 1, 0, 0, BillingSourceWallet, 0)
++	err := ApplyVideoTaskResult(t.Context(), &mockAdaptor{}, unsaved, &relaycommon.TaskInfo{Status: model.TaskStatusFailure}, []byte("{}"))
++	require.Error(t, err)
++	var current model.Task
++	require.NoError(t, model.DB.First(&current, saved.ID).Error)
++	assert.Equal(t, saved.Status, current.Status)
++	assert.Equal(t, saved.TaskID, current.TaskID)
++	assert.Zero(t, countLogs(t))
++}
++
++func TestTaskSettlementRejectsForeignFunding(t *testing.T) {
++	for _, source := range []string{BillingSourceSubscription, BillingSourceWallet} {
++		t.Run(source, func(t *testing.T) {
++			truncate(t)
++			setRestoreTokenQuotaOnRefund(t, true)
++			seedUser(t, 1, 88)
++			seedToken(t, 2, 2, "foreign", 88)
++			seedSubscription(t, 2, 2, 100, 12)
++			task := makeTask(1, 1, 12, 2, source, 0)
++			if source == BillingSourceSubscription {
++				task.PrivateData.TokenId = 0
++				task.PrivateData.SubscriptionId = 2
++			}
++			require.NoError(t, model.DB.Create(task).Error)
++			require.Error(t, ApplyVideoTaskResult(t.Context(), &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusFailure}, []byte("{}")))
++			assert.Equal(t, 88, getUserQuota(t, 1))
++			assert.Equal(t, 88, getTokenRemainQuota(t, 2))
++			assert.EqualValues(t, 12, getSubscriptionUsed(t, 2))
++			assert.Zero(t, countLogs(t))
++			assert.Len(t, model.GetAllUnFinishSyncTasks(1), 1)
++		})
++	}
++}
++
++type settlementChannelAdaptor struct {
++	mockAdaptor
++	url string
++}
++
++func (a *settlementChannelAdaptor) FetchTask(baseURL, _ string, _ map[string]any, _ string) (*http.Response, error) {
++	a.url = baseURL
++	return (&sunoResultAdaptor{body: "{}"}).FetchTask("", "", nil, "")
++}
++
++func (a *settlementChannelAdaptor) ParseTaskResult([]byte) (*relaycommon.TaskInfo, error) {
++	status := model.TaskStatusSuccess
++	if a.url == "https://failed.test" {
++		status = model.TaskStatusFailure
++	}
++	return &relaycommon.TaskInfo{Status: status}, nil
++}
++
++func TestTaskSettlementSeparatesSameUpstreamIDByChannel(t *testing.T) {
++	truncate(t)
++	setRestoreTokenQuotaOnRefund(t, true)
++	seedUser(t, 1, 76)
++	seedToken(t, 1, 1, "first-token", 38)
++	seedToken(t, 2, 1, "second-token", 38)
++	seedVideoChannel(t, 1, constant.ChannelTypeSora, "https://failed.test")
++	seedVideoChannel(t, 2, constant.ChannelTypeSora, "https://success.test")
++	for i, id := range []string{"first", "second"} {
++		task := makeTask(1, i+1, 12, i+1, BillingSourceWallet, 0)
++		task.TaskID, task.TokenId, task.Platform = id, i+1, "test"
++		task.PrivateData.UpstreamTaskID = "same-upstream-id"
++		task.SubmitTime = time.Now().Unix()
++		require.NoError(t, model.DB.Create(task).Error)
++	}
++	previous, limit := GetTaskAdaptorFunc, constant.TaskQueryLimit
++	t.Cleanup(func() { GetTaskAdaptorFunc, constant.TaskQueryLimit = previous, limit })
++	constant.TaskQueryLimit = 10
++	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return &settlementChannelAdaptor{} }
++	RunTaskPollingOnce(t.Context(), nil)
++	var tasks []model.Task
++	require.NoError(t, model.DB.Order("id").Find(&tasks).Error)
++	require.Len(t, tasks, 2)
++	assert.EqualValues(t, model.TaskStatusFailure, tasks[0].Status)
++	assert.EqualValues(t, model.TaskStatusSuccess, tasks[1].Status)
++	assert.Equal(t, 88, getUserQuota(t, 1))
++	assert.Equal(t, 50, getTokenRemainQuota(t, 1))
++	assert.Equal(t, 38, getTokenRemainQuota(t, 2))
++	assert.EqualValues(t, 1, countLogs(t))
++}
++
++func TestTaskSettlementSunoContinuesAfterOneCreditFails(t *testing.T) {
++	truncate(t)
++	setRestoreTokenQuotaOnRefund(t, true)
++	seedUser(t, 1, 76)
++	seedToken(t, 1, 1, "first", 38)
++	seedToken(t, 2, 1, "second", 38)
++	seedVideoChannel(t, 1, constant.ChannelTypeSora, "https://suno.test")
++	tasks := map[string]*model.Task{}
++	for i, id := range []string{"one", "two"} {
++		task := makeTask(1, 1, 12, i+1, BillingSourceWallet, 0)
++		task.TaskID, task.Platform = id, constant.TaskPlatformSuno
++		require.NoError(t, model.DB.Create(task).Error)
++		tasks[id] = task
++	}
++	previous := GetTaskAdaptorFunc
++	t.Cleanup(func() { GetTaskAdaptorFunc = previous })
++	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor {
++		return &sunoResultAdaptor{body: `{"code":"success","data":[{"task_id":"one","status":"FAILURE","fail_reason":"failed"},{"task_id":"two","status":"IN_PROGRESS","fail_reason":"rejected"}]}`}
++	}
++	require.NoError(t, model.DB.Exec("CREATE TRIGGER fail_one BEFORE UPDATE ON tokens WHEN OLD.id=1 BEGIN SELECT RAISE(ABORT, 'forced'); END").Error)
++	t.Cleanup(func() { require.NoError(t, model.DB.Exec("DROP TRIGGER IF EXISTS fail_one").Error) })
++	ids := []string{"one", "two"}
++	require.Error(t, updateSunoTasks(t.Context(), 1, ids, tasks))
++	assert.Equal(t, 88, getUserQuota(t, 1))
++	assert.Equal(t, 38, getTokenRemainQuota(t, 1))
++	assert.Equal(t, 50, getTokenRemainQuota(t, 2))
++	assert.EqualValues(t, model.TaskStatusFailure, tasks["two"].Status)
++	assert.Equal(t, "rejected", tasks["two"].FailReason)
++	require.NoError(t, model.DB.Exec("DROP TRIGGER fail_one").Error)
++	require.NoError(t, updateSunoTasks(t.Context(), 1, ids, tasks))
++	assert.Equal(t, 100, getUserQuota(t, 1))
++	assert.Equal(t, 50, getTokenRemainQuota(t, 1))
++	assert.Equal(t, 50, getTokenRemainQuota(t, 2))
++	assert.EqualValues(t, 2, countLogs(t))
++}
++
++func TestTaskSettlementLateRefundPreservesAccess(t *testing.T) {
++	for _, state := range []string{"deleted", "disabled", "expired", "replaced"} {
++		t.Run(state, func(t *testing.T) {
++			truncate(t)
++			setRestoreTokenQuotaOnRefund(t, true)
++			seedUser(t, 1, 88)
++			seedToken(t, 1, 1, "original-key", 0)
++			task := makeTask(1, 1, 12, 1, BillingSourceWallet, 0)
++			require.NoError(t, model.DB.Create(task).Error)
++			var tok model.Token
++			require.NoError(t, model.DB.First(&tok, 1).Error)
++			switch state {
++			case "deleted":
++				require.NoError(t, model.DB.Delete(&tok).Error)
++			case "disabled":
++				require.NoError(t, model.DB.Model(&tok).Update("status", common.TokenStatusDisabled).Error)
++			case "expired":
++				require.NoError(t, model.DB.Model(&tok).Updates(map[string]any{"status": common.TokenStatusExhausted, "expired_time": 100}).Error)
++			case "replaced":
++				require.NoError(t, model.DB.Model(&tok).Update("key", "new-key").Error)
++			}
++			require.NoError(t, ApplyVideoTaskResult(t.Context(), &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusFailure}, []byte("{}")))
++			assert.Equal(t, 100, getUserQuota(t, 1))
++			require.NotNil(t, task.PrivateData.Settlement)
++			assert.Equal(t, state == "deleted", task.PrivateData.Settlement.TokenMissing)
++			if state != "deleted" {
++				assert.Equal(t, 12, getTokenRemainQuota(t, 1))
++			}
++			_, err := model.ValidateUserToken("original-key")
++			assert.Error(t, err)
++			if state == "replaced" {
++				_, err = model.ValidateUserToken("new-key")
++				require.NoError(t, err)
++			}
++		})
++	}
++}

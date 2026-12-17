@@ -1,10 +1,12 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/gin-gonic/gin"
@@ -81,8 +83,28 @@ func GetLogByKey(c *gin.Context) {
 		return
 	}
 	pageInfo := common.GetPageQuery(c)
-	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
-	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
+	startTimestamp, startErr := strconv.ParseInt(c.DefaultQuery("start_timestamp", "0"), 10, 64)
+	endTimestamp, endErr := strconv.ParseInt(c.DefaultQuery("end_timestamp", "0"), 10, 64)
+	if common.GetContextKeyBool(c, constant.ContextKeyManagedToken) {
+		c.Header("Cache-Control", "no-store")
+		if startErr != nil || endErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请使用有效的秒级时间戳"})
+			return
+		}
+		logs, err := model.GetParentUsageByToken(tokenId, startTimestamp, endTimestamp, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+		switch {
+		case errors.Is(err, model.ErrParentRequest):
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请检查查询时间范围和分页参数"})
+		case errors.Is(err, model.ErrParentAsset):
+			c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": model.ErrParentAsset.Error()})
+		case err != nil:
+			common.SysLog("managed usage lookup failed: " + err.Error())
+			c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "暂时无法查询积分记录，请稍后重试"})
+		default:
+			common.ApiSuccess(c, logs)
+		}
+		return
+	}
 	logs, err := model.GetLogByTokenId(
 		tokenId,
 		startTimestamp,

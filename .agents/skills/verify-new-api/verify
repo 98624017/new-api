@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$here/../../.."
+for tool in go python3 bwrap sha256sum; do
+  command -v "$tool" >/dev/null || { printf 'Missing %s\n' "$tool" >&2; exit 1; }
+done
+for theme in default classic; do
+  if [[ ! -s web/$theme/dist/index.html ]]; then
+    printf 'Missing web/%s/dist/index.html. Run make build-all-web first.\n' "$theme" >&2
+    exit 1
+  fi
+done
+
+mkdir -p .tmp-newapi-verify
+proof="$(mktemp -d "$PWD/.tmp-newapi-verify/run-XXXXXXXX")"
+printf 'Evidence %s\n' "$proof"
+build="$(mktemp -d)"
+cleanup() {
+  local status=$?
+  rm -rf -- "$build"
+  printf '%s\n' "$status" > "$proof/exit-code"
+  printf 'Cleanup complete. Exit %s. Evidence %s\n' "$status" "$proof"
+}
+trap cleanup EXIT
+
+go build -mod=readonly -o "$build/new-api" .
+digest="$(sha256sum "$build/new-api")"
+printf '%s\n' "${digest%% *}" > "$proof/build.sha256"
+git rev-parse HEAD > "$proof/revision"
+
+# main.go binds :PORT. Keep even the uninitialized setup wizard off the host network.
+bwrap --unshare-net --unshare-pid --die-with-parent --ro-bind / / --dev /dev --proc /proc \
+  --tmpfs /tmp --ro-bind "$build/new-api" /tmp/new-api \
+  --ro-bind "$here/drive.py" /tmp/drive.py --bind "$proof" /tmp/proof \
+  --chdir /tmp --clearenv --setenv HOME /tmp \
+  "$(command -v python3)" -I /tmp/drive.py "$@"

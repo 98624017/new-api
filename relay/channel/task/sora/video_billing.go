@@ -3,6 +3,7 @@ package sora
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -38,6 +40,7 @@ func (a *TaskAdaptor) PrepareVideoSecondBilling(c *gin.Context, info *relaycommo
 	if err != nil {
 		return service.TaskErrorWrapperLocal(err, "invalid_reference_videos", http.StatusBadRequest)
 	}
+	ratio := billing_setting.GetVideoReferenceRatio(info.OriginModelName)
 	measured, problem := measureVideoSeconds(c.Request.Context(), seconds, references)
 	if problem != nil {
 		message := i18n.T(c, "reference_video."+problem.Reason, map[string]any{
@@ -50,6 +53,10 @@ func (a *TaskAdaptor) PrepareVideoSecondBilling(c *gin.Context, info *relaycommo
 		taskErr := service.TaskErrorWrapperLocal(errors.New(message), "reference_video_duration_unavailable", http.StatusBadRequest)
 		taskErr.Data = problem
 		return taskErr
+	}
+	measured.ReferenceRatio = &ratio
+	if total := measured.Total(); total <= 0 || math.IsInf(total, 0) || math.IsNaN(total) {
+		return service.TaskErrorWrapperLocal(fmt.Errorf("invalid weighted video duration"), "invalid_video_pricing", http.StatusBadRequest)
 	}
 	info.VideoSeconds = measured
 	return nil

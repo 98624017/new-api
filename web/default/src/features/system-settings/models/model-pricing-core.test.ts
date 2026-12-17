@@ -40,6 +40,7 @@ test('switching price units persists just the active fields, including explicit 
   const values = {
     name: 'video',
     price: '0',
+    videoReferenceRatio: '0',
     ratio: '1.5',
     completionRatio: '2',
   }
@@ -53,6 +54,7 @@ test('switching price units persists just the active fields, including explicit 
     name: 'video',
     billingMode: 'video_seconds',
     price: '0',
+    videoReferenceRatio: '0',
   })
 })
 
@@ -72,7 +74,7 @@ test('the per-second pricing example includes both rounded references, generatio
   const translate = (key: string, data: Record<string, string> = {}) =>
     key.replaceAll(/\{\{(\w+)\}\}/g, (_, name: string) => data[name])
   const rows = buildPreviewRows(
-    { name: 'video', price: '0.1' },
+    { name: 'video', price: '0.1', videoReferenceRatio: '0.5' },
     'video_seconds',
     '',
     '',
@@ -83,6 +85,6 @@ test('the per-second pricing example includes both rounded references, generatio
   )
   assert.match(
     rows.find((row) => row.label === 'Example')?.value ?? '',
-    /3 s generated .*1\.2 s → 2 s, 2\.2 s → 3 s.*8 s.*\$0\.1\/s.*\$0\.8/
+    /3 s generated .*1\.2 s → 2 s, 2\.2 s → 3 s.*× 0\.5 = 5\.5 s.*\$0\.1\/s.*\$0\.55/
   )
 })

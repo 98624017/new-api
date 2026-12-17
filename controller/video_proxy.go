@@ -38,7 +38,7 @@ func VideoProxy(c *gin.Context) {
 	}
 
 	userID := c.GetInt("id")
-	task, exists, err := model.GetByTaskId(userID, taskID)
+	task, exists, err := model.GetAuthorizedTask(userID, c.GetInt("token_id"), c.GetBool(string(constant.ContextKeyManagedToken)), taskID)
 	if err != nil {
 		logger.LogError(c.Request.Context(), fmt.Sprintf("Failed to query task %s: %s", taskID, err.Error()))
 		videoProxyError(c, http.StatusInternalServerError, "server_error", "Failed to query task")
@@ -179,11 +179,20 @@ func VideoProxy(c *gin.Context) {
 		}
 	}
 
-	c.Writer.Header().Set("Cache-Control", "public, max-age=86400")
+	setPrivateVideoCache(c.Writer.Header())
 	c.Writer.WriteHeader(resp.StatusCode)
 	if _, err = io.Copy(c.Writer, resp.Body); err != nil {
 		logger.LogError(c.Request.Context(), fmt.Sprintf("Failed to stream video content: %s", err.Error()))
 	}
+}
+
+// Every read must return through the current token authorization check.
+func setPrivateVideoCache(header http.Header) {
+	header.Set("Cache-Control", "private, no-store")
+	header.Del("Expires")
+	header.Del("CDN-Cache-Control")
+	header.Del("Cloudflare-CDN-Cache-Control")
+	header.Del("Surrogate-Control")
 }
 
 func writeVideoDataURL(c *gin.Context, dataURL string) error {
@@ -213,7 +222,7 @@ func writeVideoDataURL(c *gin.Context, dataURL string) error {
 	}
 
 	c.Writer.Header().Set("Content-Type", mimeType)
-	c.Writer.Header().Set("Cache-Control", "public, max-age=86400")
+	setPrivateVideoCache(c.Writer.Header())
 	c.Writer.WriteHeader(http.StatusOK)
 	_, err = c.Writer.Write(videoBytes)
 	return err

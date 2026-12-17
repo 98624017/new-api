@@ -22,6 +22,7 @@ import { Route, Routes, useLocation, useParams } from 'react-router-dom';
 import Loading from './components/common/ui/Loading';
 import User from './pages/User';
 import { AuthRedirect, PrivateRoute, AdminRoute } from './helpers';
+import { RootRoute } from './helpers/auth';
 import RegisterForm from './components/auth/RegisterForm';
 import LoginForm from './components/auth/LoginForm';
 import NotFound from './pages/NotFound';
@@ -51,6 +52,7 @@ import Setup from './pages/Setup';
 import SetupCheck from './components/layout/SetupCheck';
 
 const Home = lazy(() => import('./pages/Home'));
+const ParentAccounts = lazy(() => import('./pages/ParentAccounts'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const About = lazy(() => import('./pages/About'));
 const UserAgreement = lazy(() => import('./pages/UserAgreement'));
@@ -107,6 +109,16 @@ function App() {
           }
         />
         <Route path='/forbidden' element={<Forbidden />} />
+        <Route
+          path='/console/parent-accounts'
+          element={
+            <RootRoute>
+              <Suspense fallback={<Loading />}>
+                <ParentAccounts />
+              </Suspense>
+            </RootRoute>
+          }
+        />
         <Route
           path='/console/models'
           element={

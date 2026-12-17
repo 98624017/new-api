@@ -14,25 +14,27 @@ import (
 )
 
 const (
-	BillingModeRatio        = "ratio"
-	BillingModeTieredExpr   = "tiered_expr"
-	BillingModeVideoSeconds = "video_seconds"
-	BillingModeField        = "billing_mode"
-	BillingExprField        = "billing_expr"
+	BillingModeRatio         = "ratio"
+	BillingModeTieredExpr    = "tiered_expr"
+	BillingModeVideoSeconds  = "video_seconds"
+	BillingModeField         = "billing_mode"
+	BillingExprField         = "billing_expr"
+	VideoReferenceRatioField = "video_reference_ratio"
 )
 
 // BillingSetting is managed by config.GlobalConfig.Register.
-// DB keys: billing_setting.billing_mode, billing_setting.billing_expr
 type BillingSetting struct {
-	BillingMode map[string]string `json:"billing_mode"`
-	BillingExpr map[string]string `json:"billing_expr"`
+	BillingMode         map[string]string  `json:"billing_mode"`
+	BillingExpr         map[string]string  `json:"billing_expr"`
+	VideoReferenceRatio map[string]float64 `json:"video_reference_ratio"`
 }
 
 var billingMu sync.RWMutex
 
 var billingSetting = BillingSetting{
-	BillingMode: make(map[string]string),
-	BillingExpr: make(map[string]string),
+	BillingMode:         make(map[string]string),
+	BillingExpr:         make(map[string]string),
+	VideoReferenceRatio: make(map[string]float64),
 }
 
 func init() {
@@ -50,6 +52,15 @@ func GetBillingMode(model string) string {
 		return mode
 	}
 	return BillingModeRatio
+}
+
+func GetVideoReferenceRatio(model string) float64 {
+	billingMu.RLock()
+	defer billingMu.RUnlock()
+	if ratio, ok := billingSetting.VideoReferenceRatio[model]; ok && billingSetting.BillingMode[model] == BillingModeVideoSeconds {
+		return ratio
+	}
+	return 1
 }
 
 func GetBillingExpr(model string) (string, bool) {
@@ -74,6 +85,7 @@ func GetBillingExprCopy() map[string]string {
 type OptionUpdate struct {
 	field   string
 	entries map[string]string
+	ratios  map[string]float64
 }
 
 // ParseOption prepares a replacement map without changing the active settings.
@@ -82,6 +94,20 @@ func ParseOption(key, value string) (*OptionUpdate, error) {
 	field, ok := strings.CutPrefix(key, "billing_setting.")
 	if !ok {
 		return nil, nil
+	}
+	if field == VideoReferenceRatioField {
+		var entries map[string]*float64
+		if err := common.UnmarshalJsonStr(value, &entries); err != nil || entries == nil {
+			return nil, fmt.Errorf("%s must be a JSON object mapping model IDs to numbers", key)
+		}
+		ratios := make(map[string]float64, len(entries))
+		for model, ratio := range entries {
+			if model == "" || strings.TrimSpace(model) != model || ratio == nil || *ratio < 0 {
+				return nil, fmt.Errorf("%s requires a model ID and a non-negative ratio for %q", key, model)
+			}
+			ratios[model] = *ratio
+		}
+		return &OptionUpdate{field: field, ratios: ratios}, nil
 	}
 	if field != BillingModeField && field != BillingExprField {
 		return nil, fmt.Errorf("unknown billing setting %q", key)
@@ -123,10 +149,13 @@ func (u *OptionUpdate) ValidateForSave() error {
 func (u *OptionUpdate) Apply() {
 	billingMu.Lock()
 	defer billingMu.Unlock()
-	if u.field == BillingModeField {
+	switch u.field {
+	case BillingModeField:
 		billingSetting.BillingMode = u.entries
-	} else {
+	case BillingExprField:
 		billingSetting.BillingExpr = u.entries
+	case VideoReferenceRatioField:
+		billingSetting.VideoReferenceRatio = u.ratios
 	}
 }
 

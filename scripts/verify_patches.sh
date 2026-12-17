@@ -158,14 +158,24 @@ run_replay_check "验证 006/010/011/023 前端定制逻辑" bun test \
   web/default/src/features/usage-logs/lib/task-details.test.ts \
   web/classic/src/hooks/channels/channelPagination.test.js \
   web/classic/src/services/channel.test.js
+run_replay_check "验证 024 Default 逐渠道取钥" bun test web/default/src/features/auth/secure-verification/channel-key.test.ts
+run_replay_check "验证 024 Classic 逐渠道取钥" bun test web/classic/src/services/secureVerification.test.js
+run_replay_check "验证 026 母账号超管授权与接口" bun test \
+  web/shared/parent-accounts/api.test.ts \
+  web/shared/parent-accounts/key-orders.test.ts
 
 run_replay_check "编译 default 前端" bun run --cwd web/default build:check
 run_replay_check "编译 classic 前端" bun run --cwd web/classic build
 run_replay_check "编译 patch 重放后的 Go 项目" go build ./...
+run_replay_check "验证 025/026/028 任务拒绝、母账号授权、受管账本与异步结算" \
+  go test ./model ./controller ./middleware ./service ./relay ./router -run '(Parent|Managed|TaskSettlement|VideoProxy|SunoResumedProgress|ExtractTaskUpstreamErrorCode|TaskChannelSelectionError|RelayTaskPreservesUpstreamErrorWhenRetryHasNoChannel)' -count=1
 
 test_pids=()
-run_replay_check "验证 001/008/020/021/023 API Key 自助、任务计费、设置与日志" \
-  go test ./controller -run '(TokenRedeem|GetUserTokenTask|GetLogByKey|DeleteUserTokenAsset|ReferenceVideo|FailedTaskSettlement|VideoPricingSettings|VideoSecondsRequiresExactPublicPrice|SyncReportsVideoUnitChanges|Seedance|Asset|Unknown|MissingVideoStatus|MissingStatus|StoredResultURL|ManageUserQuotaAdditionInPersonalLogs|AdminLogsDisplayCurrentRootUsername)' -count=1 &
+run_replay_check "验证 001/008/020/021/023/024 API Key 自助、任务、日志与渠道取钥" \
+  go test ./controller -run '(TokenRedeem|GetUserTokenTask|GetLogByKey|DeleteUserTokenAsset|ReferenceVideo|FailedTaskSettlement|VideoPricingSettings|VideoSecondsRequiresExactPublicPrice|SyncReportsVideoUnitChanges|Seedance|Asset|Unknown|MissingVideoStatus|MissingStatus|StoredResultURL|ManageUserQuotaAdditionInPersonalLogs|AdminLogsDisplayCurrentRootUsername|ChannelKey)' -count=1 &
+test_pids+=("$!")
+run_replay_check "验证 024 逐渠道凭证的绑定、过期与原子消费" \
+  go test ./model -run 'ChannelKey' -count=1 &
 test_pids+=("$!")
 run_replay_check "验证 002/003/012/016 退款、金额脱敏、备用码、响应头超时与 Ali 轮询" \
   go test ./common ./service ./types ./relay/channel/ali -run '(RefundTaskQuota|CASGuarded|UpdateVideoTasks_FailureRefund|MaskBillingAmounts|MasksBillingAmounts|GenerateBackupCodes|RelayResponseHeaderTimeout|AsyncImagePolling)' -count=1 &

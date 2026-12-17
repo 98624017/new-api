@@ -158,8 +158,8 @@ export function SecureVerificationDialog({
               )}
             </p>
             <Input
-              inputMode='numeric'
-              maxLength={8}
+              autoComplete='one-time-code'
+              maxLength={9}
               value={state.code}
               onChange={(event) => onCodeChange(event.target.value)}
               placeholder={t('Enter verification code')}

@@ -5,6 +5,20 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// 授权图片和异步任务以稳定的任务号关联消费日志。
+func (info *RelayInfo) ManagedOrderID() string {
+	if !info.ManagedToken {
+		return ""
+	}
+	if info.ManagedGrantID != "" {
+		return info.ManagedGrantID
+	}
+	if info.TaskRelayInfo != nil && info.PublicTaskID != "" {
+		return info.PublicTaskID
+	}
+	return info.RequestId
+}
+
 // BillingSettler 抽象计费会话的生命周期操作。
 // 由 service.BillingSession 实现，存储在 RelayInfo 上以避免循环引用。
 type BillingSettler interface {

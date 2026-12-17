@@ -115,6 +115,7 @@ const createModelSchema = (t: Translate) =>
     AudioCompletionRatio: createJsonStringField(t),
     ExposeRatioEnabled: z.boolean(),
     BillingMode: createJsonStringField(t),
+    VideoReferenceRatio: createJsonStringField(t),
     BillingExpr: createJsonStringField(t),
   })
 
@@ -192,6 +193,7 @@ export function RatioSettingsCard({
     ),
     ExposeRatioEnabled: modelDefaults.ExposeRatioEnabled,
     BillingMode: normalizeJsonString(modelDefaults.BillingMode),
+    VideoReferenceRatio: normalizeJsonString(modelDefaults.VideoReferenceRatio),
     BillingExpr: normalizeJsonString(modelDefaults.BillingExpr),
   })
   const [savedModelValues, setSavedModelValues] = useState(
@@ -228,6 +230,7 @@ export function RatioSettingsCard({
         modelDefaults.AudioCompletionRatio
       ),
       BillingMode: formatJsonForTextarea(modelDefaults.BillingMode),
+      VideoReferenceRatio: formatJsonForTextarea(modelDefaults.VideoReferenceRatio),
       BillingExpr: formatJsonForTextarea(modelDefaults.BillingExpr),
     },
   })
@@ -262,6 +265,7 @@ export function RatioSettingsCard({
       ),
       ExposeRatioEnabled: modelDefaults.ExposeRatioEnabled,
       BillingMode: normalizeJsonString(modelDefaults.BillingMode),
+      VideoReferenceRatio: normalizeJsonString(modelDefaults.VideoReferenceRatio),
       BillingExpr: normalizeJsonString(modelDefaults.BillingExpr),
     }
     setSavedModelValues(modelNormalizedDefaults.current)
@@ -279,6 +283,7 @@ export function RatioSettingsCard({
         modelDefaults.AudioCompletionRatio
       ),
       BillingMode: formatJsonForTextarea(modelDefaults.BillingMode),
+      VideoReferenceRatio: formatJsonForTextarea(modelDefaults.VideoReferenceRatio),
       BillingExpr: formatJsonForTextarea(modelDefaults.BillingExpr),
     })
   }, [modelDefaults, modelForm])
@@ -322,11 +327,13 @@ export function RatioSettingsCard({
         AudioCompletionRatio: normalizeJsonString(values.AudioCompletionRatio),
         ExposeRatioEnabled: values.ExposeRatioEnabled,
         BillingMode: normalizeJsonString(values.BillingMode),
+        VideoReferenceRatio: normalizeJsonString(values.VideoReferenceRatio),
         BillingExpr: normalizeJsonString(values.BillingExpr),
       }
 
       const apiKeyMap: Record<string, string> = {
         BillingMode: 'billing_setting.billing_mode',
+        VideoReferenceRatio: 'billing_setting.video_reference_ratio',
         BillingExpr: 'billing_setting.billing_expr',
       }
 

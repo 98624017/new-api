@@ -16,8 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { isAxiosError } from 'axios'
 import i18next from 'i18next'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { toast } from 'sonner'
 
 import {
@@ -25,20 +33,15 @@ import {
   isVerificationRequiredError,
 } from '@/lib/secure-verification'
 
-import { checkVerificationMethods, verify } from '../api'
+import { checkVerificationMethods, runVerifiedAction } from '../api'
 import type {
   SecureVerificationState,
   StartVerificationOptions,
   UseSecureVerificationOptions,
+  VerificationAction,
   VerificationMethod,
   VerificationMethods,
 } from '../types'
-
-type ApiCall = (() => Promise<unknown>) | null
-
-interface InternalState extends SecureVerificationState {
-  apiCall: ApiCall
-}
 
 const defaultMethods: VerificationMethods = {
   has2FA: false,
@@ -46,23 +49,29 @@ const defaultMethods: VerificationMethods = {
   passkeySupported: false,
 }
 
-const initialState: InternalState = {
+const initialState: SecureVerificationState = {
   method: null,
   loading: false,
   code: '',
   title: undefined,
   description: undefined,
-  apiCall: null,
 }
 
-export function useSecureVerification(
-  options: UseSecureVerificationOptions = {}
+export function useSecureVerification<T = unknown>(
+  options: UseSecureVerificationOptions<T> = {}
 ) {
   const { onSuccess, onError, successMessage, autoReset = true } = options
 
   const [methods, setMethods] = useState<VerificationMethods>(defaultMethods)
-  const [state, setState] = useState<InternalState>(initialState)
+  const [state, setState] = useState(initialState)
   const [open, setOpen] = useState(false)
+  const pending = useRef<{
+    action: VerificationAction<T>
+    controller: AbortController
+    executing: boolean
+  } | null>(null)
+
+  useLayoutEffect(() => () => pending.current?.controller.abort(), [])
 
   const fetchVerificationMethods = useCallback(async () => {
     const result = await checkVerificationMethods()
@@ -75,19 +84,26 @@ export function useSecureVerification(
   }, [fetchVerificationMethods])
 
   const reset = useCallback(() => {
+    pending.current?.controller.abort()
+    pending.current = null
     setState(initialState)
     setOpen(false)
   }, [])
 
   const startVerification = useCallback(
     async (
-      apiCall: () => Promise<unknown>,
+      action: VerificationAction<T>,
       config: StartVerificationOptions = {}
     ) => {
       const { preferredMethod, title, description } = config
+      reset()
+      const controller = new AbortController()
+      pending.current = { action, controller, executing: false }
       const availableMethods = await fetchVerificationMethods()
+      if (controller.signal.aborted) return false
 
       if (!availableMethods.has2FA && !availableMethods.hasPasskey) {
+        reset()
         toast.error(
           i18next.t(
             'Please enable Two-factor Authentication or Passkey before proceeding'
@@ -110,25 +126,26 @@ export function useSecureVerification(
         }
       }
 
-      setState((prev) => ({
-        ...prev,
-        apiCall,
+      setState({
+        ...initialState,
         method: defaultMethod,
         title,
         description,
-      }))
+      })
       setOpen(true)
       return true
     },
-    [fetchVerificationMethods, onError]
+    [fetchVerificationMethods, onError, reset]
   )
 
   const executeVerification = useCallback(
     async (method?: VerificationMethod, code?: string) => {
-      if (!state.apiCall) {
+      const request = pending.current
+      if (!request) {
         toast.error(i18next.t('Verification is not configured properly'))
         return
       }
+      if (request.executing) return
 
       const actualMethod = method ?? state.method
       if (!actualMethod) {
@@ -136,11 +153,18 @@ export function useSecureVerification(
         return
       }
 
+      request.executing = true
+      const { signal } = request.controller
       setState((prev) => ({ ...prev, loading: true }))
 
       try {
-        await verify(actualMethod, code ?? state.code)
-        const result = await state.apiCall()
+        const result = await runVerifiedAction(
+          request.action,
+          actualMethod,
+          code ?? state.code,
+          signal
+        )
+        if (signal.aborted) return
 
         if (successMessage) {
           toast.success(successMessage)
@@ -154,15 +178,20 @@ export function useSecureVerification(
 
         return result
       } catch (error) {
+        if (signal.aborted) return
         const message =
-          error instanceof Error
+          (isAxiosError(error) && error.response?.data?.message) ||
+          (error instanceof Error
             ? error.message
-            : i18next.t('Verification failed')
+            : i18next.t('Verification failed'))
         toast.error(message)
         onError?.(error)
         throw error
       } finally {
-        setState((prev) => ({ ...prev, loading: false }))
+        if (!signal.aborted) {
+          request.executing = false
+          setState((prev) => ({ ...prev, loading: false }))
+        }
       }
     },
     [state, successMessage, onSuccess, onError, autoReset, reset]
@@ -173,6 +202,7 @@ export function useSecureVerification(
   }, [])
 
   const switchMethod = useCallback((method: VerificationMethod) => {
+    if (pending.current?.executing) return
     setState((prev) => ({ ...prev, method, code: '' }))
   }, [])
 
@@ -182,7 +212,7 @@ export function useSecureVerification(
 
   const withVerification = useCallback(
     async (
-      apiCall: () => Promise<unknown>,
+      apiCall: () => Promise<T>,
       config: StartVerificationOptions = {}
     ) => {
       try {

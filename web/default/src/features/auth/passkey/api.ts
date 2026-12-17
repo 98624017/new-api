@@ -68,21 +68,37 @@ export async function finishPasskeyLogin(
   return res.data
 }
 
-export async function beginPasskeyVerification(): Promise<
-  ApiResponse<PasskeyOptionsPayload>
-> {
+export async function beginPasskeyVerification(
+  channelId?: number,
+  signal?: AbortSignal
+): Promise<ApiResponse<PasskeyOptionsPayload>> {
   const res = await api.post<ApiResponse<PasskeyOptionsPayload>>(
-    '/api/user/passkey/verify/begin'
+    '/api/user/passkey/verify/begin',
+    undefined,
+    {
+      params: { channel_id: channelId },
+      signal,
+      skipErrorHandler: true,
+      skipBusinessError: true,
+    }
   )
   return res.data
 }
 
 export async function finishPasskeyVerification(
-  payload: Record<string, unknown>
-): Promise<ApiResponse> {
-  const res = await api.post<ApiResponse>(
+  payload: Record<string, unknown>,
+  channelId?: number,
+  signal?: AbortSignal
+): Promise<ApiResponse<{ proof?: unknown }>> {
+  const res = await api.post<ApiResponse<{ proof?: unknown }>>(
     '/api/user/passkey/verify/finish',
-    payload
+    payload,
+    {
+      params: { channel_id: channelId },
+      signal,
+      skipErrorHandler: true,
+      skipBusinessError: true,
+    }
   )
   return res.data
 }

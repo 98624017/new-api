@@ -65,4 +65,15 @@ export function AdminRoute({ children }) {
   return <Navigate to='/forbidden' replace />;
 }
 
+export function RootRoute({ children }) {
+  const raw = localStorage.getItem('user');
+  if (!raw) return <Navigate to='/login' replace />;
+  try {
+    if (JSON.parse(raw)?.role === 100) return children;
+  } catch {
+    return <Navigate to='/login' replace />;
+  }
+  return <Navigate to='/forbidden' replace />;
+}
+
 export { PrivateRoute };

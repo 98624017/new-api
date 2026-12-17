@@ -190,6 +190,7 @@ export function ModelMutateDrawer({
       AudioCompletionRatio: '',
       ExposeRatioEnabled: false,
       'billing_setting.billing_mode': '{}',
+      'billing_setting.video_reference_ratio': '{}',
       'billing_setting.billing_expr': '{}',
       'tool_price_setting.prices': '{}',
       TopupGroupRatio: '',

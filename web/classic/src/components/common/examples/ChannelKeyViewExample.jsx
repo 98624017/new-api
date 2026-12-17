@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
-import React, { useState } from 'react';
+import React, { useLayoutEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button, Modal } from '@douyinfe/semi-ui';
 import { useSecureVerification } from '../../../hooks/common/useSecureVerification';
@@ -32,7 +32,6 @@ import ChannelKeyDisplay from '../ui/ChannelKeyDisplay';
 const ChannelKeyViewExample = ({ channelId }) => {
   const { t } = useTranslation();
   const [keyData, setKeyData] = useState('');
-  const [showKeyModal, setShowKeyModal] = useState(false);
 
   // 使用通用安全验证 Hook
   const {
@@ -45,24 +44,21 @@ const ChannelKeyViewExample = ({ channelId }) => {
     setVerificationCode,
     switchVerificationMethod,
   } = useSecureVerification({
-    onSuccess: (result) => {
-      // 验证成功后处理结果
-      if (result.success && result.data?.key) {
-        setKeyData(result.data.key);
-        setShowKeyModal(true);
-      }
-    },
+    onSuccess: setKeyData,
     successMessage: t('密钥获取成功'),
   });
 
-  // 开始查看密钥流程
-  const handleViewKey = async () => {
-    const apiCall = createApiCalls.viewChannelKey(channelId);
+  useLayoutEffect(() => {
+    setKeyData('');
+    cancelVerification();
+  }, [channelId, cancelVerification]);
 
-    await startVerification(apiCall, {
+  const handleViewKey = async () => {
+    if (!channelId) return;
+    setKeyData('');
+    await startVerification(createApiCalls.viewChannelKey(channelId), {
       title: t('查看渠道密钥'),
       description: t('为了保护账户安全，请验证您的身份。'),
-      preferredMethod: 'passkey', // 可以指定首选验证方式
     });
   };
 
@@ -89,10 +85,10 @@ const ChannelKeyViewExample = ({ channelId }) => {
       {/* 密钥显示模态框 */}
       <Modal
         title={t('渠道密钥信息')}
-        visible={showKeyModal}
-        onCancel={() => setShowKeyModal(false)}
+        visible={Boolean(keyData)}
+        onCancel={() => setKeyData('')}
         footer={
-          <Button type='primary' onClick={() => setShowKeyModal(false)}>
+          <Button type='primary' onClick={() => setKeyData('')}>
             {t('完成')}
           </Button>
         }

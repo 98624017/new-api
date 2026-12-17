@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	passkeysvc "github.com/QuantumNous/new-api/service/passkey"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -136,8 +137,23 @@ func recordLoginAudit(user *model.User, c *gin.Context) {
 
 // setup session & cookies and then return user info
 func setupLogin(user *model.User, c *gin.Context) {
+	if user.ParentID != 0 {
+		common.ApiErrorI18n(c, i18n.MsgUserUsernameOrPasswordError)
+		return
+	}
 	model.UpdateUserLastLoginAt(user.Id)
 	session := sessions.Default(c)
+	if _, err := rotateChannelKeySession(session); err != nil {
+		common.ApiErrorI18n(c, i18n.MsgUserSessionSaveFailed)
+		return
+	}
+	for _, key := range []string{
+		SecureVerificationSessionKey, secureVerificationMethodSessionKey, PasskeyReadySessionKey,
+		channelKeyPasskeySessionKey, passkeysvc.VerifySessionKey, passkeysvc.RegistrationSessionKey,
+		passkeysvc.LoginSessionKey, "pending_user_id", "pending_username",
+	} {
+		session.Delete(key)
+	}
 	session.Set("id", user.Id)
 	session.Set("username", user.Username)
 	session.Set("role", user.Role)
@@ -1046,9 +1062,12 @@ func ManageUser(c *gin.Context) {
 		Id: req.Id,
 	}
 	// Fill attributes
-	model.DB.Unscoped().Where(&user).First(&user)
-	if user.Id == 0 {
+	if req.Id <= 0 || model.DB.Unscoped().Where(&user).First(&user).Error != nil {
 		common.ApiErrorI18n(c, i18n.MsgUserNotExists)
+		return
+	}
+	if user.ParentID != 0 {
+		common.ApiError(c, model.ErrParentManagedUser)
 		return
 	}
 	myRole := c.GetInt("role")
@@ -1246,7 +1265,8 @@ func EmailBind(c *gin.Context) {
 }
 
 type topUpRequest struct {
-	Key string `json:"key"`
+	Key       string `json:"key"`
+	AttemptID string `json:"attempt_id"`
 }
 
 var topUpLocks sync.Map
@@ -1313,7 +1333,7 @@ func TopUp(c *gin.Context) {
 	if err != nil {
 		// 不向用户暴露兑换失败的细分原因，避免攻击者根据错误类型判断兑换码状态。
 		common.ApiErrorI18n(c, i18n.MsgRedeemFailed)
-		logger.LogError(c, fmt.Sprintf("failed to redeem key %s for user %d: %s", req.Key, id, err.Error()))
+		logger.LogError(c, fmt.Sprintf("failed to redeem for user %d", id))
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -1331,19 +1351,13 @@ func TokenRedeem(c *gin.Context) {
 	userId := c.GetInt("id")
 	tokenId := c.GetInt("token_id")
 	tokenKey := c.GetString("token_key")
-	lock := getTopUpLock(userId)
-	if !lock.TryLock() {
-		common.ApiErrorI18n(c, i18n.MsgUserTopUpProcessing)
-		return
-	}
-	defer lock.Unlock()
 	req := topUpRequest{}
 	err := c.ShouldBindJSON(&req)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	quota, err := model.RedeemByToken(req.Key, userId, tokenId, tokenKey)
+	quota, err := model.RedeemByTokenAttempt(req.Key, userId, tokenId, tokenKey, req.AttemptID)
 	if err != nil {
 		if errors.Is(err, model.ErrRedeemFailed) {
 			common.ApiErrorI18n(c, i18n.MsgRedeemFailed)
