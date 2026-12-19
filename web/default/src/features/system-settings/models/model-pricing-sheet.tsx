@@ -63,7 +63,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
 
-import { parseVideoSecondPrice } from '../../../../../shared/video-billing'
+import { isVideoSecondMode, parseVideoSecondPrice } from '../../../../../shared/video-billing'
 import {
   EMPTY_LANE_ENABLED,
   EMPTY_LANE_PRICES,
@@ -166,6 +166,7 @@ export const ModelPricingEditorPanel = forwardRef<
       name: '',
       price: '',
       videoReferenceRatio: '1',
+      videoReferencePrice: '',
       ratio: '',
       cacheRatio: '',
       createCacheRatio: '',
@@ -184,6 +185,7 @@ export const ModelPricingEditorPanel = forwardRef<
         name: editData.name,
         price: editData.price || '',
         videoReferenceRatio: editData.videoReferenceRatio ?? '1',
+        videoReferencePrice: editData.videoReferencePrice ?? '',
         ratio: editData.ratio || '',
         cacheRatio: editData.cacheRatio || '',
         createCacheRatio: editData.createCacheRatio || '',
@@ -201,6 +203,7 @@ export const ModelPricingEditorPanel = forwardRef<
         name: '',
         price: '',
         videoReferenceRatio: '1',
+        videoReferencePrice: '',
         ratio: '',
         cacheRatio: '',
         createCacheRatio: '',
@@ -412,10 +415,15 @@ export const ModelPricingEditorPanel = forwardRef<
 
   const validatePricingValues = useCallback(() => {
     if (
-      pricingMode === 'video_seconds' &&
+      isVideoSecondMode(pricingMode) &&
       parseVideoSecondPrice(form.getValues('price')) === null
     ) {
       form.setError('price', { message: t('Enter a price per second.') })
+      return false
+    }
+    if (pricingMode === 'video_reference_price' &&
+        parseVideoSecondPrice(form.getValues('videoReferencePrice')) === null) {
+      form.setError('videoReferencePrice', { message: t('Enter a price per second.') })
       return false
     }
     if (
@@ -472,6 +480,15 @@ export const ModelPricingEditorPanel = forwardRef<
   )
 
   const showActions = Boolean(onSave)
+  let priceLabel = t('Fixed price')
+  let priceDescription = t('Cost in USD per request, regardless of tokens used.')
+  if (pricingMode === 'video_reference_price') {
+    priceLabel = t('Without reference video')
+    priceDescription = t('Only generated seconds are billed.')
+  } else if (pricingMode === 'video_seconds') {
+    priceLabel = t('Price per second')
+    priceDescription = t('Each reference clip is rounded up to whole seconds before applying the multiplier.')
+  }
 
   return (
     <div
@@ -536,7 +553,7 @@ export const ModelPricingEditorPanel = forwardRef<
                 />
 
                 <Tabs
-                  value={pricingMode}
+                  value={isVideoSecondMode(pricingMode) ? 'video_seconds' : pricingMode}
                   onValueChange={handleModeChange}
                   className='gap-4'
                 >
@@ -599,28 +616,37 @@ export const ModelPricingEditorPanel = forwardRef<
 
                   <TabsContent
                     value={
-                      pricingMode === 'video_seconds'
+                      isVideoSecondMode(pricingMode)
                         ? 'video_seconds'
                         : 'per-request'
                     }
                     className='pt-0'
                   >
                     <FieldGroup className='gap-5'>
+                      {isVideoSecondMode(pricingMode) && (
+                        <Tabs value={pricingMode} onValueChange={handleModeChange}>
+                          <TabsList className='grid h-auto w-full grid-cols-2'>
+                            <TabsTrigger className='h-auto whitespace-normal' value='video_seconds'>
+                              {t('By reference duration')}
+                            </TabsTrigger>
+                            <TabsTrigger className='h-auto whitespace-normal' value='video_reference_price'>
+                              {t('By reference presence')}
+                            </TabsTrigger>
+                          </TabsList>
+                        </Tabs>
+                      )}
                       <FormField
                         control={form.control}
                         name='price'
                         render={({ field }) => (
                           <FormItem className='contents'>
                             <Field>
-                              <FieldLabel>
-                                {pricingMode === 'video_seconds'
-                                  ? t('Price per second')
-                                  : t('Fixed price')}
-                              </FieldLabel>
+                              <FieldLabel htmlFor='model-base-price'>{priceLabel}</FieldLabel>
                               <FormControl>
                                 <InputGroup>
                                   <InputGroupAddon>$</InputGroupAddon>
                                   <InputGroupInput
+                                    id='model-base-price'
                                     inputMode='decimal'
                                     placeholder='0.01'
                                     {...field}
@@ -632,26 +658,42 @@ export const ModelPricingEditorPanel = forwardRef<
                                     }}
                                   />
                                   <InputGroupAddon align='inline-end'>
-                                    {pricingMode === 'video_seconds'
+                                    {isVideoSecondMode(pricingMode)
                                       ? t('s')
                                       : t('per request')}
                                   </InputGroupAddon>
                                 </InputGroup>
                               </FormControl>
-                              <FieldDescription>
-                                {pricingMode === 'video_seconds'
-                                  ? t(
-                                      'Each reference clip is rounded up to whole seconds before applying the multiplier.'
-                                    )
-                                  : t(
-                                      'Cost in USD per request, regardless of tokens used.'
-                                    )}
-                              </FieldDescription>
+                              <FieldDescription>{priceDescription}</FieldDescription>
                               <FormMessage />
                             </Field>
                           </FormItem>
                         )}
                       />
+                      {pricingMode === 'video_reference_price' && (
+                        <FormField
+                          control={form.control}
+                          name='videoReferencePrice'
+                          render={({ field }) => (
+                            <FormItem>
+                              <FieldLabel htmlFor='video-reference-price'>{t('With reference video')}</FieldLabel>
+                              <FormControl>
+                                <InputGroup>
+                                  <InputGroupAddon>$</InputGroupAddon>
+                                  <InputGroupInput id='video-reference-price' inputMode='decimal' placeholder='0.15'
+                                    {...field}
+                                    onChange={(event) => {
+                                      if (numericDraftRegex.test(event.target.value)) field.onChange(event.target.value)
+                                    }}
+                                  />
+                                  <InputGroupAddon align='inline-end'>{t('s')}</InputGroupAddon>
+                                </InputGroup>
+                              </FormControl>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
+                      )}
                       {pricingMode === 'video_seconds' && (
                         <FormField
                           control={form.control}

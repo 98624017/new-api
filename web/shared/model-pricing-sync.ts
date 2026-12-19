@@ -17,6 +17,19 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
+import { isVideoSecondMode } from './video-billing'
+
+export const modelPricingPath = '/api/option/model_pricing'
+
+export function modelPricingPayload(values: Record<string, unknown>) {
+  return Object.fromEntries(
+    Object.entries(values).map(([key, value]) => [
+      key,
+      typeof value === 'string' ? value : JSON.stringify(value),
+    ])
+  )
+}
+
 const ratioOptions = {
   model_ratio: 'ModelRatio',
   completion_ratio: 'CompletionRatio',
@@ -29,6 +42,7 @@ const ratioOptions = {
 
 export const ratioSyncFields = Object.keys(ratioOptions)
 const modeKey = 'billing_setting.billing_mode'
+const referenceKey = 'billing_setting.video_reference_price'
 const exprKey = 'billing_setting.billing_expr'
 type Value = number | string
 type Fields = Record<string, Value>
@@ -51,7 +65,7 @@ export function preferredUpstreamField<Field extends string>(
   const expr = differences.billing_expr?.upstreams[source]
   if (expr != null && expr !== 'same') return 'billing_expr'
   if (
-    sourceValue(differences.billing_mode, source) === 'video_seconds' &&
+    isVideoSecondMode(sourceValue(differences.billing_mode, source)) &&
     ratioSyncFields.includes(field)
   ) {
     return 'model_price'
@@ -67,6 +81,13 @@ export function selectUpstreamPricing(
   value: Value
 ): Fields {
   const mode = sourceValue(differences.billing_mode, source)
+  if (mode === 'video_reference_price') {
+    const price = sourceValue(differences.model_price, source)
+    const reference = sourceValue(differences.video_reference_price, source)
+    if (typeof price !== 'number' || !Number.isFinite(price) || price < 0 ||
+        typeof reference !== 'number' || !Number.isFinite(reference) || reference < 0) return current
+    return { billing_mode: mode, model_price: price, video_reference_price: reference }
+  }
   const selection: Fields = { [field]: value }
   if (mode === 'video_seconds' || mode === 'ratio' || mode === 'tiered_expr') {
     selection.billing_mode = mode
@@ -87,6 +108,7 @@ export function selectUpstreamPricing(
   }
 
   const next = { ...current }
+  delete next.video_reference_price
   if (mode !== 'tiered_expr' && field !== 'billing_expr') {
     delete next.billing_expr
     delete next.billing_mode
@@ -110,6 +132,10 @@ export function isUpstreamPricingSelected(
   if (!selected || value == null || value === 'same') return false
   const unit = sourceValue(differences.billing_mode, source)
   if (unit && unit !== selected.billing_mode) return false
+  if (unit === 'video_reference_price') {
+    return selected.model_price === sourceValue(differences.model_price, source) &&
+      selected.video_reference_price === sourceValue(differences.video_reference_price, source)
+  }
   if (field === 'billing_mode' && unit !== 'tiered_expr') {
     for (const base of ['model_price', 'model_ratio']) {
       const quote = sourceValue(differences[base], source)
@@ -131,6 +157,7 @@ export function isUpstreamPricingSelected(
 }
 
 export function removeUpstreamPricing(current: Fields, field: string): Fields {
+  if (current.billing_mode === 'video_reference_price') return {}
   const next = { ...current }
   delete next[field]
   if (field === 'billing_mode') {
@@ -159,7 +186,14 @@ export function buildSyncedPricingOptions(
   )
   for (const [model, fields] of Object.entries(resolutions)) {
     const hasRatios = ratioSyncFields.some((field) => field in fields)
-    if ('model_price' in fields || fields.billing_mode === 'video_seconds') {
+    if (fields.billing_mode === 'video_reference_price') {
+      if (fields.model_price == null || fields.video_reference_price == null) continue
+      options[referenceKey] ??= {}
+      options[referenceKey][model] = Number(fields.video_reference_price)
+    } else if (fields.billing_mode && options[referenceKey]) {
+      delete options[referenceKey][model]
+    }
+    if ('model_price' in fields || isVideoSecondMode(fields.billing_mode)) {
       for (const key of Object.values(ratioOptions)) delete options[key][model]
     } else if (hasRatios) {
       delete options.ModelPrice[model]
@@ -169,13 +203,13 @@ export function buildSyncedPricingOptions(
       fields.billing_mode === 'ratio' ||
       (!fields.billing_mode &&
         hasRatios &&
-        options[modeKey][model] === 'video_seconds')
+        isVideoSecondMode(options[modeKey][model]))
     ) {
       delete options[modeKey][model]
       delete options[exprKey][model]
     } else if (fields.billing_mode != null) {
       options[modeKey][model] = fields.billing_mode
-      if (fields.billing_mode === 'video_seconds') {
+      if (isVideoSecondMode(fields.billing_mode)) {
         delete options[exprKey][model]
       }
     }

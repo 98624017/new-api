@@ -217,6 +217,7 @@ export type ModelSettings = {
   ExposeRatioEnabled: boolean
   'billing_setting.billing_mode': string
   'billing_setting.video_reference_ratio': string
+  'billing_setting.video_reference_price': string
   'billing_setting.billing_expr': string
   'tool_price_setting.prices': string
   TopupGroupRatio: string
@@ -272,6 +273,7 @@ export type BillingSettings = {
   ExposeRatioEnabled: boolean
   'billing_setting.billing_mode': string
   'billing_setting.video_reference_ratio': string
+  'billing_setting.video_reference_price': string
   'billing_setting.billing_expr': string
   'tool_price_setting.prices': string
   TopupGroupRatio: string
@@ -401,6 +403,7 @@ export type RatioType =
   | 'audio_ratio'
   | 'audio_completion_ratio'
   | 'model_price'
+  | 'video_reference_price'
   | 'billing_mode'
   | 'billing_expr'
 

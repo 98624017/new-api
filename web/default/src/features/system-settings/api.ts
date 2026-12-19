@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
+import { modelPricingPath, modelPricingPayload } from '../../../../shared/model-pricing-sync'
 
 import type {
   ConfirmPaymentComplianceResponse,
@@ -34,6 +35,11 @@ import type {
 export async function getSystemOptions() {
   const res = await api.get<SystemOptionsResponse>('/api/option/')
   return res.data
+}
+
+export async function updateModelPricing(values: Record<string, unknown>) {
+  const res = await api.put<UpdateOptionResponse>(modelPricingPath, modelPricingPayload(values))
+  if (!res.data.success) throw new Error(res.data.message)
 }
 
 export async function updateSystemOption(request: UpdateOptionRequest) {

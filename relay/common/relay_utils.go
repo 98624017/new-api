@@ -223,7 +223,7 @@ func ValidateMultipartDirect(c *gin.Context, info *RelayInfo) *dto.TaskError {
 	}
 
 	prompt = req.Prompt
-	if strings.TrimSpace(prompt) == "" && len(req.Content) > 0 && ((info.TaskRelayInfo != nil && info.VideoSeconds != nil) || billing_setting.GetBillingMode(req.Model) == billing_setting.BillingModeVideoSeconds) {
+	if strings.TrimSpace(prompt) == "" && len(req.Content) > 0 && ((info.TaskRelayInfo != nil && info.VideoSeconds != nil) || billing_setting.IsVideoSecondMode(billing_setting.GetBillingMode(req.Model))) {
 		for _, item := range req.Content {
 			if item["type"] == "text" {
 				prompt, _ = item["text"].(string)

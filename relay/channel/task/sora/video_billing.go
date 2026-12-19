@@ -17,7 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func (a *TaskAdaptor) PrepareVideoSecondBilling(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError {
+func (a *TaskAdaptor) PrepareVideoSecondBilling(c *gin.Context, info *relaycommon.RelayInfo, mode string) *dto.TaskError {
 	if info.VideoSeconds != nil {
 		return nil
 	}
@@ -40,9 +40,16 @@ func (a *TaskAdaptor) PrepareVideoSecondBilling(c *gin.Context, info *relaycommo
 	if err != nil {
 		return service.TaskErrorWrapperLocal(err, "invalid_reference_videos", http.StatusBadRequest)
 	}
-	ratio := billing_setting.GetVideoReferenceRatio(info.OriginModelName)
-	measured, problem := measureVideoSeconds(c.Request.Context(), seconds, references)
+	byPresence := mode == billing_setting.BillingModeVideoReferencePrice
+	var ratio float64
+	if !byPresence {
+		ratio = billing_setting.GetVideoReferenceRatio(info.OriginModelName)
+	}
+	measured, problem := measureVideoSeconds(c.Request.Context(), seconds, references, byPresence)
 	if problem != nil {
+		if byPresence {
+			return service.TaskErrorWrapperLocal(fmt.Errorf("invalid reference video at %s: %s", problem.Field, problem.Reason), "invalid_reference_videos", http.StatusBadRequest)
+		}
 		message := i18n.T(c, "reference_video."+problem.Reason, map[string]any{
 			"Field":      problem.Field,
 			"Status":     problem.HTTPStatus,
@@ -54,7 +61,9 @@ func (a *TaskAdaptor) PrepareVideoSecondBilling(c *gin.Context, info *relaycommo
 		taskErr.Data = problem
 		return taskErr
 	}
-	measured.ReferenceRatio = &ratio
+	if !byPresence {
+		measured.ReferenceRatio = &ratio
+	}
 	if total := measured.Total(); total <= 0 || math.IsInf(total, 0) || math.IsNaN(total) {
 		return service.TaskErrorWrapperLocal(fmt.Errorf("invalid weighted video duration"), "invalid_video_pricing", http.StatusBadRequest)
 	}
@@ -115,7 +124,14 @@ func referenceVideos(body map[string]any, content []map[string]any) ([]reference
 		return references, nil
 	}
 	for i, item := range content {
-		if item["type"] != "video_url" {
+		kind, ok := item["type"].(string)
+		if !ok || kind == "" {
+			return nil, fmt.Errorf("content[%d].type must be a non-empty string", i)
+		}
+		if kind != "video_url" {
+			if _, exists := item["video_url"]; exists {
+				return nil, fmt.Errorf("content[%d].video_url requires type video_url", i)
+			}
 			continue
 		}
 		field := fmt.Sprintf("content[%d].video_url", i)

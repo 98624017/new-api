@@ -3,6 +3,7 @@ package model
 import (
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -187,12 +188,19 @@ func InitOptionMap() {
 	loadOptionsFromDatabase()
 }
 
+// 串行化配置回读和保存，避免旧快照在新事务提交后覆盖内存配置。
+var optionWriteMu sync.Mutex
+
 func loadOptionsFromDatabase() {
+	optionWriteMu.Lock()
+	defer optionWriteMu.Unlock()
 	options, _ := AllOption()
+	common.OptionMapRWMutex.Lock()
+	defer common.OptionMapRWMutex.Unlock()
 	for _, option := range options {
 		billing, err := billing_setting.ParseOption(option.Key, option.Value)
 		if err == nil {
-			err = updateOptionMap(option.Key, option.Value, billing)
+			err = updateOptionMapLocked(option.Key, option.Value, billing)
 		}
 		if err != nil {
 			common.SysLog("failed to update option map: " + err.Error())
@@ -221,6 +229,8 @@ func UpdateOptionsBulk(values map[string]string) error {
 	if len(values) == 0 {
 		return nil
 	}
+	optionWriteMu.Lock()
+	defer optionWriteMu.Unlock()
 	billingUpdates := make(map[string]*billing_setting.OptionUpdate)
 	for key, value := range values {
 		if key == "ModelPrice" {
@@ -239,6 +249,21 @@ func UpdateOptionsBulk(values map[string]string) error {
 			billingUpdates[key] = update
 		}
 	}
+	modes := billingUpdates["billing_setting.billing_mode"]
+	reference := billingUpdates["billing_setting.video_reference_price"]
+	if _, changed := values["ModelPrice"]; changed || modes != nil || reference != nil {
+		var prices map[string]float64
+		if raw, ok := values["ModelPrice"]; ok {
+			if err := common.UnmarshalJsonStr(raw, &prices); err != nil {
+				return err
+			}
+		} else {
+			prices = ratio_setting.GetModelPriceCopy()
+		}
+		if err := billing_setting.ValidateVideoPrices(prices, modes, reference); err != nil {
+			return err
+		}
+	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		for k, v := range values {
 			option := Option{Key: k}
@@ -255,17 +280,17 @@ func UpdateOptionsBulk(values map[string]string) error {
 	if err != nil {
 		return err
 	}
+	common.OptionMapRWMutex.Lock()
+	defer common.OptionMapRWMutex.Unlock()
 	for k, v := range values {
-		if err := updateOptionMap(k, v, billingUpdates[k]); err != nil {
+		if err := updateOptionMapLocked(k, v, billingUpdates[k]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func updateOptionMap(key string, value string, billing *billing_setting.OptionUpdate) (err error) {
-	common.OptionMapRWMutex.Lock()
-	defer common.OptionMapRWMutex.Unlock()
+func updateOptionMapLocked(key string, value string, billing *billing_setting.OptionUpdate) (err error) {
 	if key == "ModelPrice" {
 		if err := ratio_setting.UpdateModelPriceByJSONString(value); err != nil {
 			return err

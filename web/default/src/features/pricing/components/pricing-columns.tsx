@@ -42,6 +42,7 @@ import {
 } from '../lib/price'
 import type { PricingModel, TokenUnit } from '../types'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
+import { VideoReferencePrices } from './video-reference-prices'
 
 // ----------------------------------------------------------------------------
 // Pricing Table Columns
@@ -214,6 +215,16 @@ export function usePricingColumns(
           )
         }
 
+        if (model.billing_mode === 'video_reference_price') {
+          return (
+            <VideoReferencePrices
+              model={model}
+              formatPrice={(rate) =>
+                stripTrailingZeros(formatRequestPrice(rate, showRechargePrice, priceRate, usdExchangeRate, selectedGroup))
+              }
+            />
+          )
+        }
         const price = stripTrailingZeros(
           formatRequestPrice(
             model,

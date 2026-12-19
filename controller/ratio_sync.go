@@ -70,19 +70,21 @@ var pricingSyncFields = []string{
 	"audio_ratio",
 	"audio_completion_ratio",
 	"model_price",
+	billing_setting.VideoReferencePriceField,
 	billing_setting.BillingModeField,
 	billing_setting.BillingExprField,
 }
 
 var numericPricingSyncFields = map[string]bool{
-	"model_ratio":            true,
-	"completion_ratio":       true,
-	"cache_ratio":            true,
-	"create_cache_ratio":     true,
-	"image_ratio":            true,
-	"audio_ratio":            true,
-	"audio_completion_ratio": true,
-	"model_price":            true,
+	"model_ratio":                            true,
+	"completion_ratio":                       true,
+	"cache_ratio":                            true,
+	"create_cache_ratio":                     true,
+	"image_ratio":                            true,
+	"audio_ratio":                            true,
+	"audio_completion_ratio":                 true,
+	"model_price":                            true,
+	billing_setting.VideoReferencePriceField: true,
 }
 
 type upstreamResult struct {
@@ -103,19 +105,6 @@ func pricingFields(data map[string]any) pricingSyncData {
 	for _, field := range pricingSyncFields {
 		fields[field] = valueMap(data[field])
 	}
-	// Older upstreams omit billing_mode for both token and per-call prices.
-	modes := make(map[string]any)
-	for _, field := range []string{"model_price", "model_ratio"} {
-		for model, value := range fields[field] {
-			if _, ok := asFloat64(value); ok {
-				modes[model] = billing_setting.BillingModeRatio
-			}
-		}
-	}
-	for model, mode := range fields[billing_setting.BillingModeField] {
-		modes[model] = mode
-	}
-	fields[billing_setting.BillingModeField] = modes
 	return fields
 }
 
@@ -160,6 +149,8 @@ func normalizeSyncValue(field string, value any) any {
 }
 
 func getLocalPricingSyncData() map[string]any {
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
 	data := billing_setting.GetPricingSyncData(map[string]any(ratio_setting.GetExposedData()))
 	data["image_ratio"] = ratio_setting.GetImageRatioCopy()
 	data["audio_ratio"] = ratio_setting.GetAudioRatioCopy()
@@ -410,7 +401,8 @@ func FetchUpstreamRatios(c *gin.Context) {
 				ModelName            string   `json:"model_name"`
 				QuotaType            int      `json:"quota_type"`
 				ModelRatio           float64  `json:"model_ratio"`
-				ModelPrice           float64  `json:"model_price"`
+				ModelPrice           *float64 `json:"model_price"`
+				VideoReferencePrice  *float64 `json:"video_reference_price"`
 				CompletionRatio      float64  `json:"completion_ratio"`
 				CacheRatio           *float64 `json:"cache_ratio"`
 				CreateCacheRatio     *float64 `json:"create_cache_ratio"`
@@ -434,6 +426,7 @@ func FetchUpstreamRatios(c *gin.Context) {
 			audioRatioMap := make(map[string]float64)
 			audioCompletionRatioMap := make(map[string]float64)
 			modelPriceMap := make(map[string]float64)
+			videoReferencePrices := make(map[string]float64)
 			billingModeMap := make(map[string]string)
 			billingExprMap := make(map[string]string)
 
@@ -441,14 +434,22 @@ func FetchUpstreamRatios(c *gin.Context) {
 				if item.ModelName == "" {
 					continue
 				}
-				if item.BillingMode == billing_setting.BillingModeVideoSeconds && item.QuotaType == 1 {
+				if item.BillingMode == billing_setting.BillingModeVideoReferencePrice {
+					if item.QuotaType != 1 || item.VideoReferencePrice == nil || item.ModelPrice == nil {
+						continue
+					}
+					videoReferencePrices[item.ModelName] = *item.VideoReferencePrice
+				}
+				if billing_setting.IsVideoSecondMode(item.BillingMode) && item.QuotaType == 1 {
 					billingModeMap[item.ModelName] = item.BillingMode
 				} else if item.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(item.BillingExpr) != "" {
 					billingModeMap[item.ModelName] = billing_setting.BillingModeTieredExpr
 					billingExprMap[item.ModelName] = item.BillingExpr
 				}
 				if item.QuotaType == 1 {
-					modelPriceMap[item.ModelName] = item.ModelPrice
+					if item.ModelPrice != nil {
+						modelPriceMap[item.ModelName] = *item.ModelPrice
+					}
 				} else {
 					modelRatioMap[item.ModelName] = item.ModelRatio
 					// completionRatio 可能为 0，此时也直接赋值，保持与上游一致
@@ -510,6 +511,9 @@ func FetchUpstreamRatios(c *gin.Context) {
 					priceAny[k] = v
 				}
 				converted["model_price"] = priceAny
+			}
+			if len(videoReferencePrices) > 0 {
+				converted[billing_setting.VideoReferencePriceField] = valueMap(videoReferencePrices)
 			}
 			if len(billingModeMap) > 0 {
 				converted[billing_setting.BillingModeField] = valueMap(billingModeMap)
@@ -612,8 +616,8 @@ func buildDifferences(localData pricingSyncData, successfulChannels []pricingSyn
 	}
 
 	for modelName := range allModels {
-		localMode := localData[billing_setting.BillingModeField][modelName]
-		if localMode == nil {
+		localMode, _ := localData[billing_setting.BillingModeField][modelName].(string)
+		if localMode == "" {
 			localMode = billing_setting.BillingModeRatio
 		}
 		for _, ratioType := range pricingSyncFields {
@@ -631,20 +635,52 @@ func buildDifferences(localData pricingSyncData, successfulChannels []pricingSyn
 
 			for _, channel := range successfulChannels {
 				var upstreamValue interface{} = nil
+				remoteMode, _ := channel.data[billing_setting.BillingModeField][modelName].(string)
+				if remoteMode == "" {
+					// 旧来源只提供基础价，无法判断它是否支持双档。
+					if localMode == billing_setting.BillingModeVideoReferencePrice {
+						continue
+					}
+					_, fixed := asFloat64(channel.data["model_price"][modelName])
+					_, token := asFloat64(channel.data["model_ratio"][modelName])
+					if fixed || token {
+						remoteMode = billing_setting.BillingModeRatio
+					}
+				}
+				dual := remoteMode == billing_setting.BillingModeVideoReferencePrice
+				if !dual && ratioType == billing_setting.VideoReferencePriceField {
+					continue
+				}
+				if dual {
+					price, baseOK := asFloat64(channel.data["model_price"][modelName])
+					reference, refOK := asFloat64(channel.data[billing_setting.VideoReferencePriceField][modelName])
+					if !baseOK || !refOK || price < 0 || reference < 0 {
+						continue
+					}
+				}
 
-				if val, exists := channel.data[ratioType][modelName]; exists {
+				val, exists := channel.data[ratioType][modelName]
+				if ratioType == billing_setting.BillingModeField && remoteMode != "" {
+					val, exists = remoteMode, true
+				}
+				if exists {
 					upstreamValue = normalizeSyncValue(ratioType, val)
 					hasUpstreamValue = true
 
-					remoteMode := channel.data[billing_setting.BillingModeField][modelName]
 					baseField := "model_price"
 					if channel.data["model_price"][modelName] == nil {
 						baseField = "model_ratio"
 					}
 					// A unit change must carry its base field, even if the number is unchanged.
-					switchesVideoUnit := remoteMode != nil && remoteMode != localMode &&
-						(remoteMode == billing_setting.BillingModeVideoSeconds || localMode == billing_setting.BillingModeVideoSeconds)
-					if switchesVideoUnit && ratioType == baseField {
+					switchesVideoUnit := remoteMode != "" && remoteMode != localMode &&
+						(billing_setting.IsVideoSecondMode(remoteMode) || billing_setting.IsVideoSecondMode(localMode))
+					// 任一档变价时，同一来源的两档单价与模式必须一起选择。
+					dualChanged := dual && (switchesVideoUnit ||
+						!valuesEqual(localData["model_price"][modelName], channel.data["model_price"][modelName]) ||
+						!valuesEqual(localData[billing_setting.VideoReferencePriceField][modelName], channel.data[billing_setting.VideoReferencePriceField][modelName]))
+					if dualChanged && (ratioType == "model_price" || ratioType == billing_setting.VideoReferencePriceField || ratioType == billing_setting.BillingModeField) {
+						hasDifference = true
+					} else if switchesVideoUnit && ratioType == baseField {
 						hasDifference = true
 					} else if localValue != nil && !valuesEqual(localValue, upstreamValue) {
 						hasDifference = true

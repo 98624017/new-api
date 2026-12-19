@@ -34,6 +34,7 @@ import { getModelBillingUnit, isTokenBasedModel } from '../lib/model-helpers'
 import { formatPrice, formatRequestPrice } from '../lib/price'
 import type { PricingModel, TokenUnit } from '../types'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
+import { VideoReferencePrices } from './video-reference-prices'
 import { ModelPerfBadge, type ModelPerfBadgeData } from './model-perf-badge'
 
 export interface ModelCardProps {
@@ -175,6 +176,15 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
           </span>
         )}
       </>
+    )
+  } else if (props.model.billing_mode === 'video_reference_price') {
+    priceSummary = (
+      <VideoReferencePrices
+        model={props.model}
+        formatPrice={(model) =>
+          formatRequestPrice(model, showRechargePrice, priceRate, usdExchangeRate, props.selectedGroup)
+        }
+      />
     )
   } else {
     priceSummary = (

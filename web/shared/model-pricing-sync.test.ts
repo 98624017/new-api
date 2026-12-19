@@ -22,6 +22,7 @@ import { test } from 'node:test'
 import {
   buildSyncedPricingOptions,
   isUpstreamPricingSelected,
+  modelPricingPayload,
   removeUpstreamPricing,
   selectUpstreamPricing,
 } from './model-pricing-sync'
@@ -54,6 +55,37 @@ const diffs = {
     upstreams: { call: 'ratio', token: 'ratio', seconds: 'same' },
   },
 }
+
+test('a single pricing update preserves explicit zero and accepts maps and JSON drafts', () => {
+  assert.deepEqual(modelPricingPayload({
+    ModelPrice: '{"movie":0}',
+    'billing_setting.video_reference_price': { movie: 0.15 },
+    [modeKey]: { movie: 'video_reference_price' },
+    ExposeRatioEnabled: false,
+  }), {
+    ModelPrice: '{"movie":0}',
+    'billing_setting.video_reference_price': '{"movie":0.15}',
+    [modeKey]: '{"movie":"video_reference_price"}',
+    ExposeRatioEnabled: 'false',
+  })
+})
+
+test('same base price from two sources keeps the selected reference price and can be undone', () => {
+  const mode = 'video_reference_price'
+  const offers = {
+    model_price: { current: 0.1, upstreams: { a: 0.1, b: 0.1, partial: 0.2 } },
+    video_reference_price: { current: null, upstreams: { a: 0.15, b: 0 } },
+    billing_mode: { current: 'video_seconds', upstreams: { a: mode, b: mode, partial: mode } },
+  }
+  const first = selectUpstreamPricing({}, offers, 'a', 'billing_mode', mode)
+  const second = selectUpstreamPricing(first, offers, 'b', 'video_reference_price', 0)
+  assert.deepEqual(second, { billing_mode: mode, model_price: 0.1, video_reference_price: 0 })
+  assert.equal(isUpstreamPricingSelected(second, offers, 'a', 'model_price', 0.1), false)
+  assert.deepEqual(selectUpstreamPricing(second, offers, 'partial', 'model_price', 0.2), second)
+  const result = buildSyncedPricingOptions(options, { movie: second })
+  assert.equal(result['billing_setting.video_reference_price'].movie, 0)
+  assert.deepEqual(removeUpstreamPricing(second, 'video_reference_price'), {})
+})
 
 test('accepting a per-call quote at the same numeric price removes the per-second unit and stale expression', () => {
   const fields = selectUpstreamPricing({}, diffs, 'call', 'model_price', 0.1)

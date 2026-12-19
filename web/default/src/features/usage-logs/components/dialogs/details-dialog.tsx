@@ -223,7 +223,9 @@ function BillingBreakdown(props: {
       { label: t('Billing Mode'), value: t('Video seconds') },
       {
         label: t('Duration'),
-        value: t('{{generation}} s generated + {{reference}} s reference × {{ratio}} = {{total}} s', video),
+        value: video.hasReference == null
+          ? t('{{generation}} s generated + {{reference}} s reference × {{ratio}} = {{total}} s', video)
+          : `${video.hasReference ? t('With reference video') : t('Without reference video')} · ${video.generation} ${t('s')}`,
       },
       {
         label: t('Billing Process'),

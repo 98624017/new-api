@@ -432,7 +432,7 @@ func TestReferenceVideoFallsBackToFullDownloadWhenRangeProbeCannotReadDuration(t
 	info := &common.RelayInfo{TaskRelayInfo: &common.TaskRelayInfo{}}
 	a := &TaskAdaptor{}
 	require.Nil(t, validateVideoBillingFixture(c, info, a))
-	require.Nil(t, a.PrepareVideoSecondBilling(c, info)) // channel retry
+	require.Nil(t, a.PrepareVideoSecondBilling(c, info, billing_setting.BillingModeVideoSeconds)) // channel retry
 	assert.Equal(t, float64(20), a.EstimateBilling(c, info)["seconds"])
 	assert.Equal(t, []common.ReferenceVideoProbe{
 		{Method: common.ReferenceVideoHeaderProbe, DurationSeconds: 2},
@@ -710,7 +710,7 @@ func TestReferenceVideoSecondsAcrossRequestFormats(t *testing.T) {
 		info := &common.RelayInfo{TaskRelayInfo: &common.TaskRelayInfo{}, ChannelMeta: &common.ChannelMeta{UpstreamModelName: "mapped-upstream"}}
 		a := &TaskAdaptor{}
 		require.Nil(t, a.ValidateRequestAndSetAction(c, info))
-		require.Nil(t, a.PrepareVideoSecondBilling(c, info))
+		require.Nil(t, a.PrepareVideoSecondBilling(c, info, billing_setting.BillingModeVideoSeconds))
 		ratio := 1.0
 		assert.Equal(t, &common.VideoSeconds{Generation: 3, Reference: 5, ReferenceRatio: &ratio, ReferenceProbes: []common.ReferenceVideoProbe{
 			{Method: common.ReferenceVideoHeaderProbe, DurationSeconds: 1.2},
@@ -746,7 +746,7 @@ func TestReferenceVideoRatioFrozenOnRetry(t *testing.T) {
 		a := &TaskAdaptor{}
 		require.Nil(t, validateVideoBillingFixture(c, info, a))
 		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{key: `{"movie":9}`}))
-		require.Nil(t, a.PrepareVideoSecondBilling(c, info))
+		require.Nil(t, a.PrepareVideoSecondBilling(c, info, billing_setting.BillingModeVideoSeconds))
 		assert.Equal(t, tc.want, a.EstimateBilling(c, info)["seconds"])
 		assert.Equal(t, 2, info.VideoSeconds.Reference)
 	}
@@ -812,8 +812,8 @@ func validateVideoBillingFixture(c *gin.Context, info *common.RelayInfo, adaptor
 		return err
 	}
 	req, _ := common.GetTaskRequest(c)
-	if billing_setting.GetBillingMode(req.Model) == billing_setting.BillingModeVideoSeconds {
-		return adaptor.PrepareVideoSecondBilling(c, info)
+	if mode := billing_setting.GetBillingMode(req.Model); billing_setting.IsVideoSecondMode(mode) {
+		return adaptor.PrepareVideoSecondBilling(c, info, mode)
 	}
 	return nil
 }

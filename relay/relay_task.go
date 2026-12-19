@@ -194,19 +194,29 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 
 	// 4. 价格计算：基础模型价格
 	info.OriginModelName = modelName
+	mode := billing_setting.GetBillingMode(modelName)
+	videoPricing := info.VideoSeconds != nil || billing_setting.IsVideoSecondMode(mode)
+	meter, compatible := adaptor.(interface {
+		PrepareVideoSecondBilling(*gin.Context, *relaycommon.RelayInfo, string) *dto.TaskError
+	})
+	if videoPricing {
+		if !compatible || info.Action == constant.TaskActionRemix || common.StringsContains(constant.TaskPricePatches, modelName) {
+			return nil, service.TaskErrorWrapperLocal(fmt.Errorf("video second pricing requires a compatible JSON video creation task, a price per second and no per-call override"), "invalid_video_pricing", http.StatusBadRequest)
+		}
+		// 双单价先选档以判断是否免费，时长折算则在确认价格后才下载素材。
+		if info.VideoSeconds == nil && mode == billing_setting.BillingModeVideoReferencePrice {
+			if taskErr := meter.PrepareVideoSecondBilling(c, info, mode); taskErr != nil {
+				return nil, taskErr
+			}
+		}
+	}
 	priceData, err := helper.ModelPriceHelperPerCall(c, info)
 	if err != nil {
 		return nil, service.TaskErrorWrapper(err, "model_price_error", http.StatusBadRequest)
 	}
 	info.PriceData = priceData
-	if info.VideoSeconds != nil || billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeVideoSeconds {
-		meter, ok := adaptor.(interface {
-			PrepareVideoSecondBilling(*gin.Context, *relaycommon.RelayInfo) *dto.TaskError
-		})
-		if !ok || !priceData.UsePrice || info.Action == constant.TaskActionRemix || common.StringsContains(constant.TaskPricePatches, modelName) {
-			return nil, service.TaskErrorWrapperLocal(fmt.Errorf("video second pricing requires a compatible JSON video creation task, a price per second and no per-call override"), "invalid_video_pricing", http.StatusBadRequest)
-		}
-		if taskErr := meter.PrepareVideoSecondBilling(c, info); taskErr != nil {
+	if videoPricing && info.VideoSeconds == nil {
+		if taskErr := meter.PrepareVideoSecondBilling(c, info, mode); taskErr != nil {
 			return nil, taskErr
 		}
 	}

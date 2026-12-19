@@ -17,7 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useEffect, useMemo, useState } from 'react';
-import { parseVideoSecondPrice, videoPricingExample } from '../../../../../../shared/video-billing';
+import { isVideoSecondMode, parseVideoSecondPrice, videoPricingExample, videoRatePreview } from '../../../../../../shared/video-billing';
+import { modelPricingPath, modelPricingPayload } from '../../../../../../shared/model-pricing-sync';
 import { API, showError, showSuccess } from '../../../../helpers';
 import {
   combineBillingExpr,
@@ -33,6 +34,7 @@ const EMPTY_MODEL = {
   billingMode: 'per-token',
   fixedPrice: '',
   videoReferenceRatio: '1',
+  videoReferencePrice: '',
   inputPrice: '',
   completionPrice: '',
   lockedCompletionRatio: '',
@@ -164,12 +166,15 @@ const buildModelState = (name, sourceMaps) => {
     ...EMPTY_MODEL,
     name,
     billingMode:
-      billingMode === 'video_seconds'
+      isVideoSecondMode(billingMode)
         ? billingMode
         : hasValue(fixedPrice)
           ? 'per-request'
           : 'per-token',
     fixedPrice,
+    videoReferencePrice: billingMode === 'video_reference_price'
+      ? toNumericString(sourceMaps.VideoReferencePrice[name])
+      : '',
     videoReferenceRatio: billingMode === 'video_seconds'
       ? toNumericString(sourceMaps.VideoReferenceRatio[name] ?? 1)
       : '1',
@@ -314,6 +319,9 @@ export const buildSummaryText = (model, t) => {
     return `${t('阶梯计费')} (${tierCount} ${t('档')})${requestRuleSuffix}`;
   }
 
+  if (model.billingMode === 'video_reference_price') {
+    return `${t('无参考视频')} $${model.fixedPrice} · ${t('有参考视频')} $${model.videoReferencePrice} / ${t('秒')}`;
+  }
   if (model.billingMode === 'video_seconds') {
     return hasValue(model.fixedPrice)
       ? `$${model.fixedPrice} / ${t('秒')} · ${t('参考视频系数')} × ${model.videoReferenceRatio}`
@@ -364,9 +372,9 @@ const serializeModel = (model, t) => {
 
   if (
     model.billingMode === 'per-request' ||
-    model.billingMode === 'video_seconds'
+    isVideoSecondMode(model.billingMode)
   ) {
-    if (model.billingMode === 'video_seconds') {
+    if (isVideoSecondMode(model.billingMode)) {
       result.ModelPrice = parseVideoSecondPrice(model.fixedPrice);
       if (result.ModelPrice === null) throw new Error(t('请输入每秒价格'));
     } else {
@@ -511,7 +519,7 @@ export const buildPreviewRows = (model, t) => {
 
   if (
     model.billingMode === 'per-request' ||
-    model.billingMode === 'video_seconds'
+    isVideoSecondMode(model.billingMode)
   ) {
     const rows = [
       {
@@ -521,6 +529,14 @@ export const buildPreviewRows = (model, t) => {
       },
     ];
     const price = parseVideoSecondPrice(model.fixedPrice);
+    if (model.billingMode === 'video_reference_price') {
+      return [
+        { key: 'price', label: t('无参考视频'), rate: price },
+        { key: 'reference', label: t('有参考视频'), rate: parseVideoSecondPrice(model.videoReferencePrice) },
+      ].map(({ key, label, rate }) => ({
+        key, label, value: videoRatePreview(rate, t('秒'), t('空')),
+      }));
+    }
     const ratio = parseVideoSecondPrice(model.videoReferenceRatio);
     if (model.billingMode === 'video_seconds' && price !== null && ratio !== null) {
       rows.push({
@@ -676,6 +692,7 @@ export function useModelPricingEditorState({
     const sourceMaps = {
       ModelPrice: parseOptionJSON(options.ModelPrice),
       VideoReferenceRatio: parseOptionJSON(options['billing_setting.video_reference_ratio']),
+      VideoReferencePrice: parseOptionJSON(options['billing_setting.video_reference_price']),
       ModelRatio: parseOptionJSON(options.ModelRatio),
       CompletionRatio: parseOptionJSON(options.CompletionRatio),
       CompletionRatioMeta: parseOptionJSON(options.CompletionRatioMeta),
@@ -1007,6 +1024,7 @@ export function useModelPricingEditorState({
           billingMode: selectedModel.billingMode,
           fixedPrice: selectedModel.fixedPrice,
           videoReferenceRatio: selectedModel.videoReferenceRatio,
+          videoReferencePrice: selectedModel.videoReferencePrice,
           inputPrice: selectedModel.inputPrice,
           completionPrice: selectedModel.completionPrice,
           cachePrice: selectedModel.cachePrice,
@@ -1079,11 +1097,18 @@ export function useModelPricingEditorState({
 
       const tieredOutput = {
         'billing_setting.video_reference_ratio': {},
+        'billing_setting.video_reference_price': {},
         'billing_setting.billing_mode': {},
         'billing_setting.billing_expr': {},
       };
 
       for (const model of models) {
+        if (model.billingMode === 'video_reference_price') {
+          const price = parseVideoSecondPrice(model.videoReferencePrice);
+          if (price === null) throw new Error(t('请输入每秒价格'));
+          tieredOutput['billing_setting.video_reference_price'][model.name] = price;
+          tieredOutput['billing_setting.billing_mode'][model.name] = model.billingMode;
+        }
         if (model.billingMode === 'video_seconds') {
           const ratio = parseVideoSecondPrice(model.videoReferenceRatio);
           if (ratio === null) throw new Error(t('请输入大于或等于 0 的系数。'));
@@ -1124,27 +1149,8 @@ export function useModelPricingEditorState({
         }
       }
 
-      const requestQueue = [
-        ...Object.entries(output).map(([key, value]) =>
-          API.put('/api/option/', {
-            key,
-            value: JSON.stringify(value, null, 2),
-          }),
-        ),
-        ...Object.entries(tieredOutput).map(([key, value]) =>
-          API.put('/api/option/', {
-            key,
-            value: JSON.stringify(value, null, 2),
-          }),
-        ),
-      ];
-
-      const results = await Promise.all(requestQueue);
-      for (const res of results) {
-        if (!res?.data?.success) {
-          throw new Error(res?.data?.message || t('保存失败，请重试'));
-        }
-      }
+      const saved = await API.put(modelPricingPath, modelPricingPayload({ ...output, ...tieredOutput }));
+      if (!saved?.data?.success) throw new Error(saved?.data?.message || t('保存失败，请重试'));
 
       showSuccess(t('保存成功'));
       await refresh();

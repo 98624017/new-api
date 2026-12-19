@@ -27,7 +27,7 @@ import * as z from 'zod'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 
-import { resetModelRatios } from '../api'
+import { resetModelRatios, updateModelPricing } from '../api'
 import { SettingsPageTitleStatusPortal } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
@@ -116,6 +116,7 @@ const createModelSchema = (t: Translate) =>
     ExposeRatioEnabled: z.boolean(),
     BillingMode: createJsonStringField(t),
     VideoReferenceRatio: createJsonStringField(t),
+    VideoReferencePrice: createJsonStringField(t),
     BillingExpr: createJsonStringField(t),
   })
 
@@ -161,6 +162,7 @@ export function RatioSettingsCard({
 }: RatioSettingsCardProps) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
+  const savePricing = useMutation({ mutationFn: updateModelPricing })
   const queryClient = useQueryClient()
   const [confirmOpen, setConfirmOpen] = useState(false)
 
@@ -194,6 +196,7 @@ export function RatioSettingsCard({
     ExposeRatioEnabled: modelDefaults.ExposeRatioEnabled,
     BillingMode: normalizeJsonString(modelDefaults.BillingMode),
     VideoReferenceRatio: normalizeJsonString(modelDefaults.VideoReferenceRatio),
+    VideoReferencePrice: normalizeJsonString(modelDefaults.VideoReferencePrice),
     BillingExpr: normalizeJsonString(modelDefaults.BillingExpr),
   })
   const [savedModelValues, setSavedModelValues] = useState(
@@ -231,6 +234,7 @@ export function RatioSettingsCard({
       ),
       BillingMode: formatJsonForTextarea(modelDefaults.BillingMode),
       VideoReferenceRatio: formatJsonForTextarea(modelDefaults.VideoReferenceRatio),
+      VideoReferencePrice: formatJsonForTextarea(modelDefaults.VideoReferencePrice),
       BillingExpr: formatJsonForTextarea(modelDefaults.BillingExpr),
     },
   })
@@ -266,6 +270,7 @@ export function RatioSettingsCard({
       ExposeRatioEnabled: modelDefaults.ExposeRatioEnabled,
       BillingMode: normalizeJsonString(modelDefaults.BillingMode),
       VideoReferenceRatio: normalizeJsonString(modelDefaults.VideoReferenceRatio),
+      VideoReferencePrice: normalizeJsonString(modelDefaults.VideoReferencePrice),
       BillingExpr: normalizeJsonString(modelDefaults.BillingExpr),
     }
     setSavedModelValues(modelNormalizedDefaults.current)
@@ -284,6 +289,7 @@ export function RatioSettingsCard({
       ),
       BillingMode: formatJsonForTextarea(modelDefaults.BillingMode),
       VideoReferenceRatio: formatJsonForTextarea(modelDefaults.VideoReferenceRatio),
+      VideoReferencePrice: formatJsonForTextarea(modelDefaults.VideoReferencePrice),
       BillingExpr: formatJsonForTextarea(modelDefaults.BillingExpr),
     })
   }, [modelDefaults, modelForm])
@@ -326,14 +332,16 @@ export function RatioSettingsCard({
         AudioRatio: normalizeJsonString(values.AudioRatio),
         AudioCompletionRatio: normalizeJsonString(values.AudioCompletionRatio),
         ExposeRatioEnabled: values.ExposeRatioEnabled,
-        BillingMode: normalizeJsonString(values.BillingMode),
         VideoReferenceRatio: normalizeJsonString(values.VideoReferenceRatio),
+        VideoReferencePrice: normalizeJsonString(values.VideoReferencePrice),
+        BillingMode: normalizeJsonString(values.BillingMode),
         BillingExpr: normalizeJsonString(values.BillingExpr),
       }
 
       const apiKeyMap: Record<string, string> = {
         BillingMode: 'billing_setting.billing_mode',
         VideoReferenceRatio: 'billing_setting.video_reference_ratio',
+        VideoReferencePrice: 'billing_setting.video_reference_price',
         BillingExpr: 'billing_setting.billing_expr',
       }
 
@@ -348,15 +356,19 @@ export function RatioSettingsCard({
         return
       }
 
-      for (const key of updates) {
-        const apiKey = apiKeyMap[key as string] || (key as string)
-        await updateOption.mutateAsync({ key: apiKey, value: normalized[key] })
-      }
-
-      modelNormalizedDefaults.current = normalized
-      setSavedModelValues(normalized)
+      const payload = Object.fromEntries(
+        updates.map((key) => [apiKeyMap[key] ?? key, normalized[key]])
+      )
+      savePricing.mutate(payload, {
+        onSuccess: () => {
+          modelNormalizedDefaults.current = normalized
+          setSavedModelValues(normalized)
+          toast.success(t('Setting updated successfully'))
+          void queryClient.invalidateQueries({ queryKey: ['system-options'] })
+        },
+      })
     },
-    [t, updateOption]
+    [t, savePricing, queryClient]
   )
 
   const saveGroupRatios = useCallback(
@@ -427,7 +439,7 @@ export function RatioSettingsCard({
           savedValues={savedModelValues}
           onSave={saveModelRatios}
           onReset={handleResetRatios}
-          isSaving={updateOption.isPending}
+          isSaving={savePricing.isPending}
           isResetting={resetMutation.isPending}
           variant={tab === 'unset-models' ? 'unset' : 'default'}
         />
@@ -457,6 +469,7 @@ export function RatioSettingsCard({
           AudioRatio: modelDefaults.AudioRatio,
           AudioCompletionRatio: modelDefaults.AudioCompletionRatio,
           'billing_setting.billing_mode': modelDefaults.BillingMode,
+          'billing_setting.video_reference_price': modelDefaults.VideoReferencePrice,
           'billing_setting.billing_expr': modelDefaults.BillingExpr,
         }}
       />

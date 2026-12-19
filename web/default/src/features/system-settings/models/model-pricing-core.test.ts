@@ -58,6 +58,16 @@ test('switching price units persists just the active fields, including explicit 
   })
 })
 
+test('two video prices retain zero without carrying the reference duration multiplier', () => {
+  const values = { name: 'movie', price: '0', videoReferencePrice: '0.15', videoReferenceRatio: '3' }
+  const mode = 'video_reference_price'
+  assert.deepEqual(buildModelPricingDraft(values, mode, '', ''), {
+    name: 'movie', billingMode: mode, price: '0', videoReferencePrice: '0.15',
+  })
+  const rows = buildPreviewRows(values, mode, '', '', '', EMPTY_LANE_PRICES, EMPTY_LANE_ENABLED, (key) => key)
+  assert.deepEqual(rows.map((row) => row.value), ['10 s × $0 = $0', '10 s × $0.15 = $1.5'])
+})
+
 test('the per-second summary distinguishes a missing price from a free rate', () => {
   const video = {
     name: 'video',

@@ -694,6 +694,7 @@ type ReferenceVideoProbe struct {
 type VideoSeconds struct {
 	Generation      int                   `json:"generation_seconds"`
 	Reference       int                   `json:"reference_seconds"`
+	HasReference    *bool                 `json:"has_reference,omitempty"` // 非 nil 表示按有无参考视频选价
 	ReferenceRatio  *float64              `json:"reference_ratio,omitempty"`
 	ReferenceProbes []ReferenceVideoProbe `json:"reference_probes,omitempty"`
 }

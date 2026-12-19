@@ -23,6 +23,13 @@ export function parseVideoSecondPrice(draft: string | undefined): number | null 
   return Number.isFinite(price) && price >= 0 ? price : null
 }
 
+export function videoRatePreview(rate: number | null, unit: string, empty: string) {
+  if (rate === null) return empty
+  const seconds = 10
+  const total = Number((seconds * rate).toPrecision(12))
+  return `${seconds} ${unit} × $${rate} = $${total}`
+}
+
 export function videoPricingExample(price: number, ratio: number) {
   const seconds = 3 + 5 * ratio
   return {
@@ -33,13 +40,17 @@ export function videoPricingExample(price: number, ratio: number) {
   }
 }
 
+export function isVideoSecondMode(mode: unknown): mode is 'video_seconds' | 'video_reference_price' {
+  return mode === 'video_seconds' || mode === 'video_reference_price'
+}
+
 export function getModelBillingUnit(model: {
   quota_type: number
   billing_mode?: string
 }): 'token' | 'request' | 'second' | undefined {
   if (model.quota_type === 0) return 'token'
   if (model.quota_type === 1) {
-    return model.billing_mode === 'video_seconds' ? 'second' : 'request'
+    return isVideoSecondMode(model.billing_mode) ? 'second' : 'request'
   }
 }
 
@@ -73,6 +84,10 @@ export function getVideoCharge(other: {
     return null
   }
 
+  if ('has_reference' in seconds) {
+    if (typeof seconds.has_reference !== 'boolean') return null
+    return { generation, hasReference: seconds.has_reference, total: generation, price }
+  }
   const ratio = 'reference_ratio' in seconds ? seconds.reference_ratio : 1
   if (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio < 0) return null
   const total = generation + reference * ratio

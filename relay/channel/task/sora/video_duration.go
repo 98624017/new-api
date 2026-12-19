@@ -66,25 +66,34 @@ func referenceVideoProbeProblem(field string, err error) *referenceVideoProblem 
 	return problem
 }
 
-func measureVideoSeconds(ctx context.Context, generation int, references []referenceVideo) (*relaycommon.VideoSeconds, *referenceVideoProblem) {
+func measureVideoSeconds(ctx context.Context, generation int, references []referenceVideo, byPresence bool) (*relaycommon.VideoSeconds, *referenceVideoProblem) {
 	if len(references) > maxReferenceVideos {
 		return nil, &referenceVideoProblem{Field: references[maxReferenceVideos].field, Reason: "too_many_videos"}
 	}
-	ctx, cancel := context.WithTimeout(ctx, referenceVideoDurationProbeTimeout)
-	defer cancel()
-	firstIndex := make(map[string]int, len(references))
-	result := &relaycommon.VideoSeconds{Generation: generation}
-	for i, ref := range references {
+	for _, ref := range references {
 		raw := strings.TrimSpace(ref.url)
 		u, err := url.Parse(raw)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 			return nil, &referenceVideoProblem{Field: ref.field, Reason: "invalid_url"}
 		}
+	}
+	result := &relaycommon.VideoSeconds{Generation: generation}
+	if byPresence {
+		hasReference := len(references) > 0
+		result.HasReference = &hasReference
+		return result, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, referenceVideoDurationProbeTimeout)
+	defer cancel()
+	firstIndex := make(map[string]int, len(references))
+	for i, ref := range references {
+		raw := strings.TrimSpace(ref.url)
 		var probe relaycommon.ReferenceVideoProbe
 		if first, ok := firstIndex[raw]; ok {
 			probe = result.ReferenceProbes[first]
 			probe.ReusedFrom = first + 1
 		} else {
+			var err error
 			probe, err = detectReferenceVideoDuration(ctx, raw)
 			switch {
 			case ctx.Err() != nil:

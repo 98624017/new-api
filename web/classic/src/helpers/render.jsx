@@ -1616,7 +1616,9 @@ export function getVideoBillingLines(other) {
   if (!video) return null;
   const seconds = i18next.t('秒');
   return [
-    i18next.t('生成 {{generation}} 秒 + 参考 {{reference}} 秒 × {{ratio}} = 计费 {{total}} 秒', video),
+    video.hasReference == null
+      ? i18next.t('生成 {{generation}} 秒 + 参考 {{reference}} 秒 × {{ratio}} = 计费 {{total}} 秒', video)
+      : `${video.hasReference ? i18next.t('有参考视频') : i18next.t('无参考视频')} · ${video.generation} ${seconds}`,
     `${formatCompactDisplayPrice(video.price)}/${seconds} × ${video.total} ${seconds} × ${getGroupRatioText(other.group_ratio, other.user_group_ratio)}`,
   ];
 }

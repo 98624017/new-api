@@ -77,6 +77,7 @@ import type {
 } from '../types'
 import { DynamicPricingBreakdown } from './dynamic-pricing-breakdown'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
+import { VideoReferencePrices } from './video-reference-prices'
 import { ModelDetailsApi } from './model-details-api'
 import { ModelDetailsPerformance } from './model-details-performance'
 
@@ -703,14 +704,26 @@ function PriceSection(props: {
   }
 
   if (!isTokenBased) {
+    if (props.model.billing_mode === 'video_reference_price') {
+      return (
+        <section>
+          <SectionTitle>{t('Price per second')}</SectionTitle>
+          <VideoReferencePrices
+            model={props.model}
+            formatPrice={(rate) =>
+              formatFixedPrice(rate, baseGroupKey, props.showRechargePrice, props.priceRate, props.usdExchangeRate, baseGroupRatioMap)
+            }
+          />
+        </section>
+      )
+    }
+    const unit = getModelBillingUnit(props.model) === 'second' ? t('Price per second') : t('Per request')
     return (
       <section>
         <SectionTitle>{t('Base Price')}</SectionTitle>
         <div className='flex items-baseline justify-between'>
           <span className='text-muted-foreground text-sm'>
-            {getModelBillingUnit(props.model) === 'second'
-              ? t('Price per second')
-              : t('Per request')}
+            {unit}
           </span>
           <span className='text-foreground font-mono text-sm font-semibold tabular-nums'>
             {formatFixedPrice(
@@ -1040,9 +1053,9 @@ function GroupPricingSection(props: {
       props.usdExchangeRate,
       props.groupRatio
     )
-  const renderFixedGroupPrice = (group: string) =>
+  const renderFixedGroupPrice = (group: string, model = props.model) =>
     formatFixedPrice(
-      props.model,
+      model,
       group,
       showRechargePrice,
       props.priceRate,
@@ -1105,7 +1118,13 @@ function GroupPricingSection(props: {
                   header: t('Price'),
                   className: `${thClass} text-right`,
                   cellClassName: 'py-2.5 text-right font-mono',
-                  cell: renderFixedGroupPrice,
+                  cell: (group: string) =>
+                    props.model.billing_mode === 'video_reference_price' ? (
+                      <VideoReferencePrices
+                        model={props.model}
+                        formatPrice={(model) => renderFixedGroupPrice(group, model)}
+                      />
+                    ) : renderFixedGroupPrice(group),
                 },
               ]),
         ]}

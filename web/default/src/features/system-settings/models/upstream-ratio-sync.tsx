@@ -28,7 +28,7 @@ import { buildSyncedPricingOptions } from '../../../../../shared/model-pricing-s
 import {
   fetchUpstreamRatios,
   getUpstreamChannels,
-  updateSystemOption,
+  updateModelPricing,
 } from '../api'
 import type {
   DifferencesMap,
@@ -77,6 +77,7 @@ type UpstreamRatioSyncProps = {
     AudioRatio: string
     AudioCompletionRatio: string
     'billing_setting.billing_mode': string
+    'billing_setting.video_reference_price': string
     'billing_setting.billing_expr': string
   }
 }
@@ -181,14 +182,7 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
   })
 
   const { mutate: syncMutate, isPending: isSyncPending } = useMutation({
-    mutationFn: async (updates: Array<{ key: string; value: string }>) => {
-      for (const update of updates) {
-        const result = await updateSystemOption(update)
-        if (!result.success) {
-          throw new Error(result.message || t('Failed to sync prices'))
-        }
-      }
-    },
+    mutationFn: updateModelPricing,
     onSuccess: () => {
       toast.success(t('Prices synced successfully'))
       queryClient.invalidateQueries({ queryKey: ['system-options'] })
@@ -292,6 +286,9 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
         modelRatios.AudioCompletionRatio
       ),
       ModelPrice: parseJsonRecord<number>(modelRatios.ModelPrice),
+      'billing_setting.video_reference_price': parseJsonRecord<number>(
+        modelRatios['billing_setting.video_reference_price']
+      ),
       'billing_setting.billing_mode': parseJsonRecord<string>(
         modelRatios['billing_setting.billing_mode']
       ),
@@ -326,13 +323,8 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
     async (currentRatios: ParsedRatios): Promise<boolean> => {
       const finalRatios = buildSyncedPricingOptions(currentRatios, resolutions)
 
-      const updates = Object.entries(finalRatios).map(([key, value]) => ({
-        key,
-        value: JSON.stringify(value, null, 2),
-      }))
-
       return new Promise<boolean>((resolve) => {
-        syncMutate(updates, {
+        syncMutate(finalRatios, {
           onSuccess: () => resolve(true),
           onError: () => resolve(false),
         })

@@ -3,6 +3,7 @@ package controller
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -115,6 +116,50 @@ func GetOptions(c *gin.Context) {
 type OptionUpdateRequest struct {
 	Key   string `json:"key"`
 	Value any    `json:"value"`
+}
+
+// UpdateModelPricing 仅接受定价表，避免批量写入绕过其他设置的专用校验。
+func UpdateModelPricing(c *gin.Context) {
+	var values map[string]string
+	if err := common.DecodeJson(c.Request.Body, &values); err != nil || len(values) == 0 {
+		common.ApiErrorMsg(c, "无效的模型定价配置")
+		return
+	}
+	keys := make([]string, 0, len(values))
+	for key, value := range values {
+		switch {
+		case key == "ExposeRatioEnabled":
+			if value != "true" && value != "false" {
+				common.ApiErrorMsg(c, "无效的倍率公开开关")
+				return
+			}
+		case strings.HasPrefix(key, "billing_setting."), key == "ModelPrice":
+			// UpdateOptionsBulk 校验计费配置及其关联价格。
+		case slices.Contains(completionRatioMetaOptionKeys, key):
+			var ratios map[string]*float64
+			if err := common.UnmarshalJsonStr(value, &ratios); err != nil || ratios == nil {
+				common.ApiErrorMsg(c, "无效的模型倍率表 "+key)
+				return
+			}
+			for name, ratio := range ratios {
+				if strings.TrimSpace(name) == "" || ratio == nil || *ratio < 0 {
+					common.ApiErrorMsg(c, "无效的模型倍率 "+key)
+					return
+				}
+			}
+		default:
+			common.ApiErrorMsg(c, "不支持的模型定价字段")
+			return
+		}
+		keys = append(keys, key)
+	}
+	if err := model.UpdateOptionsBulk(values); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	slices.Sort(keys)
+	recordManageAudit(c, "option.update", map[string]interface{}{"key": strings.Join(keys, ", ")})
+	common.ApiSuccess(c, nil)
 }
 
 func UpdateOption(c *gin.Context) {

@@ -185,17 +185,28 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 // ModelPriceHelperPerCall 按次/按量计费的 PriceHelper (MJ、Task)
 func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (types.PriceData, error) {
 	groupRatioInfo := HandleGroupRatio(c, info)
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
 
 	measuredVideo := info.TaskRelayInfo != nil && info.VideoSeconds != nil
 	modelPrice, success := info.PriceData.ModelPrice, info.PriceData.UsePrice
-	if !measuredVideo {
+	if !measuredVideo || !success {
 		modelPrice, success = ratio_setting.GetModelPrice(info.OriginModelName, true)
+		if measuredVideo && info.VideoSeconds.HasReference != nil {
+			referencePrice, ok := billing_setting.GetVideoReferencePrice(info.OriginModelName)
+			if !ok || !success {
+				return types.PriceData{}, fmt.Errorf("model %q requires both video prices per second", info.OriginModelName)
+			}
+			if *info.VideoSeconds.HasReference {
+				modelPrice = referencePrice
+			}
+		}
 	}
 	usePrice := success
 	var modelRatio float64
 
 	if !success {
-		if measuredVideo || billing_setting.GetBillingMode(info.OriginModelName) == billing_setting.BillingModeVideoSeconds {
+		if measuredVideo || billing_setting.IsVideoSecondMode(billing_setting.GetBillingMode(info.OriginModelName)) {
 			return types.PriceData{}, fmt.Errorf("video seconds pricing requires a price per second for model %q", info.OriginModelName)
 		}
 		defaultPrice, ok := ratio_setting.GetDefaultModelPriceMap()[info.OriginModelName]

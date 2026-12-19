@@ -50,6 +50,8 @@ import {
 } from '@douyinfe/semi-illustrations';
 import {
   buildSyncedPricingOptions,
+  modelPricingPath,
+  modelPricingPayload,
   isUpstreamPricingSelected,
   preferredUpstreamField,
   ratioSyncFields,
@@ -272,6 +274,7 @@ export default function UpstreamRatioSync(props) {
   const syncFieldOrder = [
     ...ratioSyncFields,
     'model_price',
+    'video_reference_price',
     'billing_mode',
     'billing_expr',
   ];
@@ -286,6 +289,7 @@ export default function UpstreamRatioSync(props) {
       audio_ratio: t('音频倍率'),
       audio_completion_ratio: t('音频补全倍率'),
       model_price: t('固定价格'),
+      video_reference_price: t('有参考视频'),
       billing_mode: t('计费模式'),
       billing_expr: t('表达式计费'),
     };
@@ -370,6 +374,7 @@ export default function UpstreamRatioSync(props) {
         props.options.AudioCompletionRatio || '{}',
       ),
       ModelPrice: JSON.parse(props.options.ModelPrice || '{}'),
+      'billing_setting.video_reference_price': JSON.parse(props.options['billing_setting.video_reference_price'] || '{}'),
       'billing_setting.billing_mode': JSON.parse(
         props.options['billing_setting.billing_mode'] || '{}',
       ),
@@ -459,16 +464,8 @@ export default function UpstreamRatioSync(props) {
       showInfo(t('正在同步价格，请稍候'));
       let success = false;
       try {
-        const updates = Object.entries(finalRatios).map(([key, value]) =>
-          API.put('/api/option/', {
-            key,
-            value: JSON.stringify(value, null, 2),
-          }),
-        );
-
-        const results = await Promise.all(updates);
-
-        if (results.every((res) => res.data.success)) {
+        const { data } = await API.put(modelPricingPath, modelPricingPayload(finalRatios));
+        if (data.success) {
           showSuccess(t('同步成功'));
           props.refresh();
 
@@ -493,7 +490,7 @@ export default function UpstreamRatioSync(props) {
           setResolutions({});
           success = true;
         } else {
-          showError(t('部分保存失败'));
+          showError(data.message || t('保存失败'));
         }
       } catch (error) {
         showError(t('保存失败'));
@@ -582,6 +579,7 @@ export default function UpstreamRatioSync(props) {
                 {t('音频补全倍率')}
               </Select.Option>
               <Select.Option value='model_price'>{t('固定价格')}</Select.Option>
+              <Select.Option value='video_reference_price'>{t('有参考视频')}</Select.Option>
               <Select.Option value='billing_expr'>
                 {t('表达式计费')}
               </Select.Option>
@@ -1002,6 +1000,7 @@ export default function UpstreamRatioSync(props) {
               props.options.AudioCompletionRatio || '{}',
             ),
             ModelPrice: JSON.parse(props.options.ModelPrice || '{}'),
+            'billing_setting.video_reference_price': JSON.parse(props.options['billing_setting.video_reference_price'] || '{}'),
             'billing_setting.billing_mode': JSON.parse(
               props.options['billing_setting.billing_mode'] || '{}',
             ),

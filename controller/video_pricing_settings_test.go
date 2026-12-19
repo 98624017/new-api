@@ -24,6 +24,7 @@ func TestVideoPricingSettingsRejectInvalidReplacements(t *testing.T) {
 	const modeKey = "billing_setting.billing_mode"
 	const exprKey = "billing_setting.billing_expr"
 	const ratioKey = "billing_setting.video_reference_ratio"
+	const priceKey = "billing_setting.video_reference_price"
 	optionMap := common.OptionMap
 	common.OptionMap = make(map[string]string)
 	t.Cleanup(func() { common.OptionMap = optionMap })
@@ -49,6 +50,7 @@ func TestVideoPricingSettingsRejectInvalidReplacements(t *testing.T) {
 	for _, tc := range []struct{ key, value string }{
 		{modeKey, "{"}, {modeKey, "null"}, {modeKey, `{"video":null}`},
 		{modeKey, `{"video":"unknown"}`}, {modeKey, `{"per-call":"video_seconds"}`},
+		{modeKey, `{"video":"video_reference_price"}`}, {priceKey, `{"video":null}`}, {priceKey, `{"video":-0.5}`},
 		{exprKey, `{"tiered":"not_defined"}`}, {exprKey, `{"tiered":"-1"}`},
 		{ratioKey, `{"video":null}`}, {ratioKey, `{"video":-1}`}, {ratioKey, `{"video":"0"}`},
 		{ratioKey, `{"video":1e999}`}, {ratioKey, `{" ":1}`}, {ratioKey, "null"},
@@ -89,6 +91,95 @@ func TestVideoPricingSettingsRejectInvalidReplacements(t *testing.T) {
 	}
 }
 
+func TestVideoPricingSettingsRequireBothPrices(t *testing.T) {
+	db := openTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	withTieredBillingConfig(t, map[string]string{}, map[string]string{})
+	old, prices := common.OptionMap, ratio_setting.ModelPrice2JSONString()
+	common.OptionMap = make(map[string]string)
+	t.Cleanup(func() {
+		common.OptionMap = old
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+	})
+	options := map[string]string{
+		"billing_setting.billing_mode":          `{"movie":"video_reference_price"}`,
+		"billing_setting.video_reference_price": `{"movie":0}`,
+		"ModelPrice":                            `{"other":1}`,
+	}
+	require.Error(t, model.UpdateOptionsBulk(options))
+	options["ModelPrice"] = `{"movie":0.1}`
+	require.NoError(t, model.UpdateOptionsBulk(options))
+	price, ok := billing_setting.GetVideoReferencePrice("movie")
+	require.True(t, ok)
+	assert.Zero(t, price)
+}
+
+func TestVideoPricingSettingsAtomicSwitch(t *testing.T) {
+	db := openTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.Log{}))
+	withTieredBillingConfig(t, map[string]string{}, map[string]string{})
+	old, prices := common.OptionMap, ratio_setting.ModelPrice2JSONString()
+	overrides, expose := constant.TaskPricePatches, ratio_setting.IsExposeRatioEnabled()
+	common.OptionMap = make(map[string]string)
+	constant.TaskPricePatches = []string{"fixed"}
+	ratio_setting.SetExposeRatioEnabled(true)
+	t.Cleanup(func() {
+		common.OptionMap, constant.TaskPricePatches = old, overrides
+		ratio_setting.SetExposeRatioEnabled(expose)
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+	})
+	const mode = "billing_setting.billing_mode"
+	const ref = "billing_setting.video_reference_price"
+	original := map[string]string{
+		mode: `{"movie":"video_reference_price"}`, ref: `{"movie":0}`,
+		"ModelPrice": `{"movie":0.1,"fixed":2}`,
+	}
+	require.NoError(t, model.UpdateOptionsBulk(original))
+	for _, key := range []string{ref, "ModelPrice"} {
+		require.Error(t, model.UpdateOption(key, "{}"))
+	}
+
+	save := func(values map[string]string) bool {
+		body, err := common.Marshal(values)
+		require.NoError(t, err)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPut, "/api/option/model_pricing", bytes.NewReader(body))
+		UpdateModelPricing(c)
+		var response struct {
+			Success bool `json:"success"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &response))
+		return response.Success
+	}
+	assert.False(t, save(map[string]string{
+		mode: `{"movie":"video_seconds","fixed":"video_reference_price"}`,
+		ref:  `{"fixed":0.15}`, "ModelPrice": `{"fixed":0.1,"movie":0.2}`,
+	}))
+	assert.False(t, save(map[string]string{"GitHubOAuthEnabled": "true"}))
+	assert.False(t, save(map[string]string{"ImageRatio": "{", "ModelPrice": `{"movie":9}`}))
+	assert.Equal(t, original, common.OptionMap)
+	var rows []model.Option
+	require.NoError(t, db.Find(&rows).Error)
+	require.Len(t, rows, len(original))
+	for _, row := range rows {
+		assert.Equal(t, original[row.Key], row.Value)
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	GetRatioConfig(c)
+	var exported struct {
+		Data map[string]any `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &exported))
+	assert.Equal(t, "video_reference_price", pricingFields(exported.Data)["billing_mode"]["movie"])
+	assert.Equal(t, 0.0, pricingFields(exported.Data)["video_reference_price"]["movie"])
+	assert.NotContains(t, exported.Data, "billing_expr")
+	assert.True(t, save(map[string]string{mode: `{"movie":"video_seconds"}`, ref: "{}"}))
+	assert.Equal(t, "video_seconds", billing_setting.GetBillingMode("movie"))
+	assert.Equal(t, "{}", common.OptionMap[ref])
+}
+
 func TestVideoSecondsRequiresExactPublicPrice(t *testing.T) {
 	const public = "gpt-4-gizmo-video"
 	withTieredBillingConfig(t, map[string]string{public: billing_setting.BillingModeVideoSeconds}, map[string]string{})
@@ -117,6 +208,22 @@ func TestVideoSecondsRequiresExactPublicPrice(t *testing.T) {
 }
 
 func TestSyncReportsVideoUnitChangesWithTheirBasePrice(t *testing.T) {
+	dual := map[string]string{"movie": "video_reference_price"}
+	base := map[string]float64{"movie": 0.1}
+	paired := pricingFields(map[string]any{"billing_mode": dual, "model_price": base, "video_reference_price": map[string]float64{"movie": 0.15}})
+	quotes := buildDifferences(paired, []pricingSyncSource{
+		{name: "complete", data: pricingFields(map[string]any{"billing_mode": dual, "model_price": base, "video_reference_price": map[string]float64{"movie": 0}})},
+		{name: "partial", data: pricingFields(map[string]any{"billing_mode": dual, "model_price": map[string]float64{"movie": 0.3}})},
+	})
+	assert.Equal(t, "video_reference_price", quotes["movie"]["billing_mode"].Upstreams["complete"])
+	assert.Equal(t, 0.1, quotes["movie"]["model_price"].Upstreams["complete"])
+	assert.Equal(t, 0.0, quotes["movie"]["video_reference_price"].Upstreams["complete"])
+	assert.Nil(t, quotes["movie"]["model_price"].Upstreams["partial"])
+	assert.Empty(t, buildDifferences(paired, []pricingSyncSource{
+		{name: "legacy", data: pricingFields(map[string]any{"model_price": map[string]float64{"movie": 0.2}})},
+		{name: "no price", data: pricingFields(map[string]any{"billing_mode": dual, "model_price": base})},
+	}))
+
 	local := pricingFields(map[string]any{
 		"billing_mode": map[string]string{"video": "video_seconds"},
 		"model_price":  map[string]float64{"video": 0.1, "fixed": 0.1},

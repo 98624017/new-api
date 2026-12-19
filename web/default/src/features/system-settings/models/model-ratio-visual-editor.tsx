@@ -77,6 +77,7 @@ type ModelRatioVisualEditorProps = {
   savedAudioCompletionRatio: string
   savedBillingMode: string
   savedVideoReferenceRatio: string
+  savedVideoReferencePrice: string
   savedBillingExpr: string
   modelPrice: string
   modelRatio: string
@@ -88,6 +89,7 @@ type ModelRatioVisualEditorProps = {
   audioCompletionRatio: string
   billingMode: string
   videoReferenceRatio: string
+  videoReferencePrice: string
   billingExpr: string
   candidateModelNames?: string[]
   candidateModelsLoading?: boolean
@@ -118,6 +120,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
     savedAudioCompletionRatio,
     savedBillingMode,
     savedVideoReferenceRatio,
+    savedVideoReferencePrice,
     savedBillingExpr,
     modelPrice,
     modelRatio,
@@ -129,6 +132,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
     audioCompletionRatio,
     billingMode,
     videoReferenceRatio,
+    videoReferencePrice,
     billingExpr,
     candidateModelNames,
     candidateModelsLoading,
@@ -204,6 +208,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       audioCompletionRatio: savedAudioCompletionRatio,
       billingMode: savedBillingMode,
       videoReferenceRatio: savedVideoReferenceRatio,
+      videoReferencePrice: savedVideoReferencePrice,
       billingExpr: savedBillingExpr,
     })
     const draftRows = buildModelSnapshots({
@@ -217,6 +222,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       audioCompletionRatio,
       billingMode,
       videoReferenceRatio,
+      videoReferencePrice,
       billingExpr,
     })
 
@@ -261,6 +267,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
     savedAudioCompletionRatio,
     savedBillingMode,
     savedVideoReferenceRatio,
+    savedVideoReferencePrice,
     savedBillingExpr,
     modelPrice,
     modelRatio,
@@ -272,6 +279,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
     audioCompletionRatio,
     billingMode,
     videoReferenceRatio,
+    videoReferencePrice,
     billingExpr,
   ])
 
@@ -281,6 +289,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
         (acc, model) => {
           const mode =
             model.billingMode === 'video_seconds' ||
+            model.billingMode === 'video_reference_price' ||
             model.billingMode === 'per-request' ||
             model.billingMode === 'tiered_expr'
               ? model.billingMode
@@ -293,6 +302,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
           'per-request': 0,
           tiered_expr: 0,
           video_seconds: 0,
+          video_reference_price: 0,
         } as Record<PricingMode, number>
       ),
     [models]
@@ -304,6 +314,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       let editBillingMode: PricingMode = 'per-token'
       if (
         editableModel.billingMode === 'tiered_expr' ||
+        editableModel.billingMode === 'video_reference_price' ||
         editableModel.billingMode === 'video_seconds'
       ) {
         editBillingMode = editableModel.billingMode
@@ -314,6 +325,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
         name: editableModel.name,
         price: editableModel.price,
         videoReferenceRatio: editableModel.videoReferenceRatio,
+        videoReferencePrice: editableModel.videoReferencePrice,
         ratio: editableModel.ratio,
         cacheRatio: editableModel.cacheRatio,
         createCacheRatio: editableModel.createCacheRatio,
@@ -390,6 +402,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
         billingMode,
         { fallback: {}, silent: true }
       )
+      const referencePrices = safeJsonParse<Record<string, number>>(
+        videoReferencePrice,
+        { fallback: {}, silent: true }
+      )
       const videoReferenceMap = safeJsonParse<Record<string, number>>(
         videoReferenceRatio,
         { fallback: {}, silent: true }
@@ -409,6 +425,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       delete audioCompletionMap[name]
       delete billingModeMap[name]
       delete videoReferenceMap[name]
+      delete referencePrices[name]
       delete billingExprMap[name]
 
       onChange('ModelPrice', JSON.stringify(priceMap, null, 2))
@@ -421,6 +438,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
       onChange(
         'AudioCompletionRatio',
         JSON.stringify(audioCompletionMap, null, 2)
+      )
+      onChange(
+        'billing_setting.video_reference_price',
+        JSON.stringify(referencePrices, null, 2)
       )
       onChange(
         'billing_setting.video_reference_ratio',
@@ -452,6 +473,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       audioCompletionRatio,
       billingMode,
       videoReferenceRatio,
+      videoReferencePrice,
       billingExpr,
       onChange,
       editData,
@@ -540,6 +562,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
         billingMode,
         { fallback: {}, silent: true }
       )
+      const referencePrices = safeJsonParse<Record<string, number>>(
+        videoReferencePrice,
+        { fallback: {}, silent: true }
+      )
       const videoReferenceMap = safeJsonParse<Record<string, number>>(
         videoReferenceRatio,
         { fallback: {}, silent: true }
@@ -570,6 +596,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
         delete audioCompletionMap[name]
         delete billingModeMap[name]
         delete videoReferenceMap[name]
+        delete referencePrices[name]
         delete billingExprMap[name]
 
         if (data.billingMode === 'tiered_expr') {
@@ -595,8 +622,13 @@ const ModelRatioVisualEditorComponent = forwardRef<
           setIfPresent(audioCompletionMap, name, data.audioCompletionRatio)
         } else if (
           data.billingMode === 'per-request' ||
+          data.billingMode === 'video_reference_price' ||
           data.billingMode === 'video_seconds'
         ) {
+          if (data.billingMode === 'video_reference_price') {
+            billingModeMap[name] = 'video_reference_price'
+            setIfPresent(referencePrices, name, data.videoReferencePrice)
+          }
           if (data.billingMode === 'video_seconds') {
             billingModeMap[name] = 'video_seconds'
             if (Number(data.videoReferenceRatio) !== 1) {
@@ -627,6 +659,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
         JSON.stringify(audioCompletionMap, null, 2)
       )
       onChange(
+        'billing_setting.video_reference_price',
+        JSON.stringify(referencePrices, null, 2)
+      )
+      onChange(
         'billing_setting.video_reference_ratio',
         JSON.stringify(videoReferenceMap, null, 2)
       )
@@ -650,6 +686,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       audioCompletionRatio,
       billingMode,
       videoReferenceRatio,
+      videoReferencePrice,
       billingExpr,
       onChange,
     ]
@@ -744,6 +781,11 @@ const ModelRatioVisualEditorComponent = forwardRef<
                     label: 'Video seconds',
                     value: 'video_seconds',
                     count: modeCounts.video_seconds,
+                  },
+                  {
+                    label: 'By reference presence',
+                    value: 'video_reference_price',
+                    count: modeCounts.video_reference_price,
                   },
                   {
                     label: 'Expression',
@@ -889,6 +931,7 @@ export const ModelRatioVisualEditor = memo(
         nextProps.savedAudioCompletionRatio &&
       prevProps.savedBillingMode === nextProps.savedBillingMode &&
       prevProps.savedVideoReferenceRatio === nextProps.savedVideoReferenceRatio &&
+      prevProps.savedVideoReferencePrice === nextProps.savedVideoReferencePrice &&
       prevProps.savedBillingExpr === nextProps.savedBillingExpr &&
       prevProps.modelPrice === nextProps.modelPrice &&
       prevProps.modelRatio === nextProps.modelRatio &&
@@ -900,6 +943,7 @@ export const ModelRatioVisualEditor = memo(
       prevProps.audioCompletionRatio === nextProps.audioCompletionRatio &&
       prevProps.billingMode === nextProps.billingMode &&
       prevProps.videoReferenceRatio === nextProps.videoReferenceRatio &&
+      prevProps.videoReferencePrice === nextProps.videoReferencePrice &&
       prevProps.billingExpr === nextProps.billingExpr &&
       prevProps.candidateModelNames === nextProps.candidateModelNames &&
       prevProps.candidateModelsLoading === nextProps.candidateModelsLoading &&

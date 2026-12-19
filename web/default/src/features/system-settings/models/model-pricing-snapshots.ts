@@ -32,6 +32,7 @@ export type ModelPricingSnapshotInput = {
   audioCompletionRatio: string
   billingMode: string
   videoReferenceRatio: string
+  videoReferencePrice: string
   billingExpr: string
 }
 
@@ -39,6 +40,7 @@ export type ModelPricingSnapshot = {
   name: string
   price?: string
   videoReferenceRatio?: string
+  videoReferencePrice?: string
   ratio?: string
   cacheRatio?: string
   createCacheRatio?: string
@@ -84,6 +86,7 @@ const ratioToPrice = (ratio?: string, denominator?: string) => {
 
 export const getModeLabel = (mode?: string) => {
   if (mode === 'video_seconds') return 'Video seconds'
+  if (mode === 'video_reference_price') return 'By reference presence'
   if (mode === 'per-request') return 'Per-request'
   if (mode === 'tiered_expr') return 'Expression'
   return 'Per-token'
@@ -92,7 +95,7 @@ export const getModeLabel = (mode?: string) => {
 export const getModeVariant = (
   mode?: string
 ): 'warning' | 'info' | 'success' => {
-  if (mode === 'per-request' || mode === 'video_seconds') return 'warning'
+  if (mode === 'per-request' || mode === 'video_seconds' || mode === 'video_reference_price') return 'warning'
   if (mode === 'tiered_expr') return 'info'
   return 'success'
 }
@@ -114,6 +117,10 @@ export const getPriceSummary = (
 ) => {
   if (row.billingMode === 'tiered_expr') {
     return getExpressionSummary(row, t)
+  }
+  if (row.billingMode === 'video_reference_price') {
+    if (!row.price || !row.videoReferencePrice) return t('Unset price')
+    return `${t('Without reference video')} $${row.price} / ${t('s')}`
   }
   if (row.billingMode === 'video_seconds' || row.billingMode === 'per-request') {
     if (!row.price) return t('Unset price')
@@ -146,6 +153,9 @@ export const getPriceDetail = (
     return row.requestRuleExpr
       ? t('Includes request rules')
       : t('Expression based')
+  }
+  if (row.billingMode === 'video_reference_price') {
+    return row.videoReferencePrice ? `${t('With reference video')} $${row.videoReferencePrice} / ${t('s')}` : t('Unset price')
   }
   if (row.billingMode === 'video_seconds') {
     return `${t('Reference video multiplier')} × ${row.videoReferenceRatio ?? '1'}`
@@ -182,6 +192,7 @@ export const buildModelSnapshots = ({
   audioCompletionRatio,
   billingMode,
   videoReferenceRatio,
+  videoReferencePrice,
   billingExpr,
 }: ModelPricingSnapshotInput): ModelPricingSnapshot[] => {
   const priceMap = safeJsonParse<Record<string, number>>(modelPrice, {
@@ -216,6 +227,10 @@ export const buildModelSnapshots = ({
     audioCompletionRatio,
     { fallback: {}, context: 'audio completion ratios' }
   )
+  const referencePrices = safeJsonParse<Record<string, number>>(videoReferencePrice, {
+    fallback: {},
+    silent: true,
+  })
   const videoReferenceMap = safeJsonParse<Record<string, number>>(videoReferenceRatio, {
     fallback: {},
     silent: true,
@@ -285,7 +300,8 @@ export const buildModelSnapshots = ({
       imageRatio: image,
       audioRatio: audio,
       audioCompletionRatio: audioCompletion,
-      billingMode: modeForModel === 'video_seconds' ? modeForModel : baseMode,
+      billingMode: modeForModel === 'video_seconds' || modeForModel === 'video_reference_price' ? modeForModel : baseMode,
+      videoReferencePrice: modeForModel === 'video_reference_price' ? referencePrices[name]?.toString() : undefined,
       videoReferenceRatio: modeForModel === 'video_seconds' ? String(videoReferenceMap[name] ?? 1) : undefined,
       hasConflict:
         price !== '' &&
@@ -305,6 +321,7 @@ export const getSnapshotSignature = (snapshot?: ModelPricingSnapshot) => {
   return JSON.stringify({
     price: snapshot.price || '',
     videoReferenceRatio: snapshot.videoReferenceRatio,
+    videoReferencePrice: snapshot.videoReferencePrice,
     ratio: snapshot.ratio || '',
     cacheRatio: snapshot.cacheRatio || '',
     createCacheRatio: snapshot.createCacheRatio || '',

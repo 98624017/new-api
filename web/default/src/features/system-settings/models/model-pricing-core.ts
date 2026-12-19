@@ -20,7 +20,7 @@ import * as z from 'zod'
 
 import { combineBillingExpr } from '@/features/pricing/lib/billing-expr'
 
-import { parseVideoSecondPrice, videoPricingExample } from '../../../../../shared/video-billing'
+import { parseVideoSecondPrice, videoPricingExample, videoRatePreview } from '../../../../../shared/video-billing'
 import { formatPricingNumber } from './pricing-format'
 
 export const createModelPricingSchema = (t: (key: string) => string) =>
@@ -28,6 +28,7 @@ export const createModelPricingSchema = (t: (key: string) => string) =>
     name: z.string().min(1, t('Model name is required')),
     price: z.string().optional(),
     videoReferenceRatio: z.string().optional(),
+    videoReferencePrice: z.string().optional(),
     ratio: z.string().optional(),
     cacheRatio: z.string().optional(),
     createCacheRatio: z.string().optional(),
@@ -46,6 +47,7 @@ export type PricingMode =
   | 'per-request'
   | 'tiered_expr'
   | 'video_seconds'
+  | 'video_reference_price'
 
 export type LaneKey =
   | 'completion'
@@ -59,6 +61,7 @@ export type ModelRatioData = {
   name: string
   price?: string
   videoReferenceRatio?: string
+  videoReferencePrice?: string
   ratio?: string
   cacheRatio?: string
   createCacheRatio?: string
@@ -220,9 +223,10 @@ export function buildModelPricingDraft(
   billingExpr: string,
   requestRuleExpr: string
 ): ModelRatioData {
-  const { name, price, videoReferenceRatio, ...ratios } = values
+  const { name, price, videoReferenceRatio, videoReferencePrice, ...ratios } = values
   const model = { name: name.trim(), billingMode }
   if (billingMode === 'video_seconds') return { ...model, price, videoReferenceRatio }
+  if (billingMode === 'video_reference_price') return { ...model, price, videoReferencePrice }
   if (billingMode === 'per-token') return { ...model, ...ratios }
   if (billingMode === 'tiered_expr') {
     return { ...model, ...ratios, price, billingExpr, requestRuleExpr }
@@ -253,6 +257,15 @@ export function buildPreviewRows(
     ]
   }
 
+  if (mode === 'video_reference_price') {
+    return [
+      { key: 'price', label: t('Without reference video'), price: values.price },
+      { key: 'videoReferencePrice', label: t('With reference video'), price: values.videoReferencePrice },
+    ].map(({ key, label, price }) => {
+      const rate = parseVideoSecondPrice(price)
+      return { key, label, value: videoRatePreview(rate, t('s'), t('Empty')) }
+    })
+  }
   if (mode === 'per-request' || mode === 'video_seconds') {
     const rows: PreviewRow[] = [
       {

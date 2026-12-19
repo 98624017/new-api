@@ -3,6 +3,8 @@ package controller
 import (
 	"net/http"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
@@ -17,9 +19,12 @@ func GetRatioConfig(c *gin.Context) {
 		return
 	}
 
+	common.OptionMapRWMutex.RLock()
+	data := billing_setting.GetVideoPricingSyncData(ratio_setting.GetExposedData())
+	common.OptionMapRWMutex.RUnlock()
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    ratio_setting.GetExposedData(),
+		"data":    data,
 	})
 }

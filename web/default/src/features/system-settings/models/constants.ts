@@ -67,6 +67,7 @@ export const RATIO_TYPE_OPTIONS = [
   { label: 'Audio ratio', value: 'audio_ratio' },
   { label: 'Audio completion ratio', value: 'audio_completion_ratio' },
   { label: 'Fixed price', value: 'model_price' },
+  { label: 'With reference video', value: 'video_reference_price' },
   { label: 'Expression billing', value: 'billing_expr' },
 ] as const
 

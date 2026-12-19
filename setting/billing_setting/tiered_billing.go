@@ -14,12 +14,14 @@ import (
 )
 
 const (
-	BillingModeRatio         = "ratio"
-	BillingModeTieredExpr    = "tiered_expr"
-	BillingModeVideoSeconds  = "video_seconds"
-	BillingModeField         = "billing_mode"
-	BillingExprField         = "billing_expr"
-	VideoReferenceRatioField = "video_reference_ratio"
+	BillingModeRatio               = "ratio"
+	BillingModeTieredExpr          = "tiered_expr"
+	BillingModeVideoSeconds        = "video_seconds"
+	BillingModeVideoReferencePrice = "video_reference_price"
+	BillingModeField               = "billing_mode"
+	BillingExprField               = "billing_expr"
+	VideoReferenceRatioField       = "video_reference_ratio"
+	VideoReferencePriceField       = "video_reference_price"
 )
 
 // BillingSetting is managed by config.GlobalConfig.Register.
@@ -27,6 +29,7 @@ type BillingSetting struct {
 	BillingMode         map[string]string  `json:"billing_mode"`
 	BillingExpr         map[string]string  `json:"billing_expr"`
 	VideoReferenceRatio map[string]float64 `json:"video_reference_ratio"`
+	VideoReferencePrice map[string]float64 `json:"video_reference_price"`
 }
 
 var billingMu sync.RWMutex
@@ -35,6 +38,7 @@ var billingSetting = BillingSetting{
 	BillingMode:         make(map[string]string),
 	BillingExpr:         make(map[string]string),
 	VideoReferenceRatio: make(map[string]float64),
+	VideoReferencePrice: make(map[string]float64),
 }
 
 func init() {
@@ -52,6 +56,17 @@ func GetBillingMode(model string) string {
 		return mode
 	}
 	return BillingModeRatio
+}
+
+func IsVideoSecondMode(mode string) bool {
+	return mode == BillingModeVideoSeconds || mode == BillingModeVideoReferencePrice
+}
+
+func GetVideoReferencePrice(model string) (float64, bool) {
+	billingMu.RLock()
+	defer billingMu.RUnlock()
+	price, ok := billingSetting.VideoReferencePrice[model]
+	return price, ok && billingSetting.BillingMode[model] == BillingModeVideoReferencePrice
 }
 
 func GetVideoReferenceRatio(model string) float64 {
@@ -85,7 +100,7 @@ func GetBillingExprCopy() map[string]string {
 type OptionUpdate struct {
 	field   string
 	entries map[string]string
-	ratios  map[string]float64
+	numbers map[string]float64
 }
 
 // ParseOption prepares a replacement map without changing the active settings.
@@ -95,19 +110,19 @@ func ParseOption(key, value string) (*OptionUpdate, error) {
 	if !ok {
 		return nil, nil
 	}
-	if field == VideoReferenceRatioField {
+	if field == VideoReferenceRatioField || field == VideoReferencePriceField {
 		var entries map[string]*float64
 		if err := common.UnmarshalJsonStr(value, &entries); err != nil || entries == nil {
 			return nil, fmt.Errorf("%s must be a JSON object mapping model IDs to numbers", key)
 		}
-		ratios := make(map[string]float64, len(entries))
-		for model, ratio := range entries {
-			if model == "" || strings.TrimSpace(model) != model || ratio == nil || *ratio < 0 {
-				return nil, fmt.Errorf("%s requires a model ID and a non-negative ratio for %q", key, model)
+		numbers := make(map[string]float64, len(entries))
+		for model, number := range entries {
+			if model == "" || strings.TrimSpace(model) != model || number == nil || *number < 0 {
+				return nil, fmt.Errorf("%s requires a model ID and a non-negative number for %q", key, model)
 			}
-			ratios[model] = *ratio
+			numbers[model] = *number
 		}
-		return &OptionUpdate{field: field, ratios: ratios}, nil
+		return &OptionUpdate{field: field, numbers: numbers}, nil
 	}
 	if field != BillingModeField && field != BillingExprField {
 		return nil, fmt.Errorf("unknown billing setting %q", key)
@@ -122,7 +137,7 @@ func ParseOption(key, value string) (*OptionUpdate, error) {
 		}
 		if field == BillingModeField {
 			switch entry {
-			case BillingModeRatio, BillingModeTieredExpr, BillingModeVideoSeconds:
+			case BillingModeRatio, BillingModeTieredExpr, BillingModeVideoSeconds, BillingModeVideoReferencePrice:
 			default:
 				return nil, fmt.Errorf("%s: unknown billing mode %q for model %q", key, entry, model)
 			}
@@ -139,8 +154,32 @@ func (u *OptionUpdate) ValidateForSave() error {
 			if err := SmokeTestExpr(entry); err != nil {
 				return fmt.Errorf("invalid billing expression for model %q: %w", model, err)
 			}
-		} else if entry == BillingModeVideoSeconds && common.StringsContains(constant.TaskPricePatches, model) {
+		} else if IsVideoSecondMode(entry) && common.StringsContains(constant.TaskPricePatches, model) {
 			return fmt.Errorf("remove model %q from TASK_PRICE_PATCH before enabling video seconds pricing", model)
+		}
+	}
+	return nil
+}
+
+func ValidateVideoPrices(base map[string]float64, modes, reference *OptionUpdate) error {
+	billingMu.RLock()
+	defer billingMu.RUnlock()
+	entries := billingSetting.BillingMode
+	if modes != nil {
+		entries = modes.entries
+	}
+	prices := billingSetting.VideoReferencePrice
+	if reference != nil {
+		prices = reference.numbers
+	}
+	for model, mode := range entries {
+		if mode != BillingModeVideoReferencePrice {
+			continue
+		}
+		_, hasBase := base[model]
+		_, hasReference := prices[model]
+		if !hasBase || !hasReference {
+			return fmt.Errorf("model %q requires both video prices per second", model)
 		}
 	}
 	return nil
@@ -155,19 +194,45 @@ func (u *OptionUpdate) Apply() {
 	case BillingExprField:
 		billingSetting.BillingExpr = u.entries
 	case VideoReferenceRatioField:
-		billingSetting.VideoReferenceRatio = u.ratios
+		billingSetting.VideoReferenceRatio = u.numbers
+	case VideoReferencePriceField:
+		billingSetting.VideoReferencePrice = u.numbers
 	}
 }
 
+// 公开倍率接口仅补充视频计价信息，不公开管理员保存的计费表达式。
+func GetVideoPricingSyncData(base map[string]any) map[string]any {
+	billingMu.RLock()
+	defer billingMu.RUnlock()
+	result := lo.Assign(base)
+	modes := make(map[string]string)
+	prices := make(map[string]float64)
+	for model, mode := range billingSetting.BillingMode {
+		if IsVideoSecondMode(mode) {
+			modes[model] = mode
+		}
+		if price, ok := billingSetting.VideoReferencePrice[model]; ok && mode == BillingModeVideoReferencePrice {
+			prices[model] = price
+		}
+	}
+	if len(modes) > 0 {
+		result[BillingModeField] = modes
+	}
+	if len(prices) > 0 {
+		result[VideoReferencePriceField] = prices
+	}
+	return result
+}
+
 func GetPricingSyncData(base map[string]any) map[string]any {
-	extra := make(map[string]any, 2)
+	result := GetVideoPricingSyncData(base)
 	if modes := GetBillingModeCopy(); len(modes) > 0 {
-		extra[BillingModeField] = modes
+		result[BillingModeField] = modes
 	}
 	if exprs := GetBillingExprCopy(); len(exprs) > 0 {
-		extra[BillingExprField] = exprs
+		result[BillingExprField] = exprs
 	}
-	return lo.Assign(base, extra)
+	return result
 }
 
 // ---------------------------------------------------------------------------

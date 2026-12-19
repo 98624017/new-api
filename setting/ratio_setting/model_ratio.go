@@ -376,7 +376,7 @@ func UpdateModelPriceByJSONString(jsonStr string) error {
 
 // GetModelPrice 返回模型的价格，如果模型不存在则返回-1，false
 func GetModelPrice(name string, printErr bool) (float64, bool) {
-	videoSeconds := billing_setting.GetBillingMode(name) == billing_setting.BillingModeVideoSeconds
+	videoSeconds := billing_setting.IsVideoSecondMode(billing_setting.GetBillingMode(name))
 	if !videoSeconds {
 		name = FormatMatchingModelName(name)
 	}

@@ -36,6 +36,7 @@ import {
   verifyJSON,
 } from '../../../helpers';
 import { useTranslation } from 'react-i18next';
+import { modelPricingPath, modelPricingPayload } from '../../../../../shared/model-pricing-sync';
 
 export default function ModelRatioSettings(props) {
   const [loading, setLoading] = useState(false);
@@ -56,55 +57,23 @@ export default function ModelRatioSettings(props) {
 
   async function onSubmit() {
     try {
-      await refForm.current
-        .validate()
-        .then(() => {
-          const updateArray = compareObjects(inputs, inputsRow);
-          if (!updateArray.length)
-            return showWarning(t('你似乎并没有修改什么'));
-
-          const requestQueue = updateArray.map((item) => {
-            const value =
-              typeof inputs[item.key] === 'boolean'
-                ? String(inputs[item.key])
-                : inputs[item.key];
-            return API.put('/api/option/', { key: item.key, value });
-          });
-
-          setLoading(true);
-          Promise.all(requestQueue)
-            .then((res) => {
-              if (res.includes(undefined)) {
-                return showError(
-                  requestQueue.length > 1
-                    ? t('部分保存失败，请重试')
-                    : t('保存失败'),
-                );
-              }
-
-              for (let i = 0; i < res.length; i++) {
-                if (!res[i].data.success) {
-                  return showError(res[i].data.message);
-                }
-              }
-
-              showSuccess(t('保存成功'));
-              props.refresh();
-            })
-            .catch((error) => {
-              console.error('Unexpected error:', error);
-              showError(t('保存失败，请重试'));
-            })
-            .finally(() => {
-              setLoading(false);
-            });
-        })
-        .catch(() => {
-          showError(t('请检查输入'));
-        });
-    } catch (error) {
-      showError(t('请检查输入'));
-      console.error(error);
+      await refForm.current.validate();
+    } catch {
+      return showError(t('请检查输入'));
+    }
+    const changes = compareObjects(inputs, inputsRow);
+    if (!changes.length) return showWarning(t('你似乎并没有修改什么'));
+    const values = Object.fromEntries(changes.map(({ key }) => [key, inputs[key]]));
+    setLoading(true);
+    try {
+      const { data } = await API.put(modelPricingPath, modelPricingPayload(values));
+      if (!data.success) return showError(data.message || t('保存失败'));
+      showSuccess(t('保存成功'));
+      props.refresh();
+    } catch {
+      showError(t('保存失败，请重试'));
+    } finally {
+      setLoading(false);
     }
   }
 

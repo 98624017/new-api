@@ -44,7 +44,15 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
 	if info.TaskRelayInfo != nil && info.VideoSeconds != nil {
 		other["video_seconds"] = info.VideoSeconds
 		video := info.VideoSeconds
-		logContent += fmt.Sprintf("，生成 %d 秒 + 参考 %d 秒 × %g = 计费 %g 秒", video.Generation, video.Reference, video.Ratio(), video.Total())
+		if video.HasReference != nil {
+			tier := "无参考视频"
+			if *video.HasReference {
+				tier = "有参考视频"
+			}
+			logContent += fmt.Sprintf("，%s，生成 %d 秒 × $%g/秒", tier, video.Generation, info.PriceData.ModelPrice)
+		} else {
+			logContent += fmt.Sprintf("，生成 %d 秒 + 参考 %d 秒 × %g = 计费 %g 秒", video.Generation, video.Reference, video.Ratio(), video.Total())
+		}
 	}
 	other["request_path"] = c.Request.URL.Path
 	other["model_price"] = info.PriceData.ModelPrice
