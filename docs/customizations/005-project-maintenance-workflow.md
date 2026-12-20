@@ -42,6 +42,7 @@
 - `.gitignore`
   - 保留本地生成物忽略规则，包含 `.tmp-newapi-verify`、Playwright CLI 与 gstack 目录、`meituapi/`、本地 API 参考文件和 Nginx 排障文档等验证/素材产物。
 - `AGENTS.md`
+  - 本项目仅要求 SQLite 和 PostgreSQL 兼容。开发、迁移、审查和验收均不安排 MySQL 验证。
   - 保留[验证基线规则](../../AGENTS.md#verification-baselines)。日常核对使用改动前的项目快照，补丁增量验证复用未变化的前序补丁。完整重放仍从锁定上游开始。
 - `README.md` / `README.zh_CN.md`
   - 保留本地维护说明入口。

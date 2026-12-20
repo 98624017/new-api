@@ -6,7 +6,7 @@
 
 ## 1. 已验证范围与已知限制
 
-本地已使用同一运行时候选镜像验证：
+当前主数据库演练仅覆盖 SQLite 和 PostgreSQL。以下为该候选镜像的历史验证记录。
 
 - SQLite、MySQL 5.7、PostgreSQL 9.6、PostgreSQL 15 空库启动及 Redis 连接。
 - 当前版本写入代表性用户、Token 和额度数据后，由候选版本复用同一数据卷升级并回读。
@@ -47,25 +47,7 @@ sqlite3 /backup/new-api-pre-7c28993f.db "PRAGMA integrity_check;"
 
 完整记录 `/data` 持久卷的挂载路径和文件校验和。
 
-### 3.2 MySQL 5.7
-
-MySQL 5.7 服务必须显式使用 `utf8mb4`，本地验证使用：
-
-```text
---character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
-```
-
-升级前创建一致性逻辑备份，并验证可恢复到独立实例：
-
-```bash
-mysqldump --single-transaction --routines --triggers --events \
-  --hex-blob --default-character-set=utf8mb4 \
-  -h DB_HOST -u DB_USER -p DB_NAME > new-api-pre-7c28993f.sql
-```
-
-恢复演练后确认数据库、表和连接字符集均为 `utf8mb4`。如果现网不是 `utf8mb4`，本次升级窗口不得顺带执行字符集迁移，应先单独评估和演练。
-
-### 3.3 PostgreSQL
+### 3.2 PostgreSQL
 
 PostgreSQL 使用自定义格式备份，并恢复到与生产主版本相同的独立实例：
 
@@ -77,7 +59,7 @@ pg_restore --list new-api-pre-7c28993f.dump >/dev/null
 
 PostgreSQL 9.6 已停止上游维护，查询 `information_schema` 约束信息明显慢于新版本。应把迁移到受支持的 PostgreSQL 版本作为独立后续任务，不要与本次应用升级合并执行。
 
-### 3.4 ClickHouse 与 Redis
+### 3.3 ClickHouse 与 Redis
 
 - ClickHouse 如果属于审计保留范围，升级前按现有备份方案创建快照并记录 `LOG_SQL_CLICKHOUSE_TTL_DAYS`。本地已验证 TTL 为 30 天。
 - Redis 在本项目中不是主业务数据的替代品，但仍需记录版本、连接参数和持久化策略。回滚时不得恢复一个晚于主数据库快照、且包含不兼容业务状态的 Redis 快照。
@@ -98,10 +80,6 @@ PostgreSQL 9.6 已停止上游维护，查询 `information_schema` 约束信息�
 -- SQLite
 PRAGMA table_info(tasks);
 PRAGMA index_list(tasks);
-
--- MySQL
-SHOW COLUMNS FROM tasks LIKE 'token_id';
-SHOW INDEX FROM tasks WHERE Key_name = 'idx_tasks_token_id';
 
 -- PostgreSQL
 SELECT column_name FROM information_schema.columns
