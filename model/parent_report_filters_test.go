@@ -1,6 +1,7 @@
 package model
 
 import (
+	"database/sql"
 	"math"
 	"strconv"
 	"strings"
@@ -257,6 +258,67 @@ func TestParentReportPlatformLastUseExcludesRedemption(t *testing.T) {
 	list, err = filter.List("keys")
 	require.NoError(t, err)
 	assert.EqualValues(t, 120, list.Items.([]ParentKeyView)[0].LastUsedAt)
+}
+
+func TestParentReclaimListByActor(t *testing.T) {
+	p := setupParentLedger(t)
+	depositLedger(t, p, "60")
+	key := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"}).Items[0]
+	// 只读事务会拒绝列表查询中的 FOR UPDATE。
+	readOnly := DB.Begin(&sql.TxOptions{ReadOnly: true})
+	require.NoError(t, readOnly.Error)
+	t.Cleanup(func() { require.NoError(t, readOnly.Rollback().Error) })
+	DB, LOG_DB = readOnly, readOnly
+	filter := ParentListFilter{ParentID: p.ParentID, Page: 1, Limit: 1, TokenID: key.TokenID}
+	for _, root := range []bool{false, true} {
+		filter.Root = root
+		list, err := filter.List("keys")
+		require.NoError(t, err)
+		require.Len(t, list.Items, 1)
+		data, err := common.Marshal(list.Items)
+		require.NoError(t, err)
+		if root {
+			assert.NotContains(t, string(data), `"can_reclaim"`)
+			assert.NotContains(t, string(data), `"reclaim_wallet_shortfall"`)
+		} else {
+			assert.Contains(t, string(data), `"can_reclaim":true`)
+			assert.Contains(t, string(data), `"reclaim_wallet_shortfall":false`)
+		}
+	}
+}
+
+func TestParentReclaimListWithEarlierConsumeLog(t *testing.T) {
+	p := setupParentLedger(t)
+	setupSeparateParentLogs(t)
+	depositLedger(t, p, "60")
+	item := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"}).Items[0]
+	key := ledgerKey(t, item.TokenID)
+	filter := ParentListFilter{ParentID: p.ParentID, Page: 1, Limit: 1, TokenID: key.Id}
+	require.NoError(t, LOG_DB.Create(&[]Log{
+		{TokenId: key.Id, UserId: key.UserId + 1, Type: LogTypeConsume, CreatedAt: key.CreatedTime},
+		{TokenId: key.Id, UserId: key.UserId, Type: LogTypeRefund, CreatedAt: key.CreatedTime},
+	}).Error)
+	list, err := filter.List("keys")
+	require.NoError(t, err)
+	require.True(t, list.Items.([]ParentKeyView)[0].CanReclaim)
+	in := ParentOrderInput{RequestID: common.GetUUID(), Action: "reclaim", RateVersion: ParentRateVersion(),
+		Items: []ParentOrderLine{{TokenID: key.Id, ConfigVersion: item.ConfigVersion}}}
+	quote, err := PrepareParentOrder(p, in)
+	require.NoError(t, err)
+
+	require.NoError(t, LOG_DB.Create(&Log{TokenId: key.Id, UserId: key.UserId, Type: LogTypeConsume, CreatedAt: key.CreatedTime - 1}).Error)
+	list, err = filter.List("keys")
+	require.NoError(t, err)
+	view := list.Items.([]ParentKeyView)[0]
+	assert.Zero(t, view.LastUsedAt)
+	assert.False(t, view.CanReclaim)
+	assert.False(t, view.ReclaimWalletShortfall)
+	in.RequestID = common.GetUUID()
+	_, err = PrepareParentOrder(p, in)
+	require.ErrorIs(t, err, ErrParentKeyUsed)
+	_, err = CommitParentOrder(p, quote.OrderID, "")
+	require.ErrorIs(t, err, ErrParentKeyUsed)
+	assertLedgerBalances(t, p, 0, 500000, 0)
 }
 
 func TestParentReportLastUseTracksRequestsNotIssuanceOrRefund(t *testing.T) {

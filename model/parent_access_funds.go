@@ -12,6 +12,7 @@ import (
 const (
 	parentSetupLifetime = 30 * time.Minute
 	parentFundsLifetime = 2 * time.Minute
+	parentSudoWindow    = 15 * time.Minute
 	parentLockout       = 15 * time.Minute
 	parentAttemptLimit  = 5
 )
@@ -61,10 +62,20 @@ type ParentFundsLockedError struct {
 func (e *ParentFundsLockedError) Error() string { return ErrParentRateLimited.Error() }
 func (e *ParentFundsLockedError) Unwrap() error { return ErrParentRateLimited }
 
+func (a *ParentAccount) checkFundsLock(now int64) error {
+	if a.LockedUntil > now {
+		return &ParentFundsLockedError{Until: a.LockedUntil}
+	}
+	return nil
+}
+
 func (a *ParentAccount) recordFundsFailure(tx *gorm.DB, action string, now int64) (int64, error) {
 	count, until := a.FailedAttempts+1, int64(0)
 	if count >= parentAttemptLimit {
 		count, until = 0, now+int64(parentLockout/time.Second)
+		if err := tx.Model(&ParentSession{}).Where("parent_id = ?", a.ID).Update("funds_unlocked_until", 0).Error; err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Model(a).Updates(map[string]any{"failed_attempts": count, "locked_until": until}).Error; err != nil {
 		return 0, err
@@ -82,8 +93,7 @@ func checkParentFunds(p ParentPrincipal, action string, check func(*ParentAccoun
 			return err
 		}
 		now := time.Now().Unix()
-		if a.LockedUntil > now {
-			denied = &ParentFundsLockedError{Until: a.LockedUntil}
+		if denied = a.checkFundsLock(now); denied != nil {
 			return RecordParentAudit(tx, p.ParentID, 0, action, "", "limited")
 		}
 		if !check(a) {
@@ -130,12 +140,28 @@ func SetParentPassword(p ParentPrincipal, code, password string) error {
 		if result.RowsAffected != 1 {
 			return ErrParentFundsDenied
 		}
-		return nil
+		return tx.Model(&ParentSession{}).Where("parent_id = ?", a.ID).Update("funds_unlocked_until", 0).Error
 	})
 }
 
 func parentFundsDigest(p ParentPrincipal, orderID, digest, proof string) string {
 	return parentAccessDigest(fmt.Sprintf("funds\n%d\n%d\n%d\n%s\n%s\n%s\n%s", p.ParentID, p.Version, p.FundsVersion, p.SessionID, parentAccessDigest(orderID), parentAccessDigest(digest), proof))
+}
+
+type parentFundsMode uint8
+
+const (
+	parentFundsSession parentFundsMode = iota
+	parentFundsPassword
+	parentFundsExempt
+	parentFundsFirstExtract
+)
+
+func (p ParentPrincipal) authorizeFunds(target, digest, password string, mode parentFundsMode) (string, error) {
+	if p.rootID != 0 || mode == parentFundsExempt || (password == "" && mode != parentFundsPassword) {
+		return "", nil
+	}
+	return AuthorizeParentFunds(p, target, digest, password)
 }
 
 func AuthorizeParentFunds(p ParentPrincipal, orderID, digest, password string) (string, error) {
@@ -165,11 +191,20 @@ func AuthorizeParentFunds(p ParentPrincipal, orderID, digest, password string) (
 }
 
 func ConsumeParentFunds(tx *gorm.DB, p ParentPrincipal, orderID, digest, proof string) error {
-	if _, err := LockParentAccount(tx, p); err != nil {
+	a, err := LockParentAccount(tx, p)
+	if err != nil {
+		return err
+	}
+	if err := a.checkFundsLock(time.Now().Unix()); err != nil {
 		return err
 	}
 	if len(proof) != 48 || orderID == "" || digest == "" {
 		return ErrParentFundsDenied
 	}
-	return consumeParentTicket(tx, parentFundsDigest(p, orderID, digest, proof), ErrParentFundsDenied)
+	if err := consumeParentTicket(tx, parentFundsDigest(p, orderID, digest, proof), ErrParentFundsDenied); err != nil {
+		return err
+	}
+	// 解锁与订单、交付或取密审计一起提交，业务回滚时不产生额外权限。
+	until := min(time.Now().Add(parentSudoWindow).Unix(), p.ExpiresAt)
+	return tx.Model(&ParentSession{}).Where("id = ?", p.SessionID).Update("funds_unlocked_until", until).Error
 }

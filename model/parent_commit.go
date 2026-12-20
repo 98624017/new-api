@@ -8,6 +8,20 @@ import (
 	"gorm.io/gorm"
 )
 
+func (o *ParentOrder) fundsMode() parentFundsMode {
+	switch o.Action {
+	case parentArchiveKey, parentUnarchiveKey, parentResumeKey, parentEditKey, parentPauseKey:
+		return parentFundsExempt
+	case parentResetKey:
+		return parentFundsPassword
+	case parentVoidCode:
+		if o.Force {
+			return parentFundsPassword
+		}
+	}
+	return parentFundsSession
+}
+
 func CommitParentOrder(p ParentPrincipal, id, password string) (*ParentOrder, error) {
 	o, err := LookupParentOrder(p.ParentID, id)
 	if err != nil {
@@ -22,17 +36,14 @@ func CommitParentOrder(p ParentPrincipal, id, password string) (*ParentOrder, er
 	if !allowedParentAction(o.Action) || o.Status != "prepared" || o.ExpiresAt <= common.GetTimestamp() || o.SessionID != p.SessionID || o.Version != p.Version || o.FundsVersion != p.FundsVersion {
 		return nil, ErrParentOrder
 	}
-	var proof string
-	if p.rootID == 0 {
-		proof, err = AuthorizeParentFunds(p, id, o.Digest, password)
-		if err != nil {
-			return nil, err
-		}
+	proof, err := p.authorizeFunds(id, o.Digest, password, o.fundsMode())
+	if err != nil {
+		return nil, err
 	}
 	var snapshot nativeCreditSnapshot
-	if o.Action == "issue_key" || o.Action == "add" {
+	if o.Action == parentIssueKey || o.Action == parentAddQuota || o.Action == parentReclaimKey {
 		var keys []string
-		if o.Action == "add" {
+		if o.Action == parentAddQuota || o.Action == parentReclaimKey {
 			for _, item := range o.Items {
 				keys = append(keys, TokenQuotaKey(item.TokenID, "", true))
 			}
@@ -41,6 +52,7 @@ func CommitParentOrder(p ParentPrincipal, id, password string) (*ParentOrder, er
 		defer snapshot.release()
 	}
 	var posted bool
+	var reclaimedKey string
 	err = parentDB().Transaction(func(tx *gorm.DB) error {
 		a, err := p.lockAction(tx, o.Action)
 		if err != nil {
@@ -59,16 +71,15 @@ func CommitParentOrder(p ParentPrincipal, id, password string) (*ParentOrder, er
 		if current.Status != "prepared" || current.ExpiresAt <= common.GetTimestamp() || current.Digest != o.Digest {
 			return ErrParentOrder
 		}
-		if p.rootID == 0 {
-			if err := ConsumeParentFunds(tx, p, id, current.Digest, proof); err != nil {
-				return err
-			}
+		if err := a.requireFunds(tx, p, id, current.Digest, proof, current.fundsMode()); err != nil {
+			return err
 		}
 		current.ActorType, current.ActorID = p.actor()
 		if err := loadParentItems(tx, &current); err != nil {
 			return err
 		}
-		if err := current.post(tx, a, p); err != nil {
+		reclaimedKey, err = current.post(tx, a, p)
+		if err != nil {
 			return err
 		}
 		posted = true
@@ -77,81 +88,102 @@ func CommitParentOrder(p ParentPrincipal, id, password string) (*ParentOrder, er
 	if err != nil {
 		return nil, err
 	}
-	if posted && (o.Action == "issue_key" || o.Action == "add") {
+	if posted && (o.Action == parentIssueKey || o.Action == parentAddQuota) {
 		snapshot.sync(p.BillingUserID, o.TotalQuota, nil)
-		if o.Action == "add" {
+		if o.Action == parentAddQuota {
 			for _, item := range o.Items {
 				snapshot.sync(0, item.Quota, &Token{Id: item.TokenID, ParentID: o.ParentID})
+			}
+		}
+	}
+	if posted && o.Action == parentReclaimKey {
+		snapshot.sync(p.BillingUserID, -o.TotalQuota, nil)
+		for _, item := range o.Items {
+			snapshot.sync(0, -item.Quota, &Token{Id: item.TokenID, ParentID: o.ParentID})
+		}
+		if common.RedisEnabled && reclaimedKey != "" {
+			if err := cacheDeleteToken(reclaimedKey); err != nil {
+				common.SysError("reclaim token cache delete failed: " + err.Error())
 			}
 		}
 	}
 	return LookupParentOrder(p.ParentID, id)
 }
 
-func (o *ParentOrder) post(tx *gorm.DB, a *ParentAccount, p ParentPrincipal) error {
+func (o *ParentOrder) post(tx *gorm.DB, a *ParentAccount, p ParentPrincipal) (string, error) {
 	now := common.GetTimestamp()
 	if o.Status != "prepared" || o.ExpiresAt <= now {
-		return ErrParentOrder
+		return "", ErrParentOrder
 	}
 	b, err := parentBalanceTx(tx, a.ID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := o.applyLimits(a, b, now); err != nil {
-		return err
+		return "", err
 	}
 	wallet, err := managedWalletTx(tx, a)
 	if err != nil {
-		return err
+		return "", err
 	}
 	keys, err := o.keys(tx)
 	if err != nil {
-		return err
+		return "", err
 	}
+	var reclaimedKey string
 	for i := range o.Items {
 		item := &o.Items[i]
 		if item.Status == "excluded" {
 			continue
 		}
 		if item.ExpiresAt != 0 && item.ExpiresAt <= now {
-			return ErrParentAsset
+			return "", ErrParentAsset
 		}
 		if err := o.postItem(tx, b, wallet, keys, item, now); err != nil {
-			return err
+			return "", err
+		}
+		if o.Action == parentReclaimKey {
+			reclaimedKey = keys[item.TokenID].Key
 		}
 		item.Status = "posted"
 		if err := tx.Model(item).Select("token_id", "code_id", "credential_version", "config_version", "mask", "delivery_until", "status").Updates(item).Error; err != nil {
-			return err
+			return "", err
+		}
+	}
+	if o.Action == parentIssueKey {
+		receipt := ParentReceipt{ParentID: a.ID, ActorID: o.ActorID, Action: "track_use", Reference: parentTrackUseRef(o.OrderID), Digest: o.Digest}
+		if err := tx.Create(&receipt).Error; err != nil {
+			return "", err
 		}
 	}
 	if err := b.save(tx); err != nil {
-		return err
+		return "", err
 	}
 	if err := p.RecordAudit(tx, o.Action, o.OrderID, "posted"); err != nil {
-		return err
+		return "", err
 	}
 	result := tx.Model(o).Where("status = ? AND expires_at > ?", "prepared", common.GetTimestamp()).Updates(map[string]any{
 		"status": "posted", "posted_at": now, "actor_type": o.ActorType, "actor_id": o.ActorID,
 	})
 	if result.Error != nil {
-		return result.Error
+		return "", result.Error
 	}
 	if result.RowsAffected != 1 {
-		return ErrParentOrder
+		return "", ErrParentOrder
 	}
-	return nil
+	return reclaimedKey, nil
 }
 
 func (o *ParentOrder) postItem(tx *gorm.DB, b *ParentBalance, w *User, keys map[int]*Token, item *ParentOrderItem, now int64) error {
 	e := ParentEntry{ActorType: o.ActorType, ActorID: o.ActorID, OrderID: o.OrderID, Action: o.Action, Quota: item.Quota, Note: item.Note}
 	switch o.Action {
-	case "issue_key", "issue_code":
+	case parentIssueKey, parentIssueCode:
 		if err := o.issue(tx, b, w, item, now); err != nil {
 			return err
 		}
 		e.Quota = -item.Quota
 		e.AvailableDelta = e.Quota
-	case "void":
+	case parentVoidCode:
 		code, err := findParentCodeTx(tx, o.ParentID, item.CodeID)
 		if err != nil {
 			return err
@@ -168,7 +200,7 @@ func (o *ParentOrder) postItem(tx *gorm.DB, b *ParentBalance, w *User, keys map[
 		if t == nil || t.UserId != w.Id || t.CredentialVersion != item.CredentialVersion {
 			return ErrParentAsset
 		}
-		if err := validateParentKeyAction(t, o.Action); err != nil {
+		if err := item.validateKeyAction(tx, t, o.Action, w.Quota); err != nil {
 			return err
 		}
 		if err := o.modifyKey(tx, w, t, item, &e); err != nil {
@@ -182,7 +214,7 @@ func (o *ParentOrder) postItem(tx *gorm.DB, b *ParentBalance, w *User, keys map[
 
 func (o *ParentOrder) issue(tx *gorm.DB, b *ParentBalance, w *User, item *ParentOrderItem, now int64) error {
 	var secret string
-	if o.Action == "issue_key" {
+	if o.Action == parentIssueKey {
 		key, err := common.GenerateKey()
 		if err != nil {
 			return err
@@ -245,7 +277,7 @@ func configureParentKey(t *Token, item *ParentOrderItem) {
 
 func (o *ParentOrder) modifyKey(tx *gorm.DB, w *User, t *Token, item *ParentOrderItem, e *ParentEntry) error {
 	switch o.Action {
-	case "add":
+	case parentAddQuota:
 		if err := creditParentKey(t, item.Quota); err != nil {
 			return err
 		}
@@ -254,14 +286,40 @@ func (o *ParentOrder) modifyKey(tx *gorm.DB, w *User, t *Token, item *ParentOrde
 		if err := creditWalletTx(tx, w, item.Quota); err != nil {
 			return err
 		}
-	case "archive", "unarchive":
-		t.Archived = o.Action == "archive"
-	case "reset":
+	case parentReclaimKey:
+		if int64(t.RemainQuota) != item.Quota {
+			return ErrParentAsset
+		}
+		if err := debitWalletTx(tx, w, item.Quota); err != nil {
+			return err
+		}
+		oldVersion := t.CredentialVersion
+		t.RemainQuota = 0
+		t.ManagedStatus = "closed"
+		t.Status = common.TokenStatusDisabled
+		t.CredentialVersion++
+		result := tx.Model(t).Where("parent_id = ? AND credential_version = ?", t.ParentID, oldVersion).
+			Select("RemainQuota", "Status", "ManagedStatus", "CredentialVersion").Updates(t)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrParentAsset
+		}
+		if err := RevokeParentDelivery(tx, t.Id); err != nil {
+			return err
+		}
+		e.Quota = item.Quota
+		e.AvailableDelta = item.Quota
+		return nil
+	case parentArchiveKey, parentUnarchiveKey:
+		t.Archived = o.Action == parentArchiveKey
+	case parentResetKey:
 		return resetParentKey(tx, t, item)
-	case "pause":
+	case parentPauseKey:
 		t.ManagedStatus = "paused"
 		t.Status = common.TokenStatusDisabled
-	case "resume":
+	case parentResumeKey:
 		if t.ExpiredTime != -1 && t.ExpiredTime <= common.GetTimestamp() {
 			return ErrParentAsset
 		}
@@ -270,10 +328,7 @@ func (o *ParentOrder) modifyKey(tx *gorm.DB, w *User, t *Token, item *ParentOrde
 		if t.RemainQuota <= 0 {
 			t.Status = common.TokenStatusExhausted
 		}
-	case "edit":
-		if err := item.checkKeyConfig(t); err != nil {
-			return err
-		}
+	case parentEditKey:
 		configureParentKey(t, item)
 		if t.ManagedStatus == "active" && t.Status == common.TokenStatusExpired {
 			t.Status = common.TokenStatusExhausted

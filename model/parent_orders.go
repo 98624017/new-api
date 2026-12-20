@@ -12,6 +12,20 @@ import (
 	"gorm.io/gorm"
 )
 
+const (
+	parentIssueKey     = "issue_key"
+	parentIssueCode    = "issue_code"
+	parentAddQuota     = "add"
+	parentVoidCode     = "void"
+	parentReclaimKey   = "reclaim"
+	parentPauseKey     = "pause"
+	parentResumeKey    = "resume"
+	parentResetKey     = "reset"
+	parentEditKey      = "edit"
+	parentArchiveKey   = "archive"
+	parentUnarchiveKey = "unarchive"
+)
+
 type ParentOrderInput struct {
 	RequestID   string            `json:"request_id"`
 	RateVersion string            `json:"rate_version"`
@@ -43,34 +57,23 @@ func parentKeyConfigVersion(t *Token) (string, error) {
 		t.ModelLimitsEnabled, t.LowPoints, t.ExpiredTime})
 }
 
-func (item *ParentOrderItem) checkKeyConfig(t *Token) error {
-	version, err := parentKeyConfigVersion(t)
-	if err != nil {
-		return err
-	}
-	if item.ConfigVersion != version {
-		return ErrParentAsset
-	}
-	return nil
+func parentOrderNeedsConfig(action string) bool {
+	return action == parentEditKey || action == parentResetKey || action == parentReclaimKey
+}
+
+func parentOrderSpendsBalance(action string) bool {
+	return action == parentIssueKey || action == parentIssueCode || action == parentAddQuota
 }
 
 func parentOrderNeedsRate(action string) bool {
-	switch action {
-	case "pause", "resume", "reset", "archive", "unarchive":
-		return false
-	}
-	return true
+	return !keyStateAction(action) || action == parentEditKey
 }
 
 func validParentOrderRate(action, rate string) bool {
 	if rate == "" || rate != ParentRateVersion() {
 		return false
 	}
-	switch action {
-	case "issue_key", "issue_code", "add":
-		return rate == parentClientRateVersion
-	}
-	return true
+	return !parentOrderSpendsBalance(action) || rate == parentClientRateVersion
 }
 
 func (in ParentOrderLine) prepare(action, rate string, now int64) (ParentOrderItem, error) {
@@ -97,36 +100,32 @@ func (in ParentOrderLine) prepare(action, rate string, now int64) (ParentOrderIt
 	if in.AllDirect || in.TargetTokenID != 0 {
 		return item, ErrParentRequest
 	}
-	if (action == "edit" || action == "reset") != (in.ConfigVersion != "") {
+	if parentOrderNeedsConfig(action) != (in.ConfigVersion != "") {
 		return item, ErrParentRequest
 	}
 	item.ConfigVersion = in.ConfigVersion
-	switch action {
-	case "issue_key", "issue_code", "add":
+	if parentOrderSpendsBalance(action) {
 		q, err := quoteParentPoints(in.Points, rate)
 		if err != nil {
 			return item, err
 		}
 		item.Quota = q
 		// 老看板响应 data 为 JSON number，单码不得越过安全整数范围。
-		if action == "issue_code" && q > parentMaxLegacyQuota {
+		if action == parentIssueCode && q > parentMaxLegacyQuota {
 			return item, ErrParentAmount
 		}
-	case "void", "pause", "resume", "reset", "edit", "archive", "unarchive":
-		if in.Points != "" {
-			return item, ErrParentRequest
-		}
-	default:
+	} else if !allowedParentAction(action) || in.Points != "" {
 		return item, ErrParentRequest
 	}
-	if action != "issue_key" && action != "edit" && (len(in.Models) > 0 || in.LowPoints != "") {
+	configuresKey := action == parentIssueKey || action == parentEditKey
+	if !configuresKey && (len(in.Models) > 0 || in.LowPoints != "") {
 		return item, ErrParentRequest
 	}
-	if action != "issue_key" && action != "edit" && action != "issue_code" && (in.ExpiresAt != 0 || in.Group != "") {
+	if !configuresKey && action != parentIssueCode && (in.ExpiresAt != 0 || in.Group != "") {
 		return item, ErrParentRequest
 	}
-	key := action != "issue_key" && action != "issue_code" && action != "void"
-	if in.TokenID < 0 || in.CodeID < 0 || key != (in.TokenID > 0) || (in.CodeID > 0) != (action == "void") {
+	key := action != parentIssueKey && action != parentIssueCode && action != parentVoidCode
+	if in.TokenID < 0 || in.CodeID < 0 || key != (in.TokenID > 0) || (in.CodeID > 0) != (action == parentVoidCode) {
 		return item, ErrParentRequest
 	}
 	return item, nil
@@ -134,24 +133,20 @@ func (in ParentOrderLine) prepare(action, rate string, now int64) (ParentOrderIt
 
 func keyStateAction(action string) bool {
 	switch action {
-	case "pause", "resume", "reset", "edit", "archive", "unarchive":
+	case parentPauseKey, parentResumeKey, parentResetKey, parentEditKey, parentArchiveKey, parentUnarchiveKey:
 		return true
 	}
 	return false
 }
 
 func allowedParentAction(action string) bool {
-	switch action {
-	case "issue_key", "issue_code", "add", "void":
-		return true
-	}
-	return keyStateAction(action)
+	return parentOrderSpendsBalance(action) || keyStateAction(action) || action == parentVoidCode || action == parentReclaimKey
 }
 
 func PrepareParentOrder(p ParentPrincipal, in ParentOrderInput) (*ParentOrder, error) {
 	count := len(in.Items)
 	if !allowedParentAction(in.Action) || !parentReference.MatchString(in.RequestID) || count == 0 || count > MaxParentBatch ||
-		(in.Action == "reset" && count != 1) || (in.Force && (in.Action != "void" || count != 1)) {
+		((in.Action == parentResetKey || in.Action == parentReclaimKey) && count != 1) || (in.Force && (in.Action != parentVoidCode || count != 1)) {
 		return nil, ErrParentRequest
 	}
 	intent, err := parentDigest(in)
@@ -180,7 +175,7 @@ func PrepareParentOrder(p ParentPrincipal, in ParentOrderInput) (*ParentOrder, e
 		} else if !validParentOrderRate(in.Action, in.RateVersion) {
 			return ErrParentRate
 		}
-		if count > a.MaxBatch || (a.TokensDisabled && in.Action != "pause") {
+		if count > a.MaxBatch || (a.TokensDisabled && in.Action != parentPauseKey) {
 			return ErrParentAsset
 		}
 		balance, err := parentBalanceTx(tx, a.ID)
@@ -250,6 +245,14 @@ func (o *ParentOrder) keys(tx *gorm.DB) (map[int]*Token, error) {
 }
 
 func (o *ParentOrder) quote(tx *gorm.DB, b *ParentBalance, a *ParentAccount) error {
+	var walletQuota int
+	if o.Action == parentReclaimKey {
+		wallet, err := managedWalletTx(tx, a)
+		if err != nil {
+			return err
+		}
+		walletQuota = wallet.Quota
+	}
 	keys, err := o.keys(tx)
 	if err != nil {
 		return err
@@ -261,13 +264,11 @@ func (o *ParentOrder) quote(tx *gorm.DB, b *ParentBalance, a *ParentAccount) err
 			item.CredentialVersion = key.CredentialVersion
 			item.RemainQuota = int64(key.RemainQuota)
 			item.Mask = key.ManagedMask
-			if o.Action == "edit" || o.Action == "reset" {
-				if err := item.checkKeyConfig(key); err != nil {
-					return err
-				}
-			}
-			if err := validateParentKeyAction(key, o.Action); err != nil {
+			if err := item.validateKeyAction(tx, key, o.Action, walletQuota); err != nil {
 				return err
+			}
+			if o.Action == parentReclaimKey {
+				item.Quota = int64(key.RemainQuota)
 			}
 		}
 		if item.CodeID > 0 {
@@ -291,10 +292,10 @@ func (o *ParentOrder) quote(tx *gorm.DB, b *ParentBalance, a *ParentAccount) err
 			return err
 		}
 	}
-	if o.Action == "void" && o.TotalQuota == 0 {
+	if o.Action == parentVoidCode && o.TotalQuota == 0 {
 		return ErrParentAsset
 	}
-	if a.MaxOrderQuota > 0 && o.TotalQuota > a.MaxOrderQuota {
+	if o.exceedsOrderLimit(a) {
 		return ErrParentAmount
 	}
 	o.AvailableAfter = b.AvailableQuota
@@ -302,38 +303,74 @@ func (o *ParentOrder) quote(tx *gorm.DB, b *ParentBalance, a *ParentAccount) err
 }
 
 func (o *ParentOrder) availableDelta() int64 {
-	switch o.Action {
-	case "issue_key", "issue_code", "add":
+	if parentOrderSpendsBalance(o.Action) {
 		return -o.TotalQuota
-	case "void":
+	}
+	if o.Action == parentVoidCode || o.Action == parentReclaimKey {
 		return o.TotalQuota
 	}
 	return 0
 }
 
-func validateParentKeyAction(t *Token, action string) error {
+func (o *ParentOrder) exceedsOrderLimit(a *ParentAccount) bool {
+	// 未使用 Key 一次退回全部直拨额，可能包含多笔合规的追加。
+	return o.Action != parentReclaimKey && a.MaxOrderQuota > 0 && o.TotalQuota > a.MaxOrderQuota
+}
+
+func (item *ParentOrderItem) validateKeyAction(tx *gorm.DB, t *Token, action string, walletQuota int) error {
+	if parentOrderNeedsConfig(action) {
+		version, err := parentKeyConfigVersion(t)
+		if err != nil {
+			return err
+		}
+		if item.ConfigVersion != version {
+			return ErrParentAsset
+		}
+	}
 	switch action {
-	case "add":
+	case parentAddQuota:
 		if !canReceiveQuota(t) {
 			return ErrParentAsset
 		}
-	case "archive", "unarchive":
-		if t.Archived == (action == "archive") {
+	case parentReclaimKey:
+		eligible, err := reclaimableParentKeys(tx, map[int]*Token{t.Id: t}, true)
+		if err != nil {
+			return err
+		}
+		if !eligible[t.Id] {
+			return ErrParentKeyUsed
+		}
+		logDB := LOG_DB
+		if LOG_DB == DB {
+			logDB = tx
+		}
+		var count int64
+		if err := logDB.Model(&Log{}).Where("token_id = ? AND user_id = ? AND type = ?", t.Id, t.UserId, LogTypeConsume).Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			return ErrParentKeyUsed
+		}
+		if walletQuota < t.RemainQuota {
+			return ErrParentWalletShortfall
+		}
+	case parentArchiveKey, parentUnarchiveKey:
+		if t.Archived == (action == parentArchiveKey) {
 			return ErrParentAsset
 		}
-	case "reset":
+	case parentResetKey:
 		if t.ManagedStatus != "active" && t.ManagedStatus != "paused" && t.ManagedStatus != "lost" {
 			return ErrParentAsset
 		}
-	case "pause":
+	case parentPauseKey:
 		if t.ManagedStatus != "active" {
 			return ErrParentAsset
 		}
-	case "edit":
+	case parentEditKey:
 		if t.ManagedStatus == "lost" {
 			return ErrParentAsset
 		}
-	case "resume":
+	case parentResumeKey:
 		if t.ManagedStatus != "paused" {
 			return ErrParentAsset
 		}
@@ -353,7 +390,7 @@ func loadParentItems(tx *gorm.DB, o *ParentOrder) error {
 	for i := range o.Items {
 		o.Items[i].Models = splitParentModels(o.Items[i].ModelLimits)
 	}
-	if o.Status == "posted" && (o.Action == "issue_key" || o.Action == "issue_code") {
+	if o.Status == "posted" && (o.Action == parentIssueKey || o.Action == parentIssueCode) {
 		return o.refreshDelivery(tx)
 	}
 	return nil
@@ -409,10 +446,10 @@ func (o *ParentOrder) applyLimits(a *ParentAccount, b *ParentBalance, now int64)
 	if parentOrderNeedsRate(o.Action) && !validParentOrderRate(o.Action, o.RateVersion) {
 		return ErrParentRate
 	}
-	if o.Count > a.MaxBatch || a.MaxOrderQuota > 0 && o.TotalQuota > a.MaxOrderQuota {
+	if o.Count > a.MaxBatch || o.exceedsOrderLimit(a) {
 		return ErrParentAmount
 	}
-	if a.TokensDisabled && o.Action != "pause" {
+	if a.TokensDisabled && o.Action != parentPauseKey {
 		return ErrParentAsset
 	}
 	if o.AvailableBefore != b.AvailableQuota {

@@ -1080,8 +1080,7 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 		return errors.New("quota 不能为负数！")
 	}
 	if !db && common.BatchUpdateEnabled {
-		queueNativeQuota(BatchUpdateTypeUserQuota, id, "", quota)
-		return nil
+		return batchWalletQuota(id, quota)
 	}
 	if db {
 		if err := CheckNativeUser(DB, id); err != nil {
@@ -1110,8 +1109,7 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 		return errors.New("quota 不能为负数！")
 	}
 	if !db && common.BatchUpdateEnabled {
-		queueNativeQuota(BatchUpdateTypeUserQuota, id, "", -quota)
-		return nil
+		return batchWalletQuota(id, -quota)
 	}
 	if db {
 		if err := CheckNativeUser(DB, id); err != nil {

@@ -411,7 +411,7 @@ func TestManagedChannelRetryMatchesOrdinary(t *testing.T) {
 		for _, status := range []int{400, 408, 502} {
 			t.Run(fmt.Sprintf("%s/%d", tc.model, status), func(t *testing.T) {
 				db := setupTokenControllerTestDB(t)
-				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSubscription{}, &model.ParentAccount{}, &model.ParentGrant{}, &model.Task{}, &model.Channel{}, &model.Ability{}, &model.Log{}))
+				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSubscription{}, &model.ParentAccount{}, &model.ParentGrant{}, &model.ParentReceipt{}, &model.Task{}, &model.Channel{}, &model.Ability{}, &model.Log{}))
 				var first, second atomic.Int32
 				primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					first.Add(1)
@@ -447,16 +447,20 @@ func TestManagedChannelRetryMatchesOrdinary(t *testing.T) {
 					primary, backup int32
 				}
 				var ordinary outcome
-				for _, id := range []int{1, 2} {
-					managed := id == 2
+				clients := []int{1, 2} // 普通、受管直连
+				if tc.path != "/v1/videos" {
+					clients = append(clients, 3) // 图片网关
+				}
+				for _, id := range clients {
+					managed, gateway := id != 1, id == 3
 					name := fmt.Sprintf("key%d", id)
 					const initial = 500000
 					user := model.User{Id: id, Username: name, AffCode: name, Status: common.UserStatusEnabled, Group: "default", Quota: initial}
 					token := model.Token{Id: id, UserId: id, Key: name, Status: common.TokenStatusEnabled, Group: "default", RemainQuota: initial, ExpiredTime: -1}
 					if managed {
-						user.ParentID, token.ParentID = 1, 1
+						user.ParentID, token.ParentID = id, id
 						token.ManagedStatus, token.CredentialVersion = "active", 1
-						require.NoError(t, db.Create(&model.ParentAccount{ID: 1, BillingUserID: id}).Error)
+						require.NoError(t, db.Create(&model.ParentAccount{ID: id, BillingUserID: id, Email: name + "@example.test"}).Error)
 					}
 					require.NoError(t, db.Create(&user).Error)
 					require.NoError(t, db.Create(&token).Error)
@@ -466,7 +470,7 @@ func TestManagedChannelRetryMatchesOrdinary(t *testing.T) {
 					req.Header.Set("Content-Type", "application/json")
 					req.Header.Set("Authorization", "Bearer sk-"+token.Key)
 					const grantID = "img_abcdefghijklmnop"
-					if managed && tc.path != "/v1/videos" {
+					if gateway {
 						_, err := model.ResolveParentTask(token.Key, model.ParentTaskControlRequest{Action: "register", TaskID: grantID, Model: tc.model, Path: tc.path, BodyHash: fmt.Sprintf("%x", sha256.Sum256([]byte(tc.body))), ExpiresAt: common.GetTimestamp() + 60})
 						require.NoError(t, err)
 						_, err = model.ChangeParentGrant(grantID, "accept")
@@ -487,6 +491,13 @@ func TestManagedChannelRetryMatchesOrdinary(t *testing.T) {
 							current.RemainQuota == initial-want && current.UsedQuota == want && owner.Quota == initial-want
 					}, time.Second, time.Millisecond, "status %d body %s", rec.Code, rec.Body.String())
 					got := outcome{rec.Code, want, first.Load(), second.Load()}
+					var firstUses int64
+					require.NoError(t, db.Model(&model.ParentReceipt{}).Where("action = ? AND actor_id = ?", "first_use", id).Count(&firstUses).Error)
+					if managed && !gateway {
+						assert.EqualValues(t, 1, firstUses)
+					} else {
+						assert.Zero(t, firstUses)
+					}
 					if status == 502 {
 						require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 						require.EqualValues(t, 1, second.Load())
@@ -496,11 +507,11 @@ func TestManagedChannelRetryMatchesOrdinary(t *testing.T) {
 						continue
 					}
 					assert.Equal(t, ordinary, got)
-					if tc.path != "/v1/videos" {
+					if gateway {
 						state, err := model.ChangeParentGrant(grantID, "status")
 						require.NoError(t, err)
 						assert.Equal(t, "dispatched", state.State)
-					} else if want > 0 {
+					} else if tc.path == "/v1/videos" && want > 0 {
 						var saved model.Task
 						require.NoError(t, db.Where("token_id = ?", id).First(&saved).Error)
 						assert.True(t, saved.PrivateData.ManagedToken)

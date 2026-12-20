@@ -118,6 +118,12 @@ type ParentKeyView struct {
 	Archived      bool     `json:"archived"`
 	InFlight      bool     `json:"in_flight"`
 	ConfigVersion string   `json:"config_version,omitempty"`
+	*ParentReclaimStatus
+}
+
+type ParentReclaimStatus struct {
+	CanReclaim             bool `json:"can_reclaim"`
+	ReclaimWalletShortfall bool `json:"reclaim_wallet_shortfall"`
 }
 
 type ParentCodeView struct {
@@ -133,6 +139,7 @@ type ParentCodeView struct {
 	ExpiresAt     int64  `json:"expires_at"`
 	ExtractedAt   int64  `json:"extracted_at"`
 	RedeemedAt    int64  `json:"redeemed_at"`
+	Refunded      bool   `json:"refunded"`
 	TargetTokenID int    `json:"target_token_id,omitempty"`
 	IssuerID      int    `json:"issuer_id,omitempty"`
 }
@@ -289,19 +296,24 @@ func (f ParentListFilter) keys() (*ParentList, error) {
 		LastUsedAt    int64
 		Held          *int64
 		Queued        bool
+		WalletCovers  bool
 	}
 	// 最近消费取请求时间，排除充值、退款和补扣刷新 Token 时间的影响。
-	db = db.Select(`tokens.*, ? AS display_status,
+	columns := `tokens.*, ? AS display_status,
 		(SELECT COALESCE(MAX(created_at), 0) FROM tasks WHERE token_id = tokens.id AND user_id = tokens.user_id) AS last_used_at,
 		(?) AS held, EXISTS (SELECT 1 FROM parent_grants WHERE token_id = tokens.id AND parent_id = tokens.parent_id
-		AND (status IN ? OR (status = ? AND COALESCE(result, '') = '')) AND expires_at > ?) AS queued`,
-		status, pendingTokenTasks(parentDB()).Select("SUM(tasks.quota)"), []string{grantRegistered, grantAccepted}, grantDispatched, now)
+		AND (status IN ? OR (status = ? AND COALESCE(result, '') = '')) AND expires_at > ?) AS queued`
+	if !f.Root {
+		columns += `, EXISTS (SELECT 1 FROM users WHERE id = tokens.user_id AND parent_id = tokens.parent_id AND quota >= tokens.remain_quota) AS wallet_covers`
+	}
+	db = db.Select(columns, status, pendingTokenTasks(parentDB()).Select("SUM(tasks.quota)"), []string{grantRegistered, grantAccepted}, grantDispatched, now)
 	result, err := f.list(db, &keys)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]ParentKeyView, 0, len(keys))
 	var tokenIDs []int
+	candidates := make(map[int]*Token)
 	tokenIndex := make(map[int]int)
 	for i, k := range keys {
 		view := ParentKeyView{ID: k.Id, ParentID: k.ParentID, OrderID: k.ManagedOrder, Mask: k.ManagedMask, Note: k.Name, Group: k.ManagedGroup, Models: splitParentModels(k.ModelLimits), LowPoints: k.LowPoints, CreatedAt: k.CreatedTime, ExpiresAt: max(k.ExpiredTime, 0), RemainQuota: int64(k.RemainQuota), UsedQuota: int64(k.UsedQuota), Archived: k.Archived}
@@ -310,6 +322,10 @@ func (f ParentListFilter) keys() (*ParentList, error) {
 		if k.ParentID == 0 {
 			view.Mask = MaskTokenKey(k.Key)
 		} else {
+			if !f.Root {
+				view.ParentReclaimStatus = &ParentReclaimStatus{}
+				candidates[k.Id] = &keys[i].Token
+			}
 			view.LastUsedAt = k.LastUsedAt
 			view.ConfigVersion, err = parentKeyConfigVersion(&k.Token)
 			if err != nil {
@@ -337,9 +353,25 @@ func (f ParentListFilter) keys() (*ParentList, error) {
 		}
 		for _, row := range usage {
 			i, ok := tokenIndex[row.TokenID]
-			if ok && keys[i].UserId == row.UserID && row.LastUsedAt >= keys[i].CreatedTime {
+			if !ok || keys[i].UserId != row.UserID {
+				continue
+			}
+			// 同一用户和 Key 的任何消费都阻止回收，创建时间只限制展示。
+			delete(candidates, row.TokenID)
+			if row.LastUsedAt >= keys[i].CreatedTime {
 				out[i].LastUsedAt = max(out[i].LastUsedAt, row.LastUsedAt)
 			}
+		}
+	}
+	if len(candidates) > 0 {
+		eligible, err := reclaimableParentKeys(parentDB(), candidates, false)
+		if err != nil {
+			return nil, err
+		}
+		for id := range eligible {
+			i := tokenIndex[id]
+			out[i].CanReclaim = keys[i].WalletCovers
+			out[i].ReclaimWalletShortfall = !keys[i].WalletCovers
 		}
 	}
 	result.Items = out
@@ -372,6 +404,7 @@ func (f ParentListFilter) codes() (*ParentList, error) {
 			view.TargetTokenID = r.TargetTokenID
 			view.IssuerID = r.UserId
 		}
+		view.Refunded = r.Status == common.RedemptionCodeStatusDisabled && (r.ReleaseReason == "expired" || r.ReleaseReason == "void")
 		switch {
 		case r.Status == common.RedemptionCodeStatusUsed:
 			view.Status = "redeemed"

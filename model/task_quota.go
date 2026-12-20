@@ -20,11 +20,27 @@ type TaskQuotaAccount struct {
 	TokenID        int
 	TokenKey       string
 	IsPlayground   bool
+	ManagedToken   bool
 }
 
 func (a TaskQuotaAccount) Adjust(delta int) error {
 	if delta == 0 {
 		return nil
+	}
+	var snapshot nativeCreditSnapshot
+	var managed *Token
+	if a.ManagedToken && a.SubscriptionID == 0 && common.RedisEnabled {
+		// 批写中的 Key 可能已在缓存扣款，主库余额仍然足够。
+		token, err := GetTokenForBilling(a.TokenID, a.TokenKey, true)
+		if err != nil {
+			return err
+		}
+		if delta > 0 && token.RemainQuota < delta {
+			return ErrTaskTokenQuota
+		}
+		managed = token
+		snapshot = captureNativeCredit(a.UserID, a.TokenKey)
+		defer snapshot.release()
 	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		if a.SubscriptionID > 0 {
@@ -47,6 +63,10 @@ func (a TaskQuotaAccount) Adjust(delta int) error {
 		return a.adjustTokenTx(tx, delta)
 	})
 	if err == nil && common.RedisEnabled {
+		if managed != nil {
+			snapshot.sync(a.UserID, -int64(delta), managed)
+			return nil
+		}
 		if a.SubscriptionID == 0 {
 			if cacheErr := cacheDecrUserQuota(a.UserID, int64(delta)); cacheErr != nil {
 				common.SysError("failed to update task wallet quota cache: " + cacheErr.Error())

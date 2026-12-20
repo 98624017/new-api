@@ -26,6 +26,21 @@ func creditWalletTx(tx *gorm.DB, u *User, quota int64) error {
 	return nil
 }
 
+func debitWalletTx(tx *gorm.DB, u *User, quota int64) error {
+	if quota <= 0 || quota > math.MaxInt {
+		return ErrParentAmount
+	}
+	result := tx.Model(&User{}).Where("id = ? AND parent_id = ? AND quota >= ?", u.Id, u.ParentID, quota).
+		Update("quota", gorm.Expr("quota - ?", quota))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrParentAsset
+	}
+	return nil
+}
+
 func parentKeysTx(tx *gorm.DB, parentID int, ids []int) (map[int]*Token, error) {
 	out := make(map[int]*Token, len(ids))
 	if len(ids) == 0 {

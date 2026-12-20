@@ -310,10 +310,122 @@ func TestParentDispatchUsesUnflushedKeyBalance(t *testing.T) {
 	require.NoError(t, cacheNativeBatchQuota(BatchUpdateTypeTokenQuota, key.Id, cacheKey, -key.RemainQuota))
 	_, err = ValidateUserToken(key.Key)
 	require.ErrorIs(t, err, ErrTokenInvalid)
+	account := TaskQuotaAccount{UserID: key.UserId, TokenID: key.Id, TokenKey: cacheKey, ManagedToken: true}
+	require.ErrorIs(t, account.Adjust(1), ErrTaskTokenQuota)
 	current, err := ParentDispatchToken(req.TaskID, req.Path, req.Query, req.BodyHash, req.Model)
 	require.NoError(t, err)
 	assert.Zero(t, current.RemainQuota)
 	assert.Equal(t, key.RemainQuota, ledgerKey(t, key.Id).RemainQuota)
+}
+
+func TestParentBatchRefundAfterRotation(t *testing.T) {
+	p, _ := setupParentCache(t)
+	t.Cleanup(func() { require.NoError(t, common.RDB.Close()) })
+	depositLedger(t, p, "60")
+	item := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"}).Items[0]
+	key := ledgerKey(t, item.TokenID)
+	var wallet User
+	require.NoError(t, DB.First(&wallet, key.UserId).Error)
+	require.NoError(t, populateUserCache(wallet))
+	account := TaskQuotaAccount{UserID: key.UserId, TokenID: key.Id, TokenKey: TokenQuotaKey(key.Id, key.Key, true), ManagedToken: true}
+	check := func(expected int) {
+		t.Helper()
+		cached, err := cacheGetUserBase(wallet.Id)
+		require.NoError(t, err)
+		assert.Equal(t, expected, cached.Quota)
+		current := ledgerKey(t, key.Id)
+		assert.Equal(t, expected, current.RemainQuota)
+		token, err := ValidateUserToken(current.Key)
+		require.NoError(t, err)
+		assert.Equal(t, expected, token.RemainQuota)
+		assertLedgerBalances(t, p, 0, int64(expected), 0)
+	}
+	require.NoError(t, account.Adjust(100))
+	check(499900)
+	ledgerOrder(t, p, "reset", ParentOrderLine{TokenID: key.Id, ConfigVersion: item.ConfigVersion})
+	requestID := common.NewRequestId()
+	require.NoError(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, 100))
+	require.NoError(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, 100))
+	require.ErrorIs(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, 101), ErrParentOrder)
+	check(500000)
+	assert.Zero(t, ledgerKey(t, key.Id).UsedQuota)
+}
+
+func TestParentRefundReplayRepairsCache(t *testing.T) {
+	p, _ := setupParentCache(t)
+	t.Cleanup(func() { require.NoError(t, common.RDB.Close()) })
+	depositLedger(t, p, "60")
+	o := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"})
+	key := ledgerKey(t, o.Items[0].TokenID)
+	var wallet User
+	require.NoError(t, DB.First(&wallet, key.UserId).Error)
+	require.NoError(t, populateUserCache(wallet))
+	_, err := ValidateUserToken(key.Key)
+	require.NoError(t, err)
+	account := TaskQuotaAccount{UserID: key.UserId, TokenID: key.Id, TokenKey: TokenQuotaKey(key.Id, "", true), ManagedToken: true}
+	require.NoError(t, account.Adjust(key.RemainQuota))
+	requestID := common.NewRequestId()
+	// 模拟主库退款已提交，进程尚未同步缓存就丢失提交结果。
+	common.RedisEnabled = false
+	err = RefundParentRelayOnce(requestID, wallet.Id, key.Id, key.RemainQuota)
+	common.RedisEnabled = true
+	require.NoError(t, err)
+	_, err = ValidateUserToken(key.Key)
+	require.ErrorIs(t, err, ErrTokenInvalid)
+	require.NoError(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, key.RemainQuota))
+	token, err := ValidateUserToken(key.Key)
+	require.NoError(t, err)
+	assert.Equal(t, key.RemainQuota, token.RemainQuota)
+	require.NoError(t, SettleParentRelay(wallet.Id, key.Id, 17))
+	// 只有一边缓存缺少退款，重放不能抹掉后来的消费或重复加钱。
+	require.NoError(t, cacheNativeBatchQuota(BatchUpdateTypeTokenQuota, key.Id, account.TokenKey, -key.RemainQuota))
+	for range 2 {
+		require.NoError(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, key.RemainQuota))
+	}
+	got, err := GetUserQuota(wallet.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, wallet.Quota-17, got)
+	token, err = ValidateUserToken(key.Key)
+	require.NoError(t, err)
+	assert.Equal(t, key.RemainQuota-17, token.RemainQuota)
+	assert.Equal(t, 17, ledgerKey(t, key.Id).UsedQuota)
+	assertLedgerBalances(t, p, 0, int64(wallet.Quota-17), 0)
+}
+
+func TestParentRefundReplayDuringSiblingSettlement(t *testing.T) {
+	p, open := setupParentCache(t)
+	depositLedger(t, p, "120")
+	o := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"}, ParentOrderLine{Points: "60"})
+	key, sibling := ledgerKey(t, o.Items[0].TokenID), ledgerKey(t, o.Items[1].TokenID)
+	var wallet User
+	require.NoError(t, DB.First(&wallet, key.UserId).Error)
+	require.NoError(t, populateUserCache(wallet))
+	_, err := ValidateUserToken(key.Key)
+	require.NoError(t, err)
+	require.NoError(t, SettleParentRelay(wallet.Id, key.Id, 100))
+	requestID := common.NewRequestId()
+	require.NoError(t, common.RDB.Close())
+	require.Error(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, 100))
+	common.RDB = open()
+	t.Cleanup(func() { require.NoError(t, common.RDB.Close()) })
+
+	// 另一把 Key 已扣款，先重放退款回执，再同步这笔扣款的缓存。
+	pending := captureNativeCredit(wallet.Id, TokenQuotaKey(sibling.Id, "", true))
+	defer pending.release()
+	require.NoError(t, parentDB().Transaction(func(tx *gorm.DB) error {
+		_, err := settleParentRelayTx(tx, wallet.Id, sibling.Id, p.ParentID, 25)
+		return err
+	}))
+	require.NoError(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, 100))
+	pending.sync(wallet.Id, -25, &sibling)
+	got, err := GetUserQuota(wallet.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, wallet.Quota-25, got)
+	token, err := ValidateUserToken(key.Key)
+	require.NoError(t, err)
+	assert.Equal(t, key.RemainQuota, token.RemainQuota)
+	assert.Equal(t, sibling.RemainQuota-25, ledgerKey(t, sibling.Id).RemainQuota)
+	assertLedgerBalances(t, p, 0, int64(wallet.Quota-25), 0)
 }
 
 func TestParentBatchCacheSurvivesTopupAndRotation(t *testing.T) {
@@ -328,7 +440,7 @@ func TestParentBatchCacheSurvivesTopupAndRotation(t *testing.T) {
 	_, err := ValidateUserToken(k.Key)
 	require.NoError(t, err)
 	key := TokenQuotaKey(k.Id, k.Key, true)
-	require.NoError(t, cacheNativeBatchQuota(BatchUpdateTypeUserQuota, u.Id, "", -12))
+	require.NoError(t, SettleRelayWallet(u.Id, 12, true))
 	require.NoError(t, cacheNativeBatchQuota(BatchUpdateTypeTokenQuota, k.Id, key, -12))
 	require.NoError(t, cacheNativeBatchQuota(BatchUpdateTypeTokenQuota, k.Id+1, key, 3))
 	add := ledgerOrder(t, p, "add", ParentOrderLine{TokenID: k.Id, Points: "60"})

@@ -314,7 +314,7 @@ func TestParentReportOrdersByKey(t *testing.T) {
 
 func TestParentReportArchiveQueryIsIndependentOfStatus(t *testing.T) {
 	db := setupTokenControllerTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.ParentGrant{}, &model.Task{}, &model.Log{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.ParentGrant{}, &model.Task{}, &model.Log{}))
 	for _, archived := range []bool{false, true} {
 		token := model.Token{ParentID: 8, UserId: 12, Key: common.GetUUID(), Archived: archived, ManagedStatus: "paused", Status: common.TokenStatusDisabled, RemainQuota: -10}
 		require.NoError(t, db.Create(&token).Error)

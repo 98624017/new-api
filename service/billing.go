@@ -1,10 +1,12 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
@@ -14,6 +16,21 @@ const (
 	BillingSourceWallet       = "wallet"
 	BillingSourceSubscription = "subscription"
 )
+
+// 网关已有派发授权。直连在免费、信任免预扣和普通扣款分流之前登记首用。
+func RecordManagedRelay(info *relaycommon.RelayInfo) *types.NewAPIError {
+	if !info.ManagedToken || info.ManagedGrantID != "" {
+		return nil
+	}
+	err := model.RecordParentKeyUse(info.UserId, info.TokenId, info.TokenKey)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, model.ErrParentAsset) {
+		return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+	}
+	return types.NewErrorWithStatusCode(errors.New("暂时无法核验 Key 使用状态"), types.ErrorCodeUpdateDataError, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+}
 
 // PreConsumeBilling 根据用户计费偏好创建 BillingSession 并执行预扣费。
 // 会话存储在 relayInfo.Billing 上，供后续 Settle / Refund 使用。

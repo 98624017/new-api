@@ -12,6 +12,7 @@ func registerParentRoutes(api *gin.RouterGroup) {
 	portal.POST("/check", controller.ParentSession)
 	portal.POST("/logout", controller.ParentLogout)
 	portal.POST("/password", controller.ParentPassword)
+	portal.POST("/funds-lock", controller.ParentLockFunds)
 
 	root := api.Group("/root/parent", middleware.RootAuth(), controller.ParentRootSession)
 	root.POST("/authorize", middleware.CriticalRateLimit(), controller.ParentRootAuthorize)

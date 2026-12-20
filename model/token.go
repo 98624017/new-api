@@ -272,7 +272,7 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 	if !common.RedisEnabled {
 		return GetTokenByKeyUncached(key)
 	}
-	cacheKey := "token:" + common.GenerateHMAC(key)
+	cacheKey := getTokenCacheKey(key)
 	revision := common.RedisCreditRevision(cacheKey)
 	token, err = GetTokenByKeyUncached(key)
 	if err == nil && token.ParentID > 0 && !fromDB {

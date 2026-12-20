@@ -40,7 +40,7 @@ type BillingSession struct {
 }
 
 // Settle 根据实际消耗额度进行结算。
-// 资金来源和令牌额度分两步提交：若资金来源已提交但令牌调整失败，
+// 普通中转的资金来源和令牌额度分两步提交：若资金来源已提交但令牌调整失败，
 // 会标记 fundingSettled 防止 Refund 对已提交的资金来源执行退款。
 func (s *BillingSession) Settle(actualQuota int) error {
 	s.mu.Lock()
@@ -59,6 +59,13 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		}
 		if s.funding.Source() == BillingSourceSubscription {
 			s.relayInfo.SubscriptionPostDelta += int64(delta)
+		}
+		s.settled = true
+		return nil
+	}
+	if s.relayInfo.ManagedToken && s.funding.Source() == BillingSourceWallet && !s.relayInfo.IsPlayground {
+		if err := model.SettleParentRelay(s.relayInfo.UserId, s.relayInfo.TokenId, delta); err != nil {
+			return err
 		}
 		s.settled = true
 		return nil
@@ -92,11 +99,24 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	return tokenErr
 }
 
-// Refund 退还所有预扣费，幂等安全，异步执行。
+// 受管钱包在双边退款提交后才标记完成，其他资金来源沿用异步退款。
 func (s *BillingSession) Refund(c *gin.Context) {
 	s.mu.Lock()
 	if s.settled || s.refunded || !s.needsRefundLocked() {
 		s.mu.Unlock()
+		return
+	}
+	if s.relayInfo.ManagedToken && s.funding.Source() == BillingSourceWallet {
+		defer s.mu.Unlock()
+		info := s.relayInfo
+		err := refundWithRetry(func() error {
+			return model.RefundParentRelayOnce(info.RequestId, info.UserId, info.TokenId, s.preConsumedQuota)
+		})
+		if err != nil {
+			logger.LogError(c, fmt.Sprintf("managed wallet refund failed (userId=%d, tokenId=%d): %T", info.UserId, info.TokenId, err))
+			return
+		}
+		s.refunded = true
 		return
 	}
 	s.refunded = true
@@ -205,7 +225,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 		logger.LogInfo(c, fmt.Sprintf("用户 %d 需要预扣费 %s (funding=%s)", s.relayInfo.UserId, logger.FormatQuota(effectiveQuota), s.funding.Source()))
 	}
 
-	if s.relayInfo.ForcePreConsume {
+	if s.relayInfo.ForcePreConsume || (s.relayInfo.ManagedToken && s.funding.Source() == BillingSourceWallet) {
 		account := s.taskQuotaAccount()
 		switch funding := s.funding.(type) {
 		case *WalletFunding:
@@ -268,7 +288,7 @@ func billingTokenKey(info *relaycommon.RelayInfo) string {
 func (s *BillingSession) taskQuotaAccount() model.TaskQuotaAccount {
 	return model.TaskQuotaAccount{
 		UserID: s.relayInfo.UserId, TokenID: s.relayInfo.TokenId, TokenKey: billingTokenKey(s.relayInfo),
-		IsPlayground: s.relayInfo.IsPlayground, SubscriptionID: s.relayInfo.SubscriptionId,
+		IsPlayground: s.relayInfo.IsPlayground, SubscriptionID: s.relayInfo.SubscriptionId, ManagedToken: s.relayInfo.ManagedToken,
 	}
 }
 
@@ -386,7 +406,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 
 		session := &BillingSession{
 			relayInfo: relayInfo,
-			funding:   &WalletFunding{userId: relayInfo.UserId},
+			funding:   &WalletFunding{userId: relayInfo.UserId, managed: relayInfo.ManagedToken},
 		}
 		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
 			return nil, apiErr

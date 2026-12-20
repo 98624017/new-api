@@ -52,7 +52,7 @@ func (o *ParentOrder) refreshDelivery(tx *gorm.DB) error {
 	var validIDs []int
 	ready := tx.Model(&ParentOrderItem{}).Joins("JOIN parent_deliveries ON parent_deliveries.item_id = parent_order_items.id").
 		Where("parent_order_items.order_id = ? AND parent_deliveries.expires_at > ?", o.OrderID, now)
-	if o.Action == "issue_key" {
+	if o.Action == parentIssueKey {
 		ready = ready.Joins("JOIN tokens ON tokens.id = parent_order_items.token_id AND tokens.credential_version = parent_order_items.credential_version").
 			Where("tokens.parent_id = ? AND tokens.managed_status = ? AND (tokens.expired_time = -1 OR tokens.expired_time > ?) AND tokens.deleted_at IS NULL", o.ParentID, "active", now)
 	} else {
@@ -101,19 +101,16 @@ func ExtractParentOrder(p ParentPrincipal, in ParentExtraction) ([]ParentSecret,
 	if err != nil {
 		return nil, err
 	}
-	if o.Status != "posted" || o.Action != "issue_key" && o.Action != "issue_code" {
+	if o.Status != "posted" || o.Action != parentIssueKey && o.Action != parentIssueCode {
 		return nil, ErrParentDelivery
 	}
 	digest, err := parentDigest([]any{"extract", o.Digest, in.ItemIDs})
 	if err != nil {
 		return nil, err
 	}
-	proof := ""
-	if in.Password != "" {
-		proof, err = AuthorizeParentFunds(p, o.OrderID, digest, in.Password)
-		if err != nil {
-			return nil, err
-		}
+	proof, err := p.authorizeFunds(o.OrderID, digest, in.Password, parentFundsSession)
+	if err != nil {
+		return nil, err
 	}
 	var output []ParentSecret
 	err = parentDB().Transaction(func(tx *gorm.DB) error {
@@ -131,12 +128,19 @@ func ExtractParentOrder(p ParentPrincipal, in ParentExtraction) ([]ParentSecret,
 		if len(items) != len(in.ItemIDs) {
 			return ErrParentDelivery
 		}
-		if proof != "" {
-			if err := ConsumeParentFunds(tx, p, o.OrderID, digest, proof); err != nil {
-				return err
+		mode := parentFundsSession
+		if proof == "" && o.SessionID == p.SessionID && o.FundsVersion == p.FundsVersion &&
+			o.Version == p.Version && o.FirstExtractUntil > common.GetTimestamp() {
+			mode = parentFundsFirstExtract
+			for _, item := range items {
+				if item.ExtractedAt > 0 {
+					mode = parentFundsSession
+					break
+				}
 			}
-		} else if len(items) != 1 || o.SessionID != p.SessionID || o.FundsVersion != p.FundsVersion || o.Version != p.Version || items[0].ExtractedAt > 0 || o.FirstExtractUntil <= common.GetTimestamp() {
-			return ErrParentFundsDenied
+		}
+		if err := a.requireFunds(tx, p, o.OrderID, digest, proof, mode); err != nil {
+			return err
 		}
 		aead, err := parentDeliveryCipher()
 		if err != nil {

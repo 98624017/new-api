@@ -25,27 +25,29 @@ type ParentLoginFailure struct {
 }
 
 type ParentSession struct {
-	ID           string `gorm:"primaryKey;size:64"`
-	Login        string `gorm:"uniqueIndex;size:64;not null"`
-	ParentID     int    `gorm:"not null;index"`
-	Version      int
-	Origin       string `gorm:"size:191"`
-	EntryVersion int
-	VerifiedAt   int64
-	ExpiresAt    int64 `gorm:"index"`
-	Revoked      bool
+	ID                 string `gorm:"primaryKey;size:64"`
+	Login              string `gorm:"uniqueIndex;size:64;not null"`
+	ParentID           int    `gorm:"not null;index"`
+	Version            int
+	Origin             string `gorm:"size:191"`
+	EntryVersion       int
+	VerifiedAt         int64
+	ExpiresAt          int64 `gorm:"index"`
+	FundsUnlockedUntil int64
+	Revoked            bool
 }
 
 type ParentPrincipal struct {
-	rootID        int
-	ParentID      int
-	BillingUserID int
-	Version       int
-	FundsVersion  int
-	SessionID     string
-	Origin        string
-	EntryVersion  int
-	ExpiresAt     int64
+	rootID             int
+	ParentID           int
+	BillingUserID      int
+	Version            int
+	FundsVersion       int
+	SessionID          string
+	Origin             string
+	EntryVersion       int
+	ExpiresAt          int64
+	FundsUnlockedUntil int64
 }
 
 type ParentIdentity struct {
@@ -200,7 +202,7 @@ func openParentSession(id ParentIdentity, allowNew, write bool) (ParentPrincipal
 				return ErrParentAccessDenied
 			}
 		}
-		p = ParentPrincipal{ParentID: a.ID, BillingUserID: a.BillingUserID, Version: a.Version, FundsVersion: a.FundsVersion, SessionID: s.ID, Origin: s.Origin, EntryVersion: s.EntryVersion, ExpiresAt: s.ExpiresAt}
+		p = ParentPrincipal{ParentID: a.ID, BillingUserID: a.BillingUserID, Version: a.Version, FundsVersion: a.FundsVersion, SessionID: s.ID, Origin: s.Origin, EntryVersion: s.EntryVersion, ExpiresAt: s.ExpiresAt, FundsUnlockedUntil: s.FundsUnlockedUntil}
 		return nil
 	})
 	if err != nil {
@@ -238,6 +240,46 @@ func LockParentAccount(tx *gorm.DB, p ParentPrincipal) (*ParentAccount, error) {
 		return nil, ErrParentAccessDenied
 	}
 	return &a, nil
+}
+
+func (a *ParentAccount) requireFunds(tx *gorm.DB, p ParentPrincipal, target, digest, proof string, mode parentFundsMode) error {
+	if p.rootID != 0 || mode == parentFundsExempt {
+		return nil
+	}
+	if proof != "" {
+		return ConsumeParentFunds(tx, p, target, digest, proof)
+	}
+	// 冷却期覆盖首取和所有已解锁会话。
+	now := time.Now().Unix()
+	if err := a.checkFundsLock(now); err != nil {
+		return err
+	}
+	if mode == parentFundsPassword {
+		return ErrParentFundsDenied
+	}
+	if mode == parentFundsFirstExtract {
+		return nil
+	}
+	var s ParentSession
+	if err := lockForUpdate(tx).Select("funds_unlocked_until").Where("id = ?", p.SessionID).Take(&s).Error; err != nil {
+		return err
+	}
+	if s.FundsUnlockedUntil <= now {
+		return ErrParentFundsDenied
+	}
+	return nil
+}
+
+func LockParentFunds(p ParentPrincipal) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if _, err := LockParentAccount(tx, p); err != nil {
+			return err
+		}
+		if err := tx.Model(&ParentSession{}).Where("id = ?", p.SessionID).Update("funds_unlocked_until", 0).Error; err != nil {
+			return err
+		}
+		return RecordParentAudit(tx, p.ParentID, 0, "parent.funds.lock", "", "ok")
+	})
 }
 
 func CloseParentSession(p ParentPrincipal) error {

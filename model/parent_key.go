@@ -19,16 +19,12 @@ func CopyParentKey(p ParentPrincipal, tokenID int, version, password string) (*P
 		return nil, ErrParentRequest
 	}
 	target := fmt.Sprintf("key-copy/%d", tokenID)
-	var proof string
-	if p.rootID == 0 {
-		var err error
-		proof, err = AuthorizeParentFunds(p, target, version, password)
-		if err != nil {
-			return nil, err
-		}
+	proof, err := p.authorizeFunds(target, version, password, parentFundsSession)
+	if err != nil {
+		return nil, err
 	}
 	var copy ParentKeyCopy
-	err := parentDB().Transaction(func(tx *gorm.DB) error {
+	err = parentDB().Transaction(func(tx *gorm.DB) error {
 		a, err := p.lockAction(tx, "key-copy")
 		if err != nil {
 			return err
@@ -36,10 +32,8 @@ func CopyParentKey(p ParentPrincipal, tokenID int, version, password string) (*P
 		if a.TokensDisabled {
 			return ErrParentAsset
 		}
-		if p.rootID == 0 {
-			if err := ConsumeParentFunds(tx, p, target, version, proof); err != nil {
-				return err
-			}
+		if err := a.requireFunds(tx, p, target, version, proof, parentFundsSession); err != nil {
+			return err
 		}
 		keys, err := parentKeysTx(tx, a.ID, []int{tokenID})
 		if err != nil {
@@ -70,9 +64,6 @@ func CopyParentKey(p ParentPrincipal, tokenID int, version, password string) (*P
 }
 
 func resetParentKey(tx *gorm.DB, t *Token, item *ParentOrderItem) error {
-	if err := item.checkKeyConfig(t); err != nil {
-		return err
-	}
 	key, err := common.GenerateKey()
 	if err != nil {
 		return err

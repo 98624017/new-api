@@ -1,6 +1,9 @@
 package service
 
 import (
+	"bytes"
+	"errors"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -30,6 +33,35 @@ func seedManagedBilling(t *testing.T, initial int) {
 	require.NoError(t, model.DB.Create(&model.ParentAccount{ID: 1, BillingUserID: 1, Email: "billing@example.test", Version: 1, MaxBatch: 100}).Error)
 	require.NoError(t, model.DB.Create(&model.User{Id: 1, Username: "managed-owner", Quota: initial, ParentID: 1, Status: common.UserStatusEnabled}).Error)
 	require.NoError(t, model.DB.Create(&model.Token{Id: 1, UserId: 1, ParentID: 1, Key: "session-secret", CredentialVersion: 1, ManagedStatus: "active", Status: common.TokenStatusEnabled, RemainQuota: initial, ExpiredTime: -1}).Error)
+}
+
+func TestManagedFirstUseFailureKeepsCredentialsPrivate(t *testing.T) {
+	seedManagedBilling(t, 100)
+	info := &relaycommon.RelayInfo{ManagedToken: true, UserId: 1, TokenId: 1, TokenKey: "session-secret"}
+	var diagnostic bytes.Buffer
+	common.LogWriterMu.Lock()
+	previous := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = &diagnostic
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultErrorWriter = previous
+		common.LogWriterMu.Unlock()
+	})
+	const callback = "test:first_use_failure"
+	require.NoError(t, model.DB.Callback().Create().Before("gorm:create").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "parent_receipts" {
+			tx.AddError(errors.New("driver failed writing " + info.TokenKey))
+		}
+	}))
+	failure := RecordManagedRelay(info)
+	require.NoError(t, model.DB.Callback().Create().Remove(callback))
+	require.NotNil(t, failure)
+	assert.Equal(t, http.StatusServiceUnavailable, failure.StatusCode)
+	assert.NotContains(t, failure.Error(), info.TokenKey)
+	assert.NotContains(t, diagnostic.String(), info.TokenKey)
+	assert.Contains(t, diagnostic.String(), "write receipt")
+	require.Nil(t, RecordManagedRelay(info))
 }
 
 func TestManagedSynchronousClampUsesNativeSettlement(t *testing.T) {
@@ -97,7 +129,7 @@ func TestManagedAndOrdinaryUsageLogsFollowFundingCommit(t *testing.T) {
 		{"ordinary wallet", "quota ON users", false, 100},
 		{"managed wallet", "quota ON users", true, 100},
 		{"ordinary token", "remain_quota ON tokens", false, 60},
-		{"managed token", "remain_quota ON tokens", true, 60},
+		{"managed token", "remain_quota ON tokens", true, 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, info := chatBillingFixture(t, tc.managed)
@@ -152,6 +184,89 @@ func TestManagedDebtDoesNotAuthorizeSiblingBeyondSharedWallet(t *testing.T) {
 	assert.Equal(t, 90, getUserQuota(t, 1))
 	assert.Equal(t, -10, getTokenRemainQuota(t, 1))
 	assert.Equal(t, 100, getTokenRemainQuota(t, 2))
+}
+
+func TestManagedReservationChecksWalletAfterReclaim(t *testing.T) {
+	ctx, info := chatBillingFixture(t, true)
+	// 读完钱包后，另一把 Key 的回收先提交，余额已不足以预扣。
+	const callback = "test:reclaim_after_wallet_read"
+	reclaimed := false
+	require.NoError(t, model.DB.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if !reclaimed && tx.Statement.Table == "users" {
+			reclaimed = true
+			tx.AddError(model.DB.Model(&model.User{}).Where("id = ?", info.UserId).Update("quota", 90).Error)
+		}
+	}))
+	failure := PreConsumeBilling(ctx, 95, info)
+	require.NoError(t, model.DB.Callback().Query().Remove(callback))
+	require.True(t, reclaimed)
+	require.NotNil(t, failure)
+	assert.Equal(t, types.ErrorCodeInsufficientUserQuota, failure.GetErrorCode())
+	assert.Nil(t, info.Billing)
+	assert.Equal(t, 90, getUserQuota(t, 1))
+	assert.Equal(t, 10000, getTokenRemainQuota(t, 1))
+	assert.Zero(t, getTokenUsedQuota(t, 1))
+}
+
+func TestManagedBatchSettlementAvailableForNextReservation(t *testing.T) {
+	ctx, info := chatBillingFixture(t, true)
+	oldBatch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { common.BatchUpdateEnabled = oldBatch })
+
+	next := &relaycommon.RelayInfo{
+		UserId: info.UserId, TokenId: info.TokenId, TokenKey: info.TokenKey, ManagedToken: true,
+		UserSetting: info.UserSetting, RequestId: "next-request",
+	}
+	require.Nil(t, PreConsumeBilling(ctx, 9000, info))
+	require.NoError(t, SettleBilling(ctx, info, 1000))
+	require.Equal(t, 9000, getTokenRemainQuota(t, 1))
+	require.Nil(t, PreConsumeBilling(ctx, 8000, next))
+	require.Equal(t, 1000, getUserQuota(t, 1))
+	require.Equal(t, 1000, getTokenRemainQuota(t, 1))
+	require.NoError(t, SettleBilling(ctx, next, 9500))
+	assert.Equal(t, -500, getUserQuota(t, 1))
+	assert.Equal(t, -500, getTokenRemainQuota(t, 1))
+	assert.Equal(t, 10500, getTokenUsedQuota(t, 1))
+}
+
+func TestManagedPostConsumeQuotaCommitsTogether(t *testing.T) {
+	_, info := chatBillingFixture(t, true)
+	oldBatch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { common.BatchUpdateEnabled = oldBatch })
+
+	require.NoError(t, PostConsumeQuota(info, 120, 0, false))
+	require.NoError(t, PostConsumeQuota(info, -20, 120, false))
+	assert.Equal(t, 9900, getTokenRemainQuota(t, 1))
+	assert.Equal(t, 100, getTokenUsedQuota(t, 1))
+	info.TokenId++
+	require.Error(t, PostConsumeQuota(info, 10, 0, false))
+	assert.Equal(t, 9900, getUserQuota(t, 1))
+}
+
+func TestManagedBatchRefundRollsBackAndRetries(t *testing.T) {
+	ctx, info := chatBillingFixture(t, true)
+	oldBatch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { common.BatchUpdateEnabled = oldBatch })
+	require.Nil(t, PreConsumeBilling(ctx, 100, info))
+	require.Equal(t, 9900, getUserQuota(t, 1))
+	require.Equal(t, 9900, getTokenRemainQuota(t, 1))
+	require.NoError(t, model.DB.Exec(`CREATE TRIGGER reject_refund BEFORE UPDATE OF remain_quota ON tokens
+		BEGIN SELECT RAISE(ABORT, 'refund failed'); END`).Error)
+	t.Cleanup(func() { require.NoError(t, model.DB.Exec("DROP TRIGGER IF EXISTS reject_refund").Error) })
+	info.Billing.Refund(ctx)
+	require.True(t, info.Billing.NeedsRefund())
+	assert.Equal(t, 9900, getUserQuota(t, 1))
+	assert.Equal(t, 9900, getTokenRemainQuota(t, 1))
+	require.NoError(t, model.DB.Exec("DROP TRIGGER reject_refund").Error)
+	info.Billing.Refund(ctx)
+	info.Billing.Refund(ctx)
+	assert.False(t, info.Billing.NeedsRefund())
+	assert.Equal(t, 10000, getUserQuota(t, 1))
+	assert.Equal(t, 10000, getTokenRemainQuota(t, 1))
+	assert.Zero(t, getTokenUsedQuota(t, 1))
 }
 
 func TestManagedTaskUsageKeepsOriginalHTTPReference(t *testing.T) {

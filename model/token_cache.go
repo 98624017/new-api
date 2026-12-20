@@ -8,8 +8,12 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 )
 
+func getTokenCacheKey(key string) string {
+	return "token:" + common.GenerateHMAC(key)
+}
+
 func cacheSetToken(token Token) error {
-	return cacheSetTokenAtRevision(token, "token:"+common.GenerateHMAC(token.Key), "*")
+	return cacheSetTokenAtRevision(token, getTokenCacheKey(token.Key), "*")
 }
 
 func cacheSetTokenAtRevision(token Token, key, revision string) error {
@@ -21,21 +25,11 @@ func cacheSetTokenAtRevision(token Token, key, revision string) error {
 }
 
 func cacheDeleteToken(key string) error {
-	key = common.GenerateHMAC(key)
-	err := common.RedisDelKey(fmt.Sprintf("token:%s", key))
-	if err != nil {
-		return err
-	}
-	return nil
+	return common.RedisDelKey(getTokenCacheKey(key))
 }
 
 func cacheIncrTokenQuota(key string, increment int64) error {
-	key = common.GenerateHMAC(key)
-	err := common.RedisHIncrBy(fmt.Sprintf("token:%s", key), constant.TokenFiledRemainQuota, increment)
-	if err != nil {
-		return err
-	}
-	return nil
+	return common.RedisHIncrBy(getTokenCacheKey(key), constant.TokenFiledRemainQuota, increment)
 }
 
 func cacheDecrTokenQuota(key string, decrement int64) error {
@@ -43,22 +37,16 @@ func cacheDecrTokenQuota(key string, decrement int64) error {
 }
 
 func cacheSetTokenField(key string, field string, value string) error {
-	key = common.GenerateHMAC(key)
-	err := common.RedisHSetField(fmt.Sprintf("token:%s", key), field, value)
-	if err != nil {
-		return err
-	}
-	return nil
+	return common.RedisHSetField(getTokenCacheKey(key), field, value)
 }
 
 // CacheGetTokenByKey 从缓存中获取 token，如果缓存中不存在，则从数据库中获取
 func cacheGetTokenByKey(key string) (*Token, error) {
-	hmacKey := common.GenerateHMAC(key)
 	if !common.RedisEnabled {
 		return nil, fmt.Errorf("redis is not enabled")
 	}
 	var token Token
-	err := common.RedisHGetObj(fmt.Sprintf("token:%s", hmacKey), &token)
+	err := common.RedisHGetObj(getTokenCacheKey(key), &token)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +80,7 @@ func managedTokenBalance(token *Token) (*Token, error) {
 	if !common.RedisEnabled {
 		return token, nil
 	}
-	key := "token:" + common.GenerateHMAC(TokenQuotaKey(token.Id, "", true))
+	key := getTokenCacheKey(TokenQuotaKey(token.Id, "", true))
 	var balance struct {
 		Id, ParentID, RemainQuota int
 		ManagedOrder              string

@@ -159,6 +159,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	// common.SetContextKey(c, constant.ContextKeyTokenCountMeta, meta)
 
+	if newAPIError = service.RecordManagedRelay(relayInfo); newAPIError != nil {
+		return
+	}
 	if priceData.FreeModel {
 		logger.LogInfo(c, fmt.Sprintf("模型 %s 免费，跳过预扣费", relayInfo.OriginModelName))
 	} else {
@@ -438,6 +441,12 @@ func RelayMidjourney(c *gin.Context) {
 	}
 
 	var mjErr *dto.MidjourneyResponse
+	if c.Request.Method == http.MethodPost && relayInfo.RelayMode != relayconstant.RelayModeMidjourneyTaskFetchByCondition {
+		if apiErr := service.RecordManagedRelay(relayInfo); apiErr != nil {
+			c.JSON(apiErr.StatusCode, gin.H{"description": apiErr.Error(), "code": 4})
+			return
+		}
+	}
 	switch relayInfo.RelayMode {
 	case relayconstant.RelayModeMidjourneyNotify:
 		mjErr = relay.RelayMidjourneyNotify(c)

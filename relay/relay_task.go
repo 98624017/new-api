@@ -243,6 +243,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 
 	// 7. 重试切组可能提高报价，必须在发送上游前补足差额。
+	if apiErr := service.RecordManagedRelay(info); apiErr != nil {
+		return nil, service.TaskErrorFromAPIError(apiErr)
+	}
 	if !info.PriceData.FreeModel {
 		info.ForcePreConsume = true
 		if apiErr := service.PreConsumeBilling(c, info.PriceData.Quota, info); apiErr != nil {

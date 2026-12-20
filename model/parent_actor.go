@@ -58,7 +58,7 @@ func (p ParentPrincipal) lockAction(tx *gorm.DB, action string) (*ParentAccount,
 		return LockParentAccount(tx, p)
 	}
 	switch action {
-	case "issue_key", "add", "reset", "pause", "resume", "archive", "unarchive", "key-copy", "order-close":
+	case parentIssueKey, parentAddQuota, parentResetKey, parentPauseKey, parentResumeKey, parentArchiveKey, parentUnarchiveKey, "key-copy", "order-close":
 	default:
 		return nil, ErrParentRequest
 	}
@@ -69,7 +69,7 @@ func (p ParentPrincipal) lockAction(tx *gorm.DB, action string) (*ParentAccount,
 	if a.Version != p.Version || a.BillingUserID != p.BillingUserID {
 		return nil, ErrParentChanged
 	}
-	if a.Frozen && action != "pause" {
+	if a.Frozen && action != parentPauseKey {
 		return nil, ErrParentFrozen
 	}
 	return a, nil

@@ -409,8 +409,12 @@ func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 }
 
 func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQuota int, sendEmail bool) (err error) {
-	// 1) Consume from wallet quota OR subscription item
-	if relayInfo != nil && relayInfo.BillingSource == BillingSourceSubscription {
+	managedWallet := relayInfo.ManagedToken && !relayInfo.IsPlayground && relayInfo.BillingSource != BillingSourceSubscription
+	if managedWallet {
+		if err := model.SettleParentRelay(relayInfo.UserId, relayInfo.TokenId, quota); err != nil {
+			return err
+		}
+	} else if relayInfo.BillingSource == BillingSourceSubscription {
 		if relayInfo.SubscriptionId == 0 {
 			return errors.New("subscription id is missing")
 		}
@@ -421,19 +425,11 @@ func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQu
 			}
 			relayInfo.SubscriptionPostDelta += delta
 		}
-	} else {
-		// Wallet
-		if quota > 0 {
-			err = model.DecreaseUserQuota(relayInfo.UserId, quota, false)
-		} else {
-			err = model.IncreaseUserQuota(relayInfo.UserId, -quota, false)
-		}
-		if err != nil {
-			return err
-		}
+	} else if err := model.SettleRelayWallet(relayInfo.UserId, quota, relayInfo.ManagedToken); err != nil {
+		return err
 	}
 
-	if !relayInfo.IsPlayground {
+	if !relayInfo.IsPlayground && !managedWallet {
 		if quota > 0 {
 			err = model.DecreaseTokenQuota(relayInfo.TokenId, billingTokenKey(relayInfo), quota)
 		} else {

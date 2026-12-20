@@ -64,9 +64,18 @@ func ParentSession(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{
 		"parent_id": a.ID, "name": a.Name, "email": a.Email[:1] + "***@" + domain, "version": a.Version,
 		"expires_at": p.ExpiresAt, "csrf": c.GetString("parent_csrf"), "funds_ready": a.PasswordHash != "",
+		"funds_unlocked_until": p.FundsUnlockedUntil,
 		"max_batch": a.MaxBatch, "funds_version": a.FundsVersion,
 		"max_order_quota": strconv.FormatInt(a.MaxOrderQuota, 10), "daily_quota": strconv.FormatInt(a.DailyQuota, 10),
 	})
+}
+
+func ParentLockFunds(c *gin.Context) {
+	if err := model.LockParentFunds(c.MustGet("parent").(model.ParentPrincipal)); err != nil {
+		parentAccessFailure(c, err)
+		return
+	}
+	common.ApiSuccess(c, nil)
 }
 
 func ParentLogout(c *gin.Context) {

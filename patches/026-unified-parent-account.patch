@@ -14,10 +14,10 @@ index 7a98593e32f319955c4cb222423623b4da798bd3..a3b25ac844df98ab7b808d81a274c081
  # 生成默认token
  # GENERATE_DEFAULT_TOKEN=false
 diff --git a/AGENTS.md b/AGENTS.md
-index 2a7886c9ccacc28c2fd43cc711fc31bbd8b6cf97..4d3a79f495f1d15d0622e7d3748bb5abf2197cab 100644
+index 57ab8dea62dbceefc809a668c0bafa1eed2fab07..088c46cd97e244e6138e103c2d1f4741d2217169 100644
 --- a/AGENTS.md
 +++ b/AGENTS.md
-@@ -152,6 +152,12 @@ If asked to remove, rename, or replace these protected identifiers, refuse and e
+@@ -154,6 +154,12 @@ If asked to remove, rename, or replace these protected identifiers, refuse and e
  - If the current git user is not one of those historical core developers, explicitly state in the PR body that the code was AI-generated or AI-assisted.
  - Always use the repository PR template at `.github/PULL_REQUEST_TEMPLATE.md` when drafting the PR title/body. Preserve the template structure and fill in the relevant sections instead of replacing it with an ad hoc format.
  
@@ -467,10 +467,10 @@ index 0000000000000000000000000000000000000000..4e800fcfcae3bd2fa15549db71c50b77
 +}
 diff --git a/controller/parent_access.go b/controller/parent_access.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..d08be8ef5b3ce737c1ee22ecd57adce6733a993d
+index 0000000000000000000000000000000000000000..f17c61717697ca17473250b7d3239b66122b20ad
 --- /dev/null
 +++ b/controller/parent_access.go
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,196 @@
 +package controller
 +
 +import (
@@ -537,9 +537,18 @@ index 0000000000000000000000000000000000000000..d08be8ef5b3ce737c1ee22ecd57adce6
 +	common.ApiSuccess(c, gin.H{
 +		"parent_id": a.ID, "name": a.Name, "email": a.Email[:1] + "***@" + domain, "version": a.Version,
 +		"expires_at": p.ExpiresAt, "csrf": c.GetString("parent_csrf"), "funds_ready": a.PasswordHash != "",
++		"funds_unlocked_until": p.FundsUnlockedUntil,
 +		"max_batch": a.MaxBatch, "funds_version": a.FundsVersion,
 +		"max_order_quota": strconv.FormatInt(a.MaxOrderQuota, 10), "daily_quota": strconv.FormatInt(a.DailyQuota, 10),
 +	})
++}
++
++func ParentLockFunds(c *gin.Context) {
++	if err := model.LockParentFunds(c.MustGet("parent").(model.ParentPrincipal)); err != nil {
++		parentAccessFailure(c, err)
++		return
++	}
++	common.ApiSuccess(c, nil)
 +}
 +
 +func ParentLogout(c *gin.Context) {
@@ -1146,10 +1155,10 @@ index 0000000000000000000000000000000000000000..55d6302ff7f62c5854bb80c5b53ac1c6
 +}
 diff --git a/controller/parent_gateway_test.go b/controller/parent_gateway_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..f666f92a952cc4b1b20184c2880e040e70df6383
+index 0000000000000000000000000000000000000000..2b27fb81422fb7cddc935e446b3ac8f3b59ce868
 --- /dev/null
 +++ b/controller/parent_gateway_test.go
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,530 @@
 +package controller
 +
 +import (
@@ -1563,7 +1572,7 @@ index 0000000000000000000000000000000000000000..f666f92a952cc4b1b20184c2880e040e
 +		for _, status := range []int{400, 408, 502} {
 +			t.Run(fmt.Sprintf("%s/%d", tc.model, status), func(t *testing.T) {
 +				db := setupTokenControllerTestDB(t)
-+				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSubscription{}, &model.ParentAccount{}, &model.ParentGrant{}, &model.Task{}, &model.Channel{}, &model.Ability{}, &model.Log{}))
++				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSubscription{}, &model.ParentAccount{}, &model.ParentGrant{}, &model.ParentReceipt{}, &model.Task{}, &model.Channel{}, &model.Ability{}, &model.Log{}))
 +				var first, second atomic.Int32
 +				primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 +					first.Add(1)
@@ -1599,16 +1608,20 @@ index 0000000000000000000000000000000000000000..f666f92a952cc4b1b20184c2880e040e
 +					primary, backup int32
 +				}
 +				var ordinary outcome
-+				for _, id := range []int{1, 2} {
-+					managed := id == 2
++				clients := []int{1, 2} // 普通、受管直连
++				if tc.path != "/v1/videos" {
++					clients = append(clients, 3) // 图片网关
++				}
++				for _, id := range clients {
++					managed, gateway := id != 1, id == 3
 +					name := fmt.Sprintf("key%d", id)
 +					const initial = 500000
 +					user := model.User{Id: id, Username: name, AffCode: name, Status: common.UserStatusEnabled, Group: "default", Quota: initial}
 +					token := model.Token{Id: id, UserId: id, Key: name, Status: common.TokenStatusEnabled, Group: "default", RemainQuota: initial, ExpiredTime: -1}
 +					if managed {
-+						user.ParentID, token.ParentID = 1, 1
++						user.ParentID, token.ParentID = id, id
 +						token.ManagedStatus, token.CredentialVersion = "active", 1
-+						require.NoError(t, db.Create(&model.ParentAccount{ID: 1, BillingUserID: id}).Error)
++						require.NoError(t, db.Create(&model.ParentAccount{ID: id, BillingUserID: id, Email: name + "@example.test"}).Error)
 +					}
 +					require.NoError(t, db.Create(&user).Error)
 +					require.NoError(t, db.Create(&token).Error)
@@ -1618,7 +1631,7 @@ index 0000000000000000000000000000000000000000..f666f92a952cc4b1b20184c2880e040e
 +					req.Header.Set("Content-Type", "application/json")
 +					req.Header.Set("Authorization", "Bearer sk-"+token.Key)
 +					const grantID = "img_abcdefghijklmnop"
-+					if managed && tc.path != "/v1/videos" {
++					if gateway {
 +						_, err := model.ResolveParentTask(token.Key, model.ParentTaskControlRequest{Action: "register", TaskID: grantID, Model: tc.model, Path: tc.path, BodyHash: fmt.Sprintf("%x", sha256.Sum256([]byte(tc.body))), ExpiresAt: common.GetTimestamp() + 60})
 +						require.NoError(t, err)
 +						_, err = model.ChangeParentGrant(grantID, "accept")
@@ -1639,6 +1652,13 @@ index 0000000000000000000000000000000000000000..f666f92a952cc4b1b20184c2880e040e
 +							current.RemainQuota == initial-want && current.UsedQuota == want && owner.Quota == initial-want
 +					}, time.Second, time.Millisecond, "status %d body %s", rec.Code, rec.Body.String())
 +					got := outcome{rec.Code, want, first.Load(), second.Load()}
++					var firstUses int64
++					require.NoError(t, db.Model(&model.ParentReceipt{}).Where("action = ? AND actor_id = ?", "first_use", id).Count(&firstUses).Error)
++					if managed && !gateway {
++						assert.EqualValues(t, 1, firstUses)
++					} else {
++						assert.Zero(t, firstUses)
++					}
 +					if status == 502 {
 +						require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 +						require.EqualValues(t, 1, second.Load())
@@ -1648,11 +1668,11 @@ index 0000000000000000000000000000000000000000..f666f92a952cc4b1b20184c2880e040e
 +						continue
 +					}
 +					assert.Equal(t, ordinary, got)
-+					if tc.path != "/v1/videos" {
++					if gateway {
 +						state, err := model.ChangeParentGrant(grantID, "status")
 +						require.NoError(t, err)
 +						assert.Equal(t, "dispatched", state.State)
-+					} else if want > 0 {
++					} else if tc.path == "/v1/videos" && want > 0 {
 +						var saved model.Task
 +						require.NoError(t, db.Where("token_id = ?", id).First(&saved).Error)
 +						assert.True(t, saved.PrivateData.ManagedToken)
@@ -1925,7 +1945,7 @@ index 0000000000000000000000000000000000000000..ec4299f76df70a1d9639377dae7c8e7e
 +}
 diff --git a/controller/parent_ledger.go b/controller/parent_ledger.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..f377b2eca23deb23f4b0673eb2ef8204e245331b
+index 0000000000000000000000000000000000000000..bba2c2c7416c67401d6fc6645e6cb893ac77edbf
 --- /dev/null
 +++ b/controller/parent_ledger.go
 @@ -0,0 +1,184 @@
@@ -1966,7 +1986,7 @@ index 0000000000000000000000000000000000000000..f377b2eca23deb23f4b0673eb2ef8204
 +	if errors.Is(err, gorm.ErrRecordNotFound) {
 +		err = model.ErrParentAsset
 +	}
-+	for _, reason := range []error{model.ErrParentRequest, model.ErrParentAsset, model.ErrParentAmount, model.ErrParentDelivery, model.ErrParentOrder, model.ErrParentShortfall, model.ErrParentRate, model.ErrParentBlocked} {
++	for _, reason := range []error{model.ErrParentRequest, model.ErrParentAsset, model.ErrParentKeyUsed, model.ErrParentWalletShortfall, model.ErrParentAmount, model.ErrParentDelivery, model.ErrParentOrder, model.ErrParentShortfall, model.ErrParentRate, model.ErrParentBlocked} {
 +		if errors.Is(err, reason) {
 +			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"success": false, "message": reason.Error()})
 +			return
@@ -2200,7 +2220,7 @@ index 0000000000000000000000000000000000000000..dda90f85cb3ea5d8a58c8a72c40359a0
 +}
 diff --git a/controller/parent_usage_test.go b/controller/parent_usage_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..32f5b55835fe43f0cc50d897bc278c799a9d7988
+index 0000000000000000000000000000000000000000..2d72470ee88e15bca8ec3fce1278ae1eeeec3109
 --- /dev/null
 +++ b/controller/parent_usage_test.go
 @@ -0,0 +1,348 @@
@@ -2520,7 +2540,7 @@ index 0000000000000000000000000000000000000000..32f5b55835fe43f0cc50d897bc278c79
 +
 +func TestParentReportArchiveQueryIsIndependentOfStatus(t *testing.T) {
 +	db := setupTokenControllerTestDB(t)
-+	require.NoError(t, db.AutoMigrate(&model.ParentGrant{}, &model.Task{}, &model.Log{}))
++	require.NoError(t, db.AutoMigrate(&model.User{}, &model.ParentGrant{}, &model.Task{}, &model.Log{}))
 +	for _, archived := range []bool{false, true} {
 +		token := model.Token{ParentID: 8, UserId: 12, Key: common.GetUUID(), Archived: archived, ManagedStatus: "paused", Status: common.TokenStatusDisabled, RemainQuota: -10}
 +		require.NoError(t, db.Create(&token).Error)
@@ -2553,10 +2573,18 @@ index 0000000000000000000000000000000000000000..32f5b55835fe43f0cc50d897bc278c79
 +	assert.Equal(t, http.StatusBadRequest, query("&archived=true").Code)
 +}
 diff --git a/controller/relay.go b/controller/relay.go
-index a5682c5b96d7afcfaaf1525dab682baca6de49bc..64247a1458cec9a4c67549b00d65704657346b28 100644
+index a5682c5b96d7afcfaaf1525dab682baca6de49bc..6177059c70aa593a40f91b22d34b72ae5f36db50 100644
 --- a/controller/relay.go
 +++ b/controller/relay.go
-@@ -163,6 +163,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+@@ -158,11 +158,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+ 
+ 	// common.SetContextKey(c, constant.ContextKeyTokenCountMeta, meta)
+ 
++	if newAPIError = service.RecordManagedRelay(relayInfo); newAPIError != nil {
++		return
++	}
+ 	if priceData.FreeModel {
+ 		logger.LogInfo(c, fmt.Sprintf("模型 %s 免费，跳过预扣费", relayInfo.OriginModelName))
  	} else {
  		newAPIError = service.PreConsumeBilling(c, priceData.QuotaToPreConsume, relayInfo)
  		if newAPIError != nil {
@@ -2568,7 +2596,7 @@ index a5682c5b96d7afcfaaf1525dab682baca6de49bc..64247a1458cec9a4c67549b00d657046
  			return
  		}
  	}
-@@ -187,6 +192,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+@@ -187,6 +195,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
  	}
  	relayInfo.RetryIndex = 0
  	relayInfo.LastError = nil
@@ -2576,7 +2604,7 @@ index a5682c5b96d7afcfaaf1525dab682baca6de49bc..64247a1458cec9a4c67549b00d657046
  
  	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
  		relayInfo.RetryIndex = retryParam.GetRetry()
-@@ -210,6 +216,23 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+@@ -210,6 +219,23 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
  		}
  		c.Request.Body = io.NopCloser(bodyStorage)
  
@@ -2600,7 +2628,20 @@ index a5682c5b96d7afcfaaf1525dab682baca6de49bc..64247a1458cec9a4c67549b00d657046
  		switch relayFormat {
  		case types.RelayFormatOpenAIRealtime:
  			newAPIError = relay.WssHelper(c, relayInfo)
-@@ -622,7 +645,8 @@ func recordSubmittedTask(c *gin.Context, relayInfo *relaycommon.RelayInfo, resul
+@@ -414,6 +440,12 @@ func RelayMidjourney(c *gin.Context) {
+ 	}
+ 
+ 	var mjErr *dto.MidjourneyResponse
++	if c.Request.Method == http.MethodPost && relayInfo.RelayMode != relayconstant.RelayModeMidjourneyTaskFetchByCondition {
++		if apiErr := service.RecordManagedRelay(relayInfo); apiErr != nil {
++			c.JSON(apiErr.StatusCode, gin.H{"description": apiErr.Error(), "code": 4})
++			return
++		}
++	}
+ 	switch relayInfo.RelayMode {
+ 	case relayconstant.RelayModeMidjourneyNotify:
+ 		mjErr = relay.RelayMidjourneyNotify(c)
+@@ -622,7 +654,8 @@ func recordSubmittedTask(c *gin.Context, relayInfo *relaycommon.RelayInfo, resul
  	task.Data = result.TaskData
  	task.Action = relayInfo.Action
  	if insertErr := task.Insert(); insertErr != nil {
@@ -3684,21 +3725,55 @@ index faa0832d7d6a4177da9e1e6406df913a02cba97d..40e568529c3bbc291590b3638fcd1ad4
  }
 diff --git a/model/native_batch.go b/model/native_batch.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..5343ab692bf16631c5090c511ab7f8999696ab87
+index 0000000000000000000000000000000000000000..dbda76c448c5f204be9cd3a454c224f55a9fd3ac
 --- /dev/null
 +++ b/model/native_batch.go
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,72 @@
 +package model
 +
 +import (
 +	"context"
++	"math"
 +
 +	"github.com/QuantumNous/new-api/common"
 +	"github.com/QuantumNous/new-api/constant"
 +	"github.com/bytedance/gopkg/util/gopool"
 +)
 +
-+// 中转已完成身份核验。钱包和 Key 入队之间不再依赖额外的数据库读取。
++// 普通中转已完成身份核验，批写时直接入队，不在钱包和 Key 两次入队间查库。
++func SettleRelayWallet(id, charge int, managed bool) error {
++	if charge == math.MinInt {
++		return ErrParentAmount
++	}
++	if common.BatchUpdateEnabled && !managed {
++		queueNativeQuota(BatchUpdateTypeUserQuota, id, "", -charge)
++		return nil
++	}
++	return DeltaUpdateUserQuota(id, -charge)
++}
++
++// 回收可能在另一副本执行，受管钱包的扣退必须和回收在同一行上串行写入。
++func batchWalletQuota(id, delta int) error {
++	var account ParentAccount
++	if err := parentDB().Select("id").Where("billing_user_id = ?", id).Find(&account).Error; err != nil {
++		return err
++	}
++	if account.ID == 0 {
++		queueNativeQuota(BatchUpdateTypeUserQuota, id, "", delta)
++		return nil
++	}
++	if delta == 0 {
++		return nil
++	}
++	snapshot := captureNativeCredit(id)
++	defer snapshot.release()
++	if err := settleWalletTx(parentDB(), id, account.ID, -delta); err != nil {
++		return err
++	}
++	snapshot.sync(id, int64(delta), nil)
++	return nil
++}
++
 +func queueNativeQuota(kind, id int, tokenKey string, delta int) {
 +	addNewRecord(kind, id, delta)
 +	if !common.RedisEnabled {
@@ -3714,7 +3789,7 @@ index 0000000000000000000000000000000000000000..5343ab692bf16631c5090c511ab7f899
 +func cacheNativeBatchQuota(kind, id int, tokenKey string, delta int) error {
 +	cacheKey, field := getUserCacheKey(id), "Quota"
 +	if kind == BatchUpdateTypeTokenQuota {
-+		cacheKey, field = "token:"+common.GenerateHMAC(tokenKey), constant.TokenFiledRemainQuota
++		cacheKey, field = getTokenCacheKey(tokenKey), constant.TokenFiledRemainQuota
 +	}
 +	return common.RDB.Eval(context.Background(), nativeBatchQuotaScript, []string{cacheKey}, id, field, delta).Err()
 +}
@@ -3728,10 +3803,10 @@ index 0000000000000000000000000000000000000000..5343ab692bf16631c5090c511ab7f899
 +return redis.call('HINCRBY', KEYS[1], ARGV[2], ARGV[3])`
 diff --git a/model/native_credit.go b/model/native_credit.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..aec03fd57667b474c05ba97307093f89a5a6e57d
+index 0000000000000000000000000000000000000000..055846bfd63846ab11b37aed1dd022c69123fee6
 --- /dev/null
 +++ b/model/native_credit.go
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,151 @@
 +package model
 +
 +import (
@@ -3770,7 +3845,7 @@ index 0000000000000000000000000000000000000000..aec03fd57667b474c05ba97307093f89
 +
 +// 在事务外登记每笔入账。多个请求共享钱包时，最后一笔结束才允许全量回填。
 +const beginNativeCreditScript = `
-+redis.call('HSET', KEYS[2], ARGV[1], 1)
++redis.call('HSET', KEYS[2], ARGV[1], redis.call('HGET', KEYS[2], 'committed') or '')
 +redis.call('EXPIRE', KEYS[2], ARGV[2])
 +return redis.call('HGET', KEYS[1], ARGV[3]) or ''`
 +
@@ -3785,7 +3860,7 @@ index 0000000000000000000000000000000000000000..aec03fd57667b474c05ba97307093f89
 +	}
 +	for _, tokenKey := range tokenKeys {
 +		if tokenKey != "" {
-+			keys = append(keys, "token:"+common.GenerateHMAC(tokenKey))
++			keys = append(keys, getTokenCacheKey(tokenKey))
 +		}
 +	}
 +	for _, key := range keys {
@@ -3810,6 +3885,30 @@ index 0000000000000000000000000000000000000000..aec03fd57667b474c05ba97307093f89
 +	}
 +}
 +
++// 退款回执只证明主库已提交。重放时若有并发扣退，让下一次读取回源，避免覆盖新余额。
++const restoreRefundCacheScript = `
++local before = redis.call('HGET', KEYS[2], ARGV[1])
++local committed = redis.call('HGET', KEYS[2], 'committed') or ''
++redis.call('HDEL', KEYS[2], ARGV[1])
++redis.call('HSET', KEYS[2], 'committed', ARGV[1])
++redis.call('EXPIRE', KEYS[2], ARGV[6])
++if redis.call('HGET', KEYS[1], 'Id') ~= ARGV[2] then
++  return 0
++end
++if before ~= committed or redis.call('HLEN', KEYS[2]) > 1 then
++  return redis.call('DEL', KEYS[1])
++end
++return redis.call('HSET', KEYS[1], ARGV[3], ARGV[4], ARGV[5], ARGV[1])`
++
++func (snapshot nativeCreditSnapshot) restoreRefundCache(key string, id int, field string, quota int) error {
++	err := common.RDB.Eval(context.Background(), restoreRefundCacheScript, []string{key, common.RedisPendingCreditKey(key)},
++		snapshot.marker, id, field, quota, common.RedisQuotaSnapshotField, common.RedisKeyCacheSeconds()).Err()
++	if err == nil {
++		delete(snapshot.generations, key)
++	}
++	return err
++}
++
 +// 沿用上游守卫式增量同步。批量扣费尚未刷库时删缓存会放回已消费额度。
 +// 消费本次登记，防止 Redis 回包丢失时重试两次加额。冷缓存也要挡住在途的旧回填。
 +const nativeCreditScript = `
@@ -3829,13 +3928,15 @@ index 0000000000000000000000000000000000000000..aec03fd57667b474c05ba97307093f89
 +end
 +return 1`
 +
-+func (snapshot nativeCreditSnapshot) sync(userID int, quota int64, token *Token) {
++func (snapshot nativeCreditSnapshot) sync(userID int, quota int64, token *Token) bool {
 +	if !common.RedisEnabled || quota == 0 {
-+		return
++		return true
 +	}
++	synced := true
 +	apply := func(key string, id int, field string, restore bool) {
 +		generation, ok := snapshot.generations[key]
 +		if !ok {
++			synced = false
 +			return
 +		}
 +		err := common.RDB.Eval(context.Background(), nativeCreditScript, []string{key, common.RedisPendingCreditKey(key)},
@@ -3844,6 +3945,7 @@ index 0000000000000000000000000000000000000000..aec03fd57667b474c05ba97307093f89
 +		if err != nil {
 +			// 主库已入账，保留原缓存中尚未刷库的扣款，不重试已提交的兑换。
 +			common.SysError("native credit cache sync failed for " + field + ": " + err.Error())
++			synced = false
 +			return
 +		}
 +		delete(snapshot.generations, key)
@@ -3852,8 +3954,9 @@ index 0000000000000000000000000000000000000000..aec03fd57667b474c05ba97307093f89
 +		apply(getUserCacheKey(userID), userID, "Quota", false)
 +	}
 +	if token != nil {
-+		apply("token:"+common.GenerateHMAC(TokenQuotaKey(token.Id, token.Key, token.ParentID > 0)), token.Id, constant.TokenFiledRemainQuota, token.Status == common.TokenStatusEnabled)
++		apply(getTokenCacheKey(TokenQuotaKey(token.Id, token.Key, token.ParentID > 0)), token.Id, constant.TokenFiledRemainQuota, token.Status == common.TokenStatusEnabled)
 +	}
++	return synced
 +}
 diff --git a/model/parent_access.go b/model/parent_access.go
 new file mode 100644
@@ -4316,10 +4419,10 @@ index 0000000000000000000000000000000000000000..68043475529a81b0ce4e6f65e4aea3b0
 +}
 diff --git a/model/parent_access_funds.go b/model/parent_access_funds.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..1d96f80ff59b2bee99e996e353961996beb23af1
+index 0000000000000000000000000000000000000000..657e4cdbe6e2a94185237a19a73518feaabc9b1f
 --- /dev/null
 +++ b/model/parent_access_funds.go
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,210 @@
 +package model
 +
 +import (
@@ -4334,6 +4437,7 @@ index 0000000000000000000000000000000000000000..1d96f80ff59b2bee99e996e353961996
 +const (
 +	parentSetupLifetime = 30 * time.Minute
 +	parentFundsLifetime = 2 * time.Minute
++	parentSudoWindow    = 15 * time.Minute
 +	parentLockout       = 15 * time.Minute
 +	parentAttemptLimit  = 5
 +)
@@ -4383,10 +4487,20 @@ index 0000000000000000000000000000000000000000..1d96f80ff59b2bee99e996e353961996
 +func (e *ParentFundsLockedError) Error() string { return ErrParentRateLimited.Error() }
 +func (e *ParentFundsLockedError) Unwrap() error { return ErrParentRateLimited }
 +
++func (a *ParentAccount) checkFundsLock(now int64) error {
++	if a.LockedUntil > now {
++		return &ParentFundsLockedError{Until: a.LockedUntil}
++	}
++	return nil
++}
++
 +func (a *ParentAccount) recordFundsFailure(tx *gorm.DB, action string, now int64) (int64, error) {
 +	count, until := a.FailedAttempts+1, int64(0)
 +	if count >= parentAttemptLimit {
 +		count, until = 0, now+int64(parentLockout/time.Second)
++		if err := tx.Model(&ParentSession{}).Where("parent_id = ?", a.ID).Update("funds_unlocked_until", 0).Error; err != nil {
++			return 0, err
++		}
 +	}
 +	if err := tx.Model(a).Updates(map[string]any{"failed_attempts": count, "locked_until": until}).Error; err != nil {
 +		return 0, err
@@ -4404,8 +4518,7 @@ index 0000000000000000000000000000000000000000..1d96f80ff59b2bee99e996e353961996
 +			return err
 +		}
 +		now := time.Now().Unix()
-+		if a.LockedUntil > now {
-+			denied = &ParentFundsLockedError{Until: a.LockedUntil}
++		if denied = a.checkFundsLock(now); denied != nil {
 +			return RecordParentAudit(tx, p.ParentID, 0, action, "", "limited")
 +		}
 +		if !check(a) {
@@ -4452,12 +4565,28 @@ index 0000000000000000000000000000000000000000..1d96f80ff59b2bee99e996e353961996
 +		if result.RowsAffected != 1 {
 +			return ErrParentFundsDenied
 +		}
-+		return nil
++		return tx.Model(&ParentSession{}).Where("parent_id = ?", a.ID).Update("funds_unlocked_until", 0).Error
 +	})
 +}
 +
 +func parentFundsDigest(p ParentPrincipal, orderID, digest, proof string) string {
 +	return parentAccessDigest(fmt.Sprintf("funds\n%d\n%d\n%d\n%s\n%s\n%s\n%s", p.ParentID, p.Version, p.FundsVersion, p.SessionID, parentAccessDigest(orderID), parentAccessDigest(digest), proof))
++}
++
++type parentFundsMode uint8
++
++const (
++	parentFundsSession parentFundsMode = iota
++	parentFundsPassword
++	parentFundsExempt
++	parentFundsFirstExtract
++)
++
++func (p ParentPrincipal) authorizeFunds(target, digest, password string, mode parentFundsMode) (string, error) {
++	if p.rootID != 0 || mode == parentFundsExempt || (password == "" && mode != parentFundsPassword) {
++		return "", nil
++	}
++	return AuthorizeParentFunds(p, target, digest, password)
 +}
 +
 +func AuthorizeParentFunds(p ParentPrincipal, orderID, digest, password string) (string, error) {
@@ -4487,13 +4616,22 @@ index 0000000000000000000000000000000000000000..1d96f80ff59b2bee99e996e353961996
 +}
 +
 +func ConsumeParentFunds(tx *gorm.DB, p ParentPrincipal, orderID, digest, proof string) error {
-+	if _, err := LockParentAccount(tx, p); err != nil {
++	a, err := LockParentAccount(tx, p)
++	if err != nil {
++		return err
++	}
++	if err := a.checkFundsLock(time.Now().Unix()); err != nil {
 +		return err
 +	}
 +	if len(proof) != 48 || orderID == "" || digest == "" {
 +		return ErrParentFundsDenied
 +	}
-+	return consumeParentTicket(tx, parentFundsDigest(p, orderID, digest, proof), ErrParentFundsDenied)
++	if err := consumeParentTicket(tx, parentFundsDigest(p, orderID, digest, proof), ErrParentFundsDenied); err != nil {
++		return err
++	}
++	// 解锁与订单、交付或取密审计一起提交，业务回滚时不产生额外权限。
++	until := min(time.Now().Add(parentSudoWindow).Unix(), p.ExpiresAt)
++	return tx.Model(&ParentSession{}).Where("id = ?", p.SessionID).Update("funds_unlocked_until", until).Error
 +}
 diff --git a/model/parent_access_root.go b/model/parent_access_root.go
 new file mode 100644
@@ -4552,10 +4690,10 @@ index 0000000000000000000000000000000000000000..10d9743ccc117286aa558a48902354c3
 +}
 diff --git a/model/parent_access_session.go b/model/parent_access_session.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..a240c1eeb5223f572428296f94c8cf499a48eaa4
+index 0000000000000000000000000000000000000000..c507a83d626ac3de6b440500524ef1a41932b8c8
 --- /dev/null
 +++ b/model/parent_access_session.go
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,295 @@
 +package model
 +
 +import (
@@ -4583,27 +4721,29 @@ index 0000000000000000000000000000000000000000..a240c1eeb5223f572428296f94c8cf49
 +}
 +
 +type ParentSession struct {
-+	ID           string `gorm:"primaryKey;size:64"`
-+	Login        string `gorm:"uniqueIndex;size:64;not null"`
-+	ParentID     int    `gorm:"not null;index"`
-+	Version      int
-+	Origin       string `gorm:"size:191"`
-+	EntryVersion int
-+	VerifiedAt   int64
-+	ExpiresAt    int64 `gorm:"index"`
-+	Revoked      bool
++	ID                 string `gorm:"primaryKey;size:64"`
++	Login              string `gorm:"uniqueIndex;size:64;not null"`
++	ParentID           int    `gorm:"not null;index"`
++	Version            int
++	Origin             string `gorm:"size:191"`
++	EntryVersion       int
++	VerifiedAt         int64
++	ExpiresAt          int64 `gorm:"index"`
++	FundsUnlockedUntil int64
++	Revoked            bool
 +}
 +
 +type ParentPrincipal struct {
-+	rootID        int
-+	ParentID      int
-+	BillingUserID int
-+	Version       int
-+	FundsVersion  int
-+	SessionID     string
-+	Origin        string
-+	EntryVersion  int
-+	ExpiresAt     int64
++	rootID             int
++	ParentID           int
++	BillingUserID      int
++	Version            int
++	FundsVersion       int
++	SessionID          string
++	Origin             string
++	EntryVersion       int
++	ExpiresAt          int64
++	FundsUnlockedUntil int64
 +}
 +
 +type ParentIdentity struct {
@@ -4758,7 +4898,7 @@ index 0000000000000000000000000000000000000000..a240c1eeb5223f572428296f94c8cf49
 +				return ErrParentAccessDenied
 +			}
 +		}
-+		p = ParentPrincipal{ParentID: a.ID, BillingUserID: a.BillingUserID, Version: a.Version, FundsVersion: a.FundsVersion, SessionID: s.ID, Origin: s.Origin, EntryVersion: s.EntryVersion, ExpiresAt: s.ExpiresAt}
++		p = ParentPrincipal{ParentID: a.ID, BillingUserID: a.BillingUserID, Version: a.Version, FundsVersion: a.FundsVersion, SessionID: s.ID, Origin: s.Origin, EntryVersion: s.EntryVersion, ExpiresAt: s.ExpiresAt, FundsUnlockedUntil: s.FundsUnlockedUntil}
 +		return nil
 +	})
 +	if err != nil {
@@ -4796,6 +4936,46 @@ index 0000000000000000000000000000000000000000..a240c1eeb5223f572428296f94c8cf49
 +		return nil, ErrParentAccessDenied
 +	}
 +	return &a, nil
++}
++
++func (a *ParentAccount) requireFunds(tx *gorm.DB, p ParentPrincipal, target, digest, proof string, mode parentFundsMode) error {
++	if p.rootID != 0 || mode == parentFundsExempt {
++		return nil
++	}
++	if proof != "" {
++		return ConsumeParentFunds(tx, p, target, digest, proof)
++	}
++	// 冷却期覆盖首取和所有已解锁会话。
++	now := time.Now().Unix()
++	if err := a.checkFundsLock(now); err != nil {
++		return err
++	}
++	if mode == parentFundsPassword {
++		return ErrParentFundsDenied
++	}
++	if mode == parentFundsFirstExtract {
++		return nil
++	}
++	var s ParentSession
++	if err := lockForUpdate(tx).Select("funds_unlocked_until").Where("id = ?", p.SessionID).Take(&s).Error; err != nil {
++		return err
++	}
++	if s.FundsUnlockedUntil <= now {
++		return ErrParentFundsDenied
++	}
++	return nil
++}
++
++func LockParentFunds(p ParentPrincipal) error {
++	return DB.Transaction(func(tx *gorm.DB) error {
++		if _, err := LockParentAccount(tx, p); err != nil {
++			return err
++		}
++		if err := tx.Model(&ParentSession{}).Where("id = ?", p.SessionID).Update("funds_unlocked_until", 0).Error; err != nil {
++			return err
++		}
++		return RecordParentAudit(tx, p.ParentID, 0, "parent.funds.lock", "", "ok")
++	})
 +}
 +
 +func CloseParentSession(p ParentPrincipal) error {
@@ -5258,7 +5438,7 @@ index 0000000000000000000000000000000000000000..4eda8b11d020219ecdaa3b6d4385ba48
 +}
 diff --git a/model/parent_actor.go b/model/parent_actor.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..ed0db50346e978f5be277e51651496daf2307fd3
+index 0000000000000000000000000000000000000000..ba54faa71b8b48ba7a69cdf23b2df570d46bbfc0
 --- /dev/null
 +++ b/model/parent_actor.go
 @@ -0,0 +1,76 @@
@@ -5322,7 +5502,7 @@ index 0000000000000000000000000000000000000000..ed0db50346e978f5be277e51651496da
 +		return LockParentAccount(tx, p)
 +	}
 +	switch action {
-+	case "issue_key", "add", "reset", "pause", "resume", "archive", "unarchive", "key-copy", "order-close":
++	case parentIssueKey, parentAddQuota, parentResetKey, parentPauseKey, parentResumeKey, parentArchiveKey, parentUnarchiveKey, "key-copy", "order-close":
 +	default:
 +		return nil, ErrParentRequest
 +	}
@@ -5333,7 +5513,7 @@ index 0000000000000000000000000000000000000000..ed0db50346e978f5be277e51651496da
 +	if a.Version != p.Version || a.BillingUserID != p.BillingUserID {
 +		return nil, ErrParentChanged
 +	}
-+	if a.Frozen && action != "pause" {
++	if a.Frozen && action != parentPauseKey {
 +		return nil, ErrParentFrozen
 +	}
 +	return a, nil
@@ -5432,14 +5612,15 @@ index 0000000000000000000000000000000000000000..2f3058d866e7d2d87dd32e3282869664
 +}
 diff --git a/model/parent_batch_test.go b/model/parent_batch_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..faf758e4923278c0cec73c14e3b909f8c3ce4c5b
+index 0000000000000000000000000000000000000000..44dd6e54f02fee6b3ed8dc14fae19fb85b89bb24
 --- /dev/null
 +++ b/model/parent_batch_test.go
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,132 @@
 +package model
 +
 +import (
 +	"errors"
++	"math"
 +	"testing"
 +
 +	"github.com/QuantumNous/new-api/common"
@@ -5476,8 +5657,9 @@ index 0000000000000000000000000000000000000000..faf758e4923278c0cec73c14e3b909f8
 +		assert.Equal(t, 100, ledgerKey(t, other.Id).RemainQuota)
 +	}
 +
++	unavailable = "parent_accounts"
++	assert.NoError(t, SettleRelayWallet(user.Id, 12, false))
 +	unavailable = "tokens"
-+	assert.NoError(t, DecreaseUserQuota(user.Id, 12, false))
 +	assert.NoError(t, DecreaseTokenQuota(key.Id, key.Key, 12))
 +	unavailable = ""
 +	check(100, 0)
@@ -5502,12 +5684,69 @@ index 0000000000000000000000000000000000000000..faf758e4923278c0cec73c14e3b909f8
 +	common.BatchUpdateEnabled = true
 +	t.Cleanup(batchUpdate)
 +	require.ErrorIs(t, IncreaseUserQuota(key.UserId, 12, true), ErrParentManagedUser)
-+	require.NoError(t, DecreaseUserQuota(key.UserId, 12, false))
++	require.NoError(t, SettleRelayWallet(key.UserId, 15, true))
++	assertLedgerBalances(t, p, 0, 499985, 0)
++	require.NoError(t, SettleRelayWallet(key.UserId, -3, true))
 +	require.NoError(t, DecreaseTokenQuota(key.Id, key.Key, 12))
++	assertLedgerBalances(t, p, 0, 499988, 0)
++	assert.Equal(t, key.RemainQuota, ledgerKey(t, key.Id).RemainQuota)
 +	batchUpdate()
 +	assertLedgerBalances(t, p, 0, 499988, 0)
 +	assert.Equal(t, key.RemainQuota-12, ledgerKey(t, key.Id).RemainQuota)
 +	require.NoError(t, ReconcileParentLedger(p.ParentID, 7))
++}
++
++func TestParentRelaySettlementGuards(t *testing.T) {
++	p := setupParentLedger(t)
++	for _, tc := range []struct {
++		name         string
++		remain, used int
++		delta        int
++	}{
++		{"remaining overflow", math.MaxInt, 1, -1},
++		{"remaining underflow", math.MinInt, 0, 1},
++		{"used overflow", 1, math.MaxInt, 1},
++		{"used underflow", 0, math.MinInt, -1},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			key := Token{UserId: p.BillingUserID, ParentID: p.ParentID, Key: common.GetUUID(), ManagedStatus: "active",
++				Status: common.TokenStatusEnabled, RemainQuota: tc.remain, UsedQuota: tc.used, ExpiredTime: -1}
++			require.NoError(t, DB.Create(&key).Error)
++			require.ErrorIs(t, SettleParentRelay(key.UserId, key.Id, tc.delta), ErrTaskTokenQuota)
++			got := ledgerKey(t, key.Id)
++			assert.Equal(t, tc.remain, got.RemainQuota)
++			assert.Equal(t, tc.used, got.UsedQuota)
++			wallet, err := GetUserQuota(key.UserId, true)
++			require.NoError(t, err)
++			assert.Zero(t, wallet)
++		})
++	}
++}
++
++func TestParentRelaySettlementKeyState(t *testing.T) {
++	p := setupParentLedger(t)
++	depositLedger(t, p, "60")
++	o := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"})
++	key := ledgerKey(t, o.Items[0].TokenID)
++	other := createLedgerPrincipal(t, 2)
++	require.ErrorIs(t, SettleParentRelay(other.BillingUserID, key.Id, 10), ErrTaskTokenQuota)
++	wallet, err := GetUserQuota(other.BillingUserID, true)
++	require.NoError(t, err)
++	assert.Zero(t, wallet)
++
++	require.NoError(t, SettleParentRelay(key.UserId, key.Id, key.RemainQuota))
++	require.NoError(t, DB.Model(&key).Update("status", common.TokenStatusExhausted).Error)
++	require.NoError(t, SettleParentRelay(key.UserId, key.Id, -10))
++	assert.Equal(t, common.TokenStatusEnabled, ledgerKey(t, key.Id).Status)
++	ledgerOrder(t, p, "pause", ParentOrderLine{TokenID: key.Id})
++	require.NoError(t, SettleParentRelay(key.UserId, key.Id, -5))
++	require.NoError(t, DB.Model(&key).Update("managed_status", "closed").Error)
++	require.ErrorIs(t, SettleParentRelay(key.UserId, key.Id, 1), ErrTaskTokenQuota)
++	got := ledgerKey(t, key.Id)
++	assert.Equal(t, common.TokenStatusDisabled, got.Status)
++	assert.Equal(t, 15, got.RemainQuota)
++	assert.Equal(t, key.RemainQuota-15, got.UsedQuota)
++	assertLedgerBalances(t, p, 0, 15, 0)
 +}
 diff --git a/model/parent_billing.go b/model/parent_billing.go
 new file mode 100644
@@ -5663,10 +5902,10 @@ index 0000000000000000000000000000000000000000..46d51d9591ff1bd42e8f6ee97d5e39b9
 +}
 diff --git a/model/parent_cache_test.go b/model/parent_cache_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..2b9455ab46fd3b548762f5a008f428e7a24075bd
+index 0000000000000000000000000000000000000000..2b434971a935e01b7e8716cfc21da709f1840958
 --- /dev/null
 +++ b/model/parent_cache_test.go
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,472 @@
 +package model
 +
 +import (
@@ -5979,10 +6218,122 @@ index 0000000000000000000000000000000000000000..2b9455ab46fd3b548762f5a008f428e7
 +	require.NoError(t, cacheNativeBatchQuota(BatchUpdateTypeTokenQuota, key.Id, cacheKey, -key.RemainQuota))
 +	_, err = ValidateUserToken(key.Key)
 +	require.ErrorIs(t, err, ErrTokenInvalid)
++	account := TaskQuotaAccount{UserID: key.UserId, TokenID: key.Id, TokenKey: cacheKey, ManagedToken: true}
++	require.ErrorIs(t, account.Adjust(1), ErrTaskTokenQuota)
 +	current, err := ParentDispatchToken(req.TaskID, req.Path, req.Query, req.BodyHash, req.Model)
 +	require.NoError(t, err)
 +	assert.Zero(t, current.RemainQuota)
 +	assert.Equal(t, key.RemainQuota, ledgerKey(t, key.Id).RemainQuota)
++}
++
++func TestParentBatchRefundAfterRotation(t *testing.T) {
++	p, _ := setupParentCache(t)
++	t.Cleanup(func() { require.NoError(t, common.RDB.Close()) })
++	depositLedger(t, p, "60")
++	item := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"}).Items[0]
++	key := ledgerKey(t, item.TokenID)
++	var wallet User
++	require.NoError(t, DB.First(&wallet, key.UserId).Error)
++	require.NoError(t, populateUserCache(wallet))
++	account := TaskQuotaAccount{UserID: key.UserId, TokenID: key.Id, TokenKey: TokenQuotaKey(key.Id, key.Key, true), ManagedToken: true}
++	check := func(expected int) {
++		t.Helper()
++		cached, err := cacheGetUserBase(wallet.Id)
++		require.NoError(t, err)
++		assert.Equal(t, expected, cached.Quota)
++		current := ledgerKey(t, key.Id)
++		assert.Equal(t, expected, current.RemainQuota)
++		token, err := ValidateUserToken(current.Key)
++		require.NoError(t, err)
++		assert.Equal(t, expected, token.RemainQuota)
++		assertLedgerBalances(t, p, 0, int64(expected), 0)
++	}
++	require.NoError(t, account.Adjust(100))
++	check(499900)
++	ledgerOrder(t, p, "reset", ParentOrderLine{TokenID: key.Id, ConfigVersion: item.ConfigVersion})
++	requestID := common.NewRequestId()
++	require.NoError(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, 100))
++	require.NoError(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, 100))
++	require.ErrorIs(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, 101), ErrParentOrder)
++	check(500000)
++	assert.Zero(t, ledgerKey(t, key.Id).UsedQuota)
++}
++
++func TestParentRefundReplayRepairsCache(t *testing.T) {
++	p, _ := setupParentCache(t)
++	t.Cleanup(func() { require.NoError(t, common.RDB.Close()) })
++	depositLedger(t, p, "60")
++	o := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"})
++	key := ledgerKey(t, o.Items[0].TokenID)
++	var wallet User
++	require.NoError(t, DB.First(&wallet, key.UserId).Error)
++	require.NoError(t, populateUserCache(wallet))
++	_, err := ValidateUserToken(key.Key)
++	require.NoError(t, err)
++	account := TaskQuotaAccount{UserID: key.UserId, TokenID: key.Id, TokenKey: TokenQuotaKey(key.Id, "", true), ManagedToken: true}
++	require.NoError(t, account.Adjust(key.RemainQuota))
++	requestID := common.NewRequestId()
++	// 模拟主库退款已提交，进程尚未同步缓存就丢失提交结果。
++	common.RedisEnabled = false
++	err = RefundParentRelayOnce(requestID, wallet.Id, key.Id, key.RemainQuota)
++	common.RedisEnabled = true
++	require.NoError(t, err)
++	_, err = ValidateUserToken(key.Key)
++	require.ErrorIs(t, err, ErrTokenInvalid)
++	require.NoError(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, key.RemainQuota))
++	token, err := ValidateUserToken(key.Key)
++	require.NoError(t, err)
++	assert.Equal(t, key.RemainQuota, token.RemainQuota)
++	require.NoError(t, SettleParentRelay(wallet.Id, key.Id, 17))
++	// 只有一边缓存缺少退款，重放不能抹掉后来的消费或重复加钱。
++	require.NoError(t, cacheNativeBatchQuota(BatchUpdateTypeTokenQuota, key.Id, account.TokenKey, -key.RemainQuota))
++	for range 2 {
++		require.NoError(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, key.RemainQuota))
++	}
++	got, err := GetUserQuota(wallet.Id, false)
++	require.NoError(t, err)
++	assert.Equal(t, wallet.Quota-17, got)
++	token, err = ValidateUserToken(key.Key)
++	require.NoError(t, err)
++	assert.Equal(t, key.RemainQuota-17, token.RemainQuota)
++	assert.Equal(t, 17, ledgerKey(t, key.Id).UsedQuota)
++	assertLedgerBalances(t, p, 0, int64(wallet.Quota-17), 0)
++}
++
++func TestParentRefundReplayDuringSiblingSettlement(t *testing.T) {
++	p, open := setupParentCache(t)
++	depositLedger(t, p, "120")
++	o := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"}, ParentOrderLine{Points: "60"})
++	key, sibling := ledgerKey(t, o.Items[0].TokenID), ledgerKey(t, o.Items[1].TokenID)
++	var wallet User
++	require.NoError(t, DB.First(&wallet, key.UserId).Error)
++	require.NoError(t, populateUserCache(wallet))
++	_, err := ValidateUserToken(key.Key)
++	require.NoError(t, err)
++	require.NoError(t, SettleParentRelay(wallet.Id, key.Id, 100))
++	requestID := common.NewRequestId()
++	require.NoError(t, common.RDB.Close())
++	require.Error(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, 100))
++	common.RDB = open()
++	t.Cleanup(func() { require.NoError(t, common.RDB.Close()) })
++
++	// 另一把 Key 已扣款，先重放退款回执，再同步这笔扣款的缓存。
++	pending := captureNativeCredit(wallet.Id, TokenQuotaKey(sibling.Id, "", true))
++	defer pending.release()
++	require.NoError(t, parentDB().Transaction(func(tx *gorm.DB) error {
++		_, err := settleParentRelayTx(tx, wallet.Id, sibling.Id, p.ParentID, 25)
++		return err
++	}))
++	require.NoError(t, RefundParentRelayOnce(requestID, wallet.Id, key.Id, 100))
++	pending.sync(wallet.Id, -25, &sibling)
++	got, err := GetUserQuota(wallet.Id, false)
++	require.NoError(t, err)
++	assert.Equal(t, wallet.Quota-25, got)
++	token, err := ValidateUserToken(key.Key)
++	require.NoError(t, err)
++	assert.Equal(t, key.RemainQuota, token.RemainQuota)
++	assert.Equal(t, sibling.RemainQuota-25, ledgerKey(t, sibling.Id).RemainQuota)
++	assertLedgerBalances(t, p, 0, int64(wallet.Quota-25), 0)
 +}
 +
 +func TestParentBatchCacheSurvivesTopupAndRotation(t *testing.T) {
@@ -5997,7 +6348,7 @@ index 0000000000000000000000000000000000000000..2b9455ab46fd3b548762f5a008f428e7
 +	_, err := ValidateUserToken(k.Key)
 +	require.NoError(t, err)
 +	key := TokenQuotaKey(k.Id, k.Key, true)
-+	require.NoError(t, cacheNativeBatchQuota(BatchUpdateTypeUserQuota, u.Id, "", -12))
++	require.NoError(t, SettleRelayWallet(u.Id, 12, true))
 +	require.NoError(t, cacheNativeBatchQuota(BatchUpdateTypeTokenQuota, k.Id, key, -12))
 +	require.NoError(t, cacheNativeBatchQuota(BatchUpdateTypeTokenQuota, k.Id+1, key, 3))
 +	add := ledgerOrder(t, p, "add", ParentOrderLine{TokenID: k.Id, Points: "60"})
@@ -6029,16 +6380,75 @@ index 0000000000000000000000000000000000000000..2b9455ab46fd3b548762f5a008f428e7
 +}
 diff --git a/model/parent_charge.go b/model/parent_charge.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..d438e33bc287571e213a7d3e8676f08819514902
+index 0000000000000000000000000000000000000000..0d1aa93eaaecc1ff991d2973252a721b303870ed
 --- /dev/null
 +++ b/model/parent_charge.go
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,141 @@
 +package model
 +
 +import (
++	"errors"
++	"math"
++
 +	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
 +	"gorm.io/gorm"
 +)
++
++// 同步中转先查归属，更新钱包时再加锁并复核归属，缩短同户结算的持锁时间。
++func SettleParentRelay(userID, tokenID, delta int) error {
++	if delta == 0 {
++		return nil
++	}
++	if userID <= 0 || tokenID <= 0 || delta < -common.MaxQuota || delta > common.MaxQuota {
++		return ErrParentAmount
++	}
++	var account ParentAccount
++	if err := parentDB().Select("id").Where("billing_user_id = ?", userID).First(&account).Error; err != nil {
++		return err
++	}
++	snapshot := captureNativeCredit(userID, TokenQuotaKey(tokenID, "", true))
++	defer snapshot.release()
++	var token *Token
++	err := parentDB().Transaction(func(tx *gorm.DB) error {
++		var err error
++		token, err = settleParentRelayTx(tx, userID, tokenID, account.ID, delta)
++		return err
++	})
++	if err == nil {
++		snapshot.sync(userID, -int64(delta), token)
++	}
++	return err
++}
++
++func settleParentRelayTx(tx *gorm.DB, userID, tokenID, parentID, delta int) (*Token, error) {
++	if err := settleWalletTx(tx, userID, parentID, delta); err != nil {
++		return nil, err
++	}
++	// 常规结算在一次更新中校验归属和整数边界，允许实际消费后欠费。
++	q := tx.Model(&Token{}).Where("id = ? AND user_id = ? AND parent_id = ?", tokenID, userID, parentID).
++		Where("managed_status = ? AND status = ?", "active", common.TokenStatusEnabled)
++	if delta > 0 {
++		q = q.Where("remain_quota >= ? AND used_quota <= ?", math.MinInt+delta, math.MaxInt-delta)
++	} else {
++		q = q.Where("remain_quota <= ? AND used_quota >= ?", math.MaxInt+delta, math.MinInt-delta)
++	}
++	result := q.Updates(map[string]any{
++		"remain_quota":  gorm.Expr("remain_quota - ?", delta),
++		"used_quota":    gorm.Expr("used_quota + ?", delta),
++		"accessed_time": common.GetTimestamp(),
++	})
++	if result.Error != nil {
++		return nil, result.Error
++	}
++	if result.RowsAffected == 0 {
++		// 已耗尽等特殊状态沿用原有恢复规则和错误处理。
++		return settleTaskTokenTx(tx, userID, tokenID, parentID, delta)
++	}
++	return &Token{Id: tokenID, ParentID: parentID, Status: common.TokenStatusEnabled}, nil
++}
++
++const parentRelayRefund = "relay_refund"
 +
 +// 同一原请求的违规费由业务回执防重。正常中转不再新建受管消费订单。
 +func ChargeViolationFeeOnce(orderID string, userID, tokenID, quota int) (bool, error) {
@@ -6049,19 +6459,47 @@ index 0000000000000000000000000000000000000000..d438e33bc287571e213a7d3e8676f088
 +	if err != nil {
 +		return false, err
 +	}
-+	snapshot := captureNativeCredit(userID, TokenQuotaKey(tokenID, "", true))
++	return applyParentQuotaOnce("violation_fee", ref, orderID, userID, tokenID, quota)
++}
++
++// 同一笔退款的回执、钱包和 Key 一并提交，提交结果不明时也能按原请求重试。
++func RefundParentRelayOnce(requestID string, userID, tokenID, quota int) error {
++	if requestID == "" || userID <= 0 || tokenID <= 0 || quota <= 0 || quota > common.MaxQuota {
++		return ErrParentAmount
++	}
++	ref, err := parentDigest([]any{parentRelayRefund, tokenID, requestID})
++	if err != nil {
++		return err
++	}
++	_, err = applyParentQuotaOnce(parentRelayRefund, ref, requestID, userID, tokenID, -quota)
++	return err
++}
++
++func applyParentQuotaOnce(action, ref, orderID string, userID, tokenID, quota int) (bool, error) {
++	refund := action == parentRelayRefund
++	key := TokenQuotaKey(tokenID, "", true)
++	snapshot := captureNativeCredit(userID, key)
 +	defer snapshot.release()
 +	var charged bool
++	var walletQuota int
 +	var token *Token
-+	err = parentDB().Transaction(func(tx *gorm.DB) error {
++	err := parentDB().Transaction(func(tx *gorm.DB) error {
 +		var u User
-+		if err := lockForUpdate(tx).Select("id", "parent_id").Where("id = ? AND parent_id > 0", userID).First(&u).Error; err != nil {
++		if err := lockForUpdate(tx).Select("id", "parent_id", "quota").Where("id = ? AND parent_id > 0", userID).First(&u).Error; err != nil {
 +			return err
 +		}
 +
-+		replay, err := recordParentReceipt(tx, userID, u.ParentID, "violation_fee", ref, []any{orderID, tokenID, quota})
-+		if err != nil || replay {
++		replay, err := recordParentReceipt(tx, userID, u.ParentID, action, ref, []any{orderID, tokenID, quota})
++		if err != nil {
 +			return err
++		}
++		if replay {
++			if !refund || !common.RedisEnabled {
++				return nil
++			}
++			walletQuota = u.Quota
++			token = &Token{}
++			return tx.Select("remain_quota").Where("id = ? AND user_id = ? AND parent_id = ?", tokenID, userID, u.ParentID).First(token).Error
 +		}
 +		if err := settleWalletTx(tx, userID, u.ParentID, quota); err != nil {
 +			return err
@@ -6073,18 +6511,26 @@ index 0000000000000000000000000000000000000000..d438e33bc287571e213a7d3e8676f088
 +		charged = true
 +		return nil
 +	})
-+	if err != nil || !charged {
++	if err != nil || token == nil {
 +		return false, err
 +	}
-+	snapshot.sync(userID, -int64(quota), token)
++	if !charged {
++		if err := snapshot.restoreRefundCache(getUserCacheKey(userID), userID, "Quota", walletQuota); err != nil {
++			return false, err
++		}
++		return false, snapshot.restoreRefundCache(getTokenCacheKey(key), tokenID, constant.TokenFiledRemainQuota, token.RemainQuota)
++	}
++	if !snapshot.sync(userID, -int64(quota), token) && refund {
++		return true, errors.New("managed refund cache sync incomplete")
++	}
 +	return true, nil
 +}
 diff --git a/model/parent_commit.go b/model/parent_commit.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..2fecd22b848a0e4b738e5fc5f67a88e8c649c8ab
+index 0000000000000000000000000000000000000000..76057f26e6714e30dfe3520bc7aa6a4eca916e72
 --- /dev/null
 +++ b/model/parent_commit.go
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,385 @@
 +package model
 +
 +import (
@@ -6094,6 +6540,20 @@ index 0000000000000000000000000000000000000000..2fecd22b848a0e4b738e5fc5f67a88e8
 +	"github.com/QuantumNous/new-api/common"
 +	"gorm.io/gorm"
 +)
++
++func (o *ParentOrder) fundsMode() parentFundsMode {
++	switch o.Action {
++	case parentArchiveKey, parentUnarchiveKey, parentResumeKey, parentEditKey, parentPauseKey:
++		return parentFundsExempt
++	case parentResetKey:
++		return parentFundsPassword
++	case parentVoidCode:
++		if o.Force {
++			return parentFundsPassword
++		}
++	}
++	return parentFundsSession
++}
 +
 +func CommitParentOrder(p ParentPrincipal, id, password string) (*ParentOrder, error) {
 +	o, err := LookupParentOrder(p.ParentID, id)
@@ -6109,17 +6569,14 @@ index 0000000000000000000000000000000000000000..2fecd22b848a0e4b738e5fc5f67a88e8
 +	if !allowedParentAction(o.Action) || o.Status != "prepared" || o.ExpiresAt <= common.GetTimestamp() || o.SessionID != p.SessionID || o.Version != p.Version || o.FundsVersion != p.FundsVersion {
 +		return nil, ErrParentOrder
 +	}
-+	var proof string
-+	if p.rootID == 0 {
-+		proof, err = AuthorizeParentFunds(p, id, o.Digest, password)
-+		if err != nil {
-+			return nil, err
-+		}
++	proof, err := p.authorizeFunds(id, o.Digest, password, o.fundsMode())
++	if err != nil {
++		return nil, err
 +	}
 +	var snapshot nativeCreditSnapshot
-+	if o.Action == "issue_key" || o.Action == "add" {
++	if o.Action == parentIssueKey || o.Action == parentAddQuota || o.Action == parentReclaimKey {
 +		var keys []string
-+		if o.Action == "add" {
++		if o.Action == parentAddQuota || o.Action == parentReclaimKey {
 +			for _, item := range o.Items {
 +				keys = append(keys, TokenQuotaKey(item.TokenID, "", true))
 +			}
@@ -6128,6 +6585,7 @@ index 0000000000000000000000000000000000000000..2fecd22b848a0e4b738e5fc5f67a88e8
 +		defer snapshot.release()
 +	}
 +	var posted bool
++	var reclaimedKey string
 +	err = parentDB().Transaction(func(tx *gorm.DB) error {
 +		a, err := p.lockAction(tx, o.Action)
 +		if err != nil {
@@ -6146,16 +6604,15 @@ index 0000000000000000000000000000000000000000..2fecd22b848a0e4b738e5fc5f67a88e8
 +		if current.Status != "prepared" || current.ExpiresAt <= common.GetTimestamp() || current.Digest != o.Digest {
 +			return ErrParentOrder
 +		}
-+		if p.rootID == 0 {
-+			if err := ConsumeParentFunds(tx, p, id, current.Digest, proof); err != nil {
-+				return err
-+			}
++		if err := a.requireFunds(tx, p, id, current.Digest, proof, current.fundsMode()); err != nil {
++			return err
 +		}
 +		current.ActorType, current.ActorID = p.actor()
 +		if err := loadParentItems(tx, &current); err != nil {
 +			return err
 +		}
-+		if err := current.post(tx, a, p); err != nil {
++		reclaimedKey, err = current.post(tx, a, p)
++		if err != nil {
 +			return err
 +		}
 +		posted = true
@@ -6164,81 +6621,102 @@ index 0000000000000000000000000000000000000000..2fecd22b848a0e4b738e5fc5f67a88e8
 +	if err != nil {
 +		return nil, err
 +	}
-+	if posted && (o.Action == "issue_key" || o.Action == "add") {
++	if posted && (o.Action == parentIssueKey || o.Action == parentAddQuota) {
 +		snapshot.sync(p.BillingUserID, o.TotalQuota, nil)
-+		if o.Action == "add" {
++		if o.Action == parentAddQuota {
 +			for _, item := range o.Items {
 +				snapshot.sync(0, item.Quota, &Token{Id: item.TokenID, ParentID: o.ParentID})
++			}
++		}
++	}
++	if posted && o.Action == parentReclaimKey {
++		snapshot.sync(p.BillingUserID, -o.TotalQuota, nil)
++		for _, item := range o.Items {
++			snapshot.sync(0, -item.Quota, &Token{Id: item.TokenID, ParentID: o.ParentID})
++		}
++		if common.RedisEnabled && reclaimedKey != "" {
++			if err := cacheDeleteToken(reclaimedKey); err != nil {
++				common.SysError("reclaim token cache delete failed: " + err.Error())
 +			}
 +		}
 +	}
 +	return LookupParentOrder(p.ParentID, id)
 +}
 +
-+func (o *ParentOrder) post(tx *gorm.DB, a *ParentAccount, p ParentPrincipal) error {
++func (o *ParentOrder) post(tx *gorm.DB, a *ParentAccount, p ParentPrincipal) (string, error) {
 +	now := common.GetTimestamp()
 +	if o.Status != "prepared" || o.ExpiresAt <= now {
-+		return ErrParentOrder
++		return "", ErrParentOrder
 +	}
 +	b, err := parentBalanceTx(tx, a.ID)
 +	if err != nil {
-+		return err
++		return "", err
 +	}
 +	if err := o.applyLimits(a, b, now); err != nil {
-+		return err
++		return "", err
 +	}
 +	wallet, err := managedWalletTx(tx, a)
 +	if err != nil {
-+		return err
++		return "", err
 +	}
 +	keys, err := o.keys(tx)
 +	if err != nil {
-+		return err
++		return "", err
 +	}
++	var reclaimedKey string
 +	for i := range o.Items {
 +		item := &o.Items[i]
 +		if item.Status == "excluded" {
 +			continue
 +		}
 +		if item.ExpiresAt != 0 && item.ExpiresAt <= now {
-+			return ErrParentAsset
++			return "", ErrParentAsset
 +		}
 +		if err := o.postItem(tx, b, wallet, keys, item, now); err != nil {
-+			return err
++			return "", err
++		}
++		if o.Action == parentReclaimKey {
++			reclaimedKey = keys[item.TokenID].Key
 +		}
 +		item.Status = "posted"
 +		if err := tx.Model(item).Select("token_id", "code_id", "credential_version", "config_version", "mask", "delivery_until", "status").Updates(item).Error; err != nil {
-+			return err
++			return "", err
++		}
++	}
++	if o.Action == parentIssueKey {
++		receipt := ParentReceipt{ParentID: a.ID, ActorID: o.ActorID, Action: "track_use", Reference: parentTrackUseRef(o.OrderID), Digest: o.Digest}
++		if err := tx.Create(&receipt).Error; err != nil {
++			return "", err
 +		}
 +	}
 +	if err := b.save(tx); err != nil {
-+		return err
++		return "", err
 +	}
 +	if err := p.RecordAudit(tx, o.Action, o.OrderID, "posted"); err != nil {
-+		return err
++		return "", err
 +	}
 +	result := tx.Model(o).Where("status = ? AND expires_at > ?", "prepared", common.GetTimestamp()).Updates(map[string]any{
 +		"status": "posted", "posted_at": now, "actor_type": o.ActorType, "actor_id": o.ActorID,
 +	})
 +	if result.Error != nil {
-+		return result.Error
++		return "", result.Error
 +	}
 +	if result.RowsAffected != 1 {
-+		return ErrParentOrder
++		return "", ErrParentOrder
 +	}
-+	return nil
++	return reclaimedKey, nil
 +}
 +
 +func (o *ParentOrder) postItem(tx *gorm.DB, b *ParentBalance, w *User, keys map[int]*Token, item *ParentOrderItem, now int64) error {
 +	e := ParentEntry{ActorType: o.ActorType, ActorID: o.ActorID, OrderID: o.OrderID, Action: o.Action, Quota: item.Quota, Note: item.Note}
 +	switch o.Action {
-+	case "issue_key", "issue_code":
++	case parentIssueKey, parentIssueCode:
 +		if err := o.issue(tx, b, w, item, now); err != nil {
 +			return err
 +		}
 +		e.Quota = -item.Quota
 +		e.AvailableDelta = e.Quota
-+	case "void":
++	case parentVoidCode:
 +		code, err := findParentCodeTx(tx, o.ParentID, item.CodeID)
 +		if err != nil {
 +			return err
@@ -6255,7 +6733,7 @@ index 0000000000000000000000000000000000000000..2fecd22b848a0e4b738e5fc5f67a88e8
 +		if t == nil || t.UserId != w.Id || t.CredentialVersion != item.CredentialVersion {
 +			return ErrParentAsset
 +		}
-+		if err := validateParentKeyAction(t, o.Action); err != nil {
++		if err := item.validateKeyAction(tx, t, o.Action, w.Quota); err != nil {
 +			return err
 +		}
 +		if err := o.modifyKey(tx, w, t, item, &e); err != nil {
@@ -6269,7 +6747,7 @@ index 0000000000000000000000000000000000000000..2fecd22b848a0e4b738e5fc5f67a88e8
 +
 +func (o *ParentOrder) issue(tx *gorm.DB, b *ParentBalance, w *User, item *ParentOrderItem, now int64) error {
 +	var secret string
-+	if o.Action == "issue_key" {
++	if o.Action == parentIssueKey {
 +		key, err := common.GenerateKey()
 +		if err != nil {
 +			return err
@@ -6332,7 +6810,7 @@ index 0000000000000000000000000000000000000000..2fecd22b848a0e4b738e5fc5f67a88e8
 +
 +func (o *ParentOrder) modifyKey(tx *gorm.DB, w *User, t *Token, item *ParentOrderItem, e *ParentEntry) error {
 +	switch o.Action {
-+	case "add":
++	case parentAddQuota:
 +		if err := creditParentKey(t, item.Quota); err != nil {
 +			return err
 +		}
@@ -6341,14 +6819,40 @@ index 0000000000000000000000000000000000000000..2fecd22b848a0e4b738e5fc5f67a88e8
 +		if err := creditWalletTx(tx, w, item.Quota); err != nil {
 +			return err
 +		}
-+	case "archive", "unarchive":
-+		t.Archived = o.Action == "archive"
-+	case "reset":
++	case parentReclaimKey:
++		if int64(t.RemainQuota) != item.Quota {
++			return ErrParentAsset
++		}
++		if err := debitWalletTx(tx, w, item.Quota); err != nil {
++			return err
++		}
++		oldVersion := t.CredentialVersion
++		t.RemainQuota = 0
++		t.ManagedStatus = "closed"
++		t.Status = common.TokenStatusDisabled
++		t.CredentialVersion++
++		result := tx.Model(t).Where("parent_id = ? AND credential_version = ?", t.ParentID, oldVersion).
++			Select("RemainQuota", "Status", "ManagedStatus", "CredentialVersion").Updates(t)
++		if result.Error != nil {
++			return result.Error
++		}
++		if result.RowsAffected != 1 {
++			return ErrParentAsset
++		}
++		if err := RevokeParentDelivery(tx, t.Id); err != nil {
++			return err
++		}
++		e.Quota = item.Quota
++		e.AvailableDelta = item.Quota
++		return nil
++	case parentArchiveKey, parentUnarchiveKey:
++		t.Archived = o.Action == parentArchiveKey
++	case parentResetKey:
 +		return resetParentKey(tx, t, item)
-+	case "pause":
++	case parentPauseKey:
 +		t.ManagedStatus = "paused"
 +		t.Status = common.TokenStatusDisabled
-+	case "resume":
++	case parentResumeKey:
 +		if t.ExpiredTime != -1 && t.ExpiredTime <= common.GetTimestamp() {
 +			return ErrParentAsset
 +		}
@@ -6357,10 +6861,7 @@ index 0000000000000000000000000000000000000000..2fecd22b848a0e4b738e5fc5f67a88e8
 +		if t.RemainQuota <= 0 {
 +			t.Status = common.TokenStatusExhausted
 +		}
-+	case "edit":
-+		if err := item.checkKeyConfig(t); err != nil {
-+			return err
-+		}
++	case parentEditKey:
 +		configureParentKey(t, item)
 +		if t.ManagedStatus == "active" && t.Status == common.TokenStatusExpired {
 +			t.Status = common.TokenStatusExhausted
@@ -6551,10 +7052,10 @@ index 0000000000000000000000000000000000000000..9610a98d0ed481fdd14f19bd858f61e9
 +}
 diff --git a/model/parent_delivery.go b/model/parent_delivery.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..3a516563ce0ee8be6d0db448e0182750ed35ad27
+index 0000000000000000000000000000000000000000..a94eba58305c43ebb322c442bf8d0d236ad34c2e
 --- /dev/null
 +++ b/model/parent_delivery.go
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,221 @@
 +package model
 +
 +import (
@@ -6609,7 +7110,7 @@ index 0000000000000000000000000000000000000000..3a516563ce0ee8be6d0db448e0182750
 +	var validIDs []int
 +	ready := tx.Model(&ParentOrderItem{}).Joins("JOIN parent_deliveries ON parent_deliveries.item_id = parent_order_items.id").
 +		Where("parent_order_items.order_id = ? AND parent_deliveries.expires_at > ?", o.OrderID, now)
-+	if o.Action == "issue_key" {
++	if o.Action == parentIssueKey {
 +		ready = ready.Joins("JOIN tokens ON tokens.id = parent_order_items.token_id AND tokens.credential_version = parent_order_items.credential_version").
 +			Where("tokens.parent_id = ? AND tokens.managed_status = ? AND (tokens.expired_time = -1 OR tokens.expired_time > ?) AND tokens.deleted_at IS NULL", o.ParentID, "active", now)
 +	} else {
@@ -6658,19 +7159,16 @@ index 0000000000000000000000000000000000000000..3a516563ce0ee8be6d0db448e0182750
 +	if err != nil {
 +		return nil, err
 +	}
-+	if o.Status != "posted" || o.Action != "issue_key" && o.Action != "issue_code" {
++	if o.Status != "posted" || o.Action != parentIssueKey && o.Action != parentIssueCode {
 +		return nil, ErrParentDelivery
 +	}
 +	digest, err := parentDigest([]any{"extract", o.Digest, in.ItemIDs})
 +	if err != nil {
 +		return nil, err
 +	}
-+	proof := ""
-+	if in.Password != "" {
-+		proof, err = AuthorizeParentFunds(p, o.OrderID, digest, in.Password)
-+		if err != nil {
-+			return nil, err
-+		}
++	proof, err := p.authorizeFunds(o.OrderID, digest, in.Password, parentFundsSession)
++	if err != nil {
++		return nil, err
 +	}
 +	var output []ParentSecret
 +	err = parentDB().Transaction(func(tx *gorm.DB) error {
@@ -6688,12 +7186,19 @@ index 0000000000000000000000000000000000000000..3a516563ce0ee8be6d0db448e0182750
 +		if len(items) != len(in.ItemIDs) {
 +			return ErrParentDelivery
 +		}
-+		if proof != "" {
-+			if err := ConsumeParentFunds(tx, p, o.OrderID, digest, proof); err != nil {
-+				return err
++		mode := parentFundsSession
++		if proof == "" && o.SessionID == p.SessionID && o.FundsVersion == p.FundsVersion &&
++			o.Version == p.Version && o.FirstExtractUntil > common.GetTimestamp() {
++			mode = parentFundsFirstExtract
++			for _, item := range items {
++				if item.ExtractedAt > 0 {
++					mode = parentFundsSession
++					break
++				}
 +			}
-+		} else if len(items) != 1 || o.SessionID != p.SessionID || o.FundsVersion != p.FundsVersion || o.Version != p.Version || items[0].ExtractedAt > 0 || o.FirstExtractUntil <= common.GetTimestamp() {
-+			return ErrParentFundsDenied
++		}
++		if err := a.requireFunds(tx, p, o.OrderID, digest, proof, mode); err != nil {
++			return err
 +		}
 +		aead, err := parentDeliveryCipher()
 +		if err != nil {
@@ -6774,10 +7279,10 @@ index 0000000000000000000000000000000000000000..3a516563ce0ee8be6d0db448e0182750
 +}
 diff --git a/model/parent_integration_test.go b/model/parent_integration_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..a3c7c354e4812e42b387e5f0877170134d2fc395
+index 0000000000000000000000000000000000000000..d01b346fdc89847a083164767317a8e437680149
 --- /dev/null
 +++ b/model/parent_integration_test.go
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,587 @@
 +package model
 +
 +import (
@@ -6830,13 +7335,20 @@ index 0000000000000000000000000000000000000000..a3c7c354e4812e42b387e5f087717013
 +		assert.Zero(t, extracted.Items[i].ExtractedAt)
 +	}
 +	ex := ParentExtraction{OrderID: receipt.OrderID, ItemIDs: []int{receipt.Items[1].ID}}
++	// Active sudo window allows repeat extract without retyping password.
 +	secrets, err := ExtractParentOrder(p, ex)
++	require.NoError(t, err)
++	assert.Equal(t, second, secrets[0].Secret)
++	// Once sudo is locked, repeat extract requires explicit password again.
++	require.NoError(t, LockParentFunds(p))
++	secrets, err = ExtractParentOrder(p, ex)
 +	require.ErrorIs(t, err, ErrParentFundsDenied)
 +	assert.Empty(t, secrets)
 +	ex.Password = ledgerPassword
 +	secrets, err = ExtractParentOrder(p, ex)
 +	require.NoError(t, err)
 +	assert.Equal(t, second, secrets[0].Secret)
++	require.NoError(t, LockParentFunds(p))
 +	require.NoError(t, DB.Model(&ParentOrder{}).Where("order_id = ?", receipt.OrderID).Update("posted_at", common.GetTimestamp()-600).Error)
 +	_, err = ExtractParentOrder(p, ParentExtraction{OrderID: receipt.OrderID, ItemIDs: []int{receipt.Items[2].ID}})
 +	require.ErrorIs(t, err, ErrParentFundsDenied)
@@ -6850,6 +7362,11 @@ index 0000000000000000000000000000000000000000..a3c7c354e4812e42b387e5f087717013
 +	assert.Equal(t, 4, cancelled.Count-cancelled.ExcludedCount)
 +	assert.Equal(t, int64(20000000), cancelled.TotalQuota)
 +	assertLedgerBalances(t, p, 20000000, 0, 5000000)
++	codes, err := (ParentListFilter{ParentID: p.ParentID, Page: 1, Limit: 5}).List("codes")
++	require.NoError(t, err)
++	for _, row := range codes.Items.([]ParentCodeView) {
++		assert.Equal(t, row.ID != receipt.Items[1].CodeID, row.Refunded)
++	}
 +	after, err := LookupParentOrder(p.ParentID, receipt.OrderID)
 +	require.NoError(t, err)
 +	assert.Zero(t, after.Items[0].DeliveryUntil)
@@ -6896,6 +7413,25 @@ index 0000000000000000000000000000000000000000..a3c7c354e4812e42b387e5f087717013
 +	other, err := filter.List("codes")
 +	require.NoError(t, err)
 +	assert.Zero(t, other.Total)
++}
++
++func TestParentCodeRefundAfterRecovery(t *testing.T) {
++	p := setupParentLedger(t)
++	depositLedger(t, p, "60")
++	code := ledgerOrder(t, p, "issue_code", ParentOrderLine{Points: "60"}).Items[0]
++	require.NoError(t, DB.Model(&Redemption{}).Where("id = ?", code.CodeID).Update("expired_time", common.GetTimestamp()-1).Error)
++	filter := ParentListFilter{ParentID: p.ParentID, Page: 1, Limit: 1, Status: "expired"}
++	list, err := filter.List("codes")
++	require.NoError(t, err)
++	require.EqualValues(t, 1, list.Total)
++	assert.False(t, list.Items.([]ParentCodeView)[0].Refunded)
++	assertLedgerBalances(t, p, 0, 0, 500000)
++	require.NoError(t, RecoverParentLedger(t.Context()))
++	list, err = filter.List("codes")
++	require.NoError(t, err)
++	require.EqualValues(t, 1, list.Total)
++	assert.True(t, list.Items.([]ParentCodeView)[0].Refunded)
++	assertLedgerBalances(t, p, 500000, 0, 0)
 +}
 +
 +func TestParentRecoveryAndAccountIsolation(t *testing.T) {
@@ -6961,12 +7497,385 @@ index 0000000000000000000000000000000000000000..a3c7c354e4812e42b387e5f087717013
 +	require.NoError(t, DB.Model(&Token{}).Count(&count).Error)
 +	assert.Equal(t, int64(1), count)
 +}
++
++func TestParentActionTiersAndSudoWindow(t *testing.T) {
++	p := setupParentLedger(t)
++	depositLedger(t, p, "6000")
++
++	// L2 requires password before sudo is unlocked.
++	keyOrder, err := PrepareParentOrder(p, ParentOrderInput{
++		RequestID: common.GetUUID(), RateVersion: ParentRateVersion(), Action: "issue_key",
++		Items: []ParentOrderLine{{Points: "600", Note: "初始客户"}},
++	})
++	require.NoError(t, err)
++	_, err = CommitParentOrder(p, keyOrder.OrderID, "")
++	require.ErrorIs(t, err, ErrParentFundsDenied)
++
++	// Entering password commits L2 and unlocks 15-minute sudo window.
++	issued, err := CommitParentOrder(p, keyOrder.OrderID, ledgerPassword)
++	require.NoError(t, err)
++	keyItem := issued.Items[0]
++
++	// L2 follow-ups succeed without password while sudo is active.
++	codeOrder, err := PrepareParentOrder(p, ParentOrderInput{
++		RequestID: common.GetUUID(), RateVersion: ParentRateVersion(), Action: "issue_code",
++		Items: []ParentOrderLine{{Points: "600"}, {Points: "600"}},
++	})
++	require.NoError(t, err)
++	issuedCodes, err := CommitParentOrder(p, codeOrder.OrderID, "")
++	require.NoError(t, err)
++
++	copied, err := CopyParentKey(p, keyItem.TokenID, keyItem.ConfigVersion, "")
++	require.NoError(t, err)
++	assert.True(t, strings.HasPrefix(copied.Key, "sk-"))
++
++	// L3 (reset key) ALWAYS requires explicit password even while sudo is active.
++	resetOrder, err := PrepareParentOrder(p, ParentOrderInput{
++		RequestID: common.GetUUID(), RateVersion: ParentRateVersion(), Action: "reset",
++		Items: []ParentOrderLine{{TokenID: keyItem.TokenID, ConfigVersion: keyItem.ConfigVersion}},
++	})
++	require.NoError(t, err)
++	_, err = CommitParentOrder(p, resetOrder.OrderID, "")
++	require.ErrorIs(t, err, ErrParentFundsDenied)
++	_, err = CloseParentOrder(p, resetOrder.OrderID)
++	require.NoError(t, err)
++
++	// Lock sudo immediately.
++	require.NoError(t, LockParentFunds(p))
++
++	// Fresh batch first-extract still works without password within first_extract_until.
++	batchSecrets, err := ExtractParentOrder(p, ParentExtraction{
++		OrderID: issuedCodes.OrderID,
++		ItemIDs: []int{issuedCodes.Items[0].ID, issuedCodes.Items[1].ID},
++	})
++	require.NoError(t, err)
++	assert.Len(t, batchSecrets, 2)
++
++	// After locking sudo, CopyParentKey and L2 commit reject empty password.
++	_, err = CopyParentKey(p, keyItem.TokenID, keyItem.ConfigVersion, "")
++	require.ErrorIs(t, err, ErrParentFundsDenied)
++	addOrder, err := PrepareParentOrder(p, ParentOrderInput{
++		RequestID: common.GetUUID(), RateVersion: ParentRateVersion(), Action: "add",
++		Items: []ParentOrderLine{{TokenID: keyItem.TokenID, Points: "600"}},
++	})
++	require.NoError(t, err)
++	_, err = CommitParentOrder(p, addOrder.OrderID, "")
++	require.ErrorIs(t, err, ErrParentFundsDenied)
++	_, err = CloseParentOrder(p, addOrder.OrderID)
++	require.NoError(t, err)
++
++	// L0/L1 (edit, pause, resume, archive, unarchive) work without password even when sudo is locked.
++	currentVersion := keyItem.ConfigVersion
++	for _, step := range []struct {
++		action string
++		line   ParentOrderLine
++	}{
++		{"edit", ParentOrderLine{TokenID: keyItem.TokenID, ConfigVersion: keyItem.ConfigVersion, Note: "新备注", Group: "VIP"}},
++		{"pause", ParentOrderLine{TokenID: keyItem.TokenID}},
++		{"resume", ParentOrderLine{TokenID: keyItem.TokenID}},
++		{"archive", ParentOrderLine{TokenID: keyItem.TokenID}},
++		{"unarchive", ParentOrderLine{TokenID: keyItem.TokenID}},
++	} {
++		q, err := PrepareParentOrder(p, ParentOrderInput{
++			RequestID: common.GetUUID(), RateVersion: ParentRateVersion(), Action: step.action,
++			Items: []ParentOrderLine{step.line},
++		})
++		require.NoError(t, err, step.action)
++		posted, err := CommitParentOrder(p, q.OrderID, "")
++		require.NoError(t, err, step.action)
++		assert.Equal(t, "posted", posted.Status, step.action)
++		if step.action == "edit" {
++			currentVersion = posted.Items[0].ConfigVersion
++		}
++	}
++
++	// Re-unlock sudo and verify L3 forced void still rejects empty password.
++	list, err := (ParentListFilter{ParentID: p.ParentID, TokenID: keyItem.TokenID, Page: 1, Limit: 1}).List("keys")
++	require.NoError(t, err)
++	currentVersion = list.Items.([]ParentKeyView)[0].ConfigVersion
++	_, err = CopyParentKey(p, keyItem.TokenID, currentVersion, ledgerPassword)
++	require.NoError(t, err)
++	forceVoid, err := PrepareParentOrder(p, ParentOrderInput{
++		RequestID: common.GetUUID(), RateVersion: ParentRateVersion(), Action: "void", Force: true,
++		Items: []ParentOrderLine{{CodeID: issuedCodes.Items[0].CodeID}},
++	})
++	require.NoError(t, err)
++	_, err = CommitParentOrder(p, forceVoid.OrderID, "")
++	require.ErrorIs(t, err, ErrParentFundsDenied)
++	postedForce, err := CommitParentOrder(p, forceVoid.OrderID, ledgerPassword)
++	require.NoError(t, err)
++	assert.Equal(t, "posted", postedForce.Status)
++}
++
++func TestParentFundsLockoutRevokesAllSessions(t *testing.T) {
++	p := setupParentLedger(t)
++	other, _, _, err := OpenParentSession(ParentIdentity{Origin: parentTestOrigin, Email: "billing-1@example.test", Audience: "test-parent", ServiceID: "test-service", VerifiedAt: common.GetTimestamp() - 60}, true, false)
++	require.NoError(t, err)
++	depositLedger(t, p, "120")
++	issued := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"})
++	key := issued.Items[0]
++	_, err = CopyParentKey(other, key.TokenID, key.ConfigVersion, ledgerPassword)
++	require.NoError(t, err)
++	proof, err := AuthorizeParentFunds(other, "order", "digest", ledgerPassword)
++	require.NoError(t, err)
++	add, err := PrepareParentOrder(other, ParentOrderInput{RequestID: common.GetUUID(), Action: "add", RateVersion: ParentRateVersion(), Items: []ParentOrderLine{{TokenID: key.TokenID, Points: "10"}}})
++	require.NoError(t, err)
++	reset, err := PrepareParentOrder(p, ParentOrderInput{RequestID: common.GetUUID(), Action: "reset", Items: []ParentOrderLine{{TokenID: key.TokenID, ConfigVersion: key.ConfigVersion}}})
++	require.NoError(t, err)
++	for i := 0; i < 4; i++ {
++		_, err = CommitParentOrder(p, reset.OrderID, "incorrect")
++		require.ErrorIs(t, err, ErrParentFundsDenied)
++	}
++	_, err = CommitParentOrder(p, reset.OrderID, "incorrect")
++	var locked *ParentFundsLockedError
++	require.ErrorAs(t, err, &locked)
++	require.Greater(t, locked.Until, common.GetTimestamp())
++	var unlocked int64
++	require.NoError(t, DB.Model(&ParentSession{}).Where("parent_id = ? AND funds_unlocked_until > 0", p.ParentID).Count(&unlocked).Error)
++	assert.Zero(t, unlocked)
++	_, err = CommitParentOrder(other, add.OrderID, "")
++	require.ErrorIs(t, err, ErrParentRateLimited)
++	require.ErrorIs(t, ConsumeParentFunds(DB, other, "order", "digest", proof), ErrParentRateLimited)
++	copy, err := CopyParentKey(other, key.TokenID, key.ConfigVersion, "")
++	require.ErrorIs(t, err, ErrParentRateLimited)
++	assert.Nil(t, copy)
++	secrets, err := ExtractParentOrder(p, ParentExtraction{OrderID: issued.OrderID, ItemIDs: []int{key.ID}})
++	require.ErrorIs(t, err, ErrParentRateLimited)
++	assert.Empty(t, secrets)
++	ledgerOrder(t, p, "pause", ParentOrderLine{TokenID: key.TokenID})
++	assertLedgerBalances(t, p, 500000, 500000, 0)
++}
++
++func TestParentReclaimUnusedKey(t *testing.T) {
++	p := setupParentLedger(t)
++	depositLedger(t, p, "6000")
++	require.NoError(t, DB.Model(&ParentAccount{}).Where("id = ?", p.ParentID).Update("max_order_quota", 5000000).Error)
++	_, err := PrepareParentOrder(p, ParentOrderInput{RequestID: common.GetUUID(), Action: "issue_key", RateVersion: ParentRateVersion(), Items: []ParentOrderLine{{Points: "601"}}})
++	require.ErrorIs(t, err, ErrParentAmount)
++
++	// 1. Fresh unused key (even after top-up and pause) can be reclaimed in full.
++	issued := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "600", Note: "误开客户"})
++	keyID := issued.Items[0].TokenID
++	ledgerOrder(t, p, "add", ParentOrderLine{TokenID: keyID, Points: "300"})
++	ledgerOrder(t, p, "pause", ParentOrderLine{TokenID: keyID})
++	list, err := (ParentListFilter{ParentID: p.ParentID, TokenID: keyID, Page: 1, Limit: 1}).List("keys")
++	require.NoError(t, err)
++	version := list.Items.([]ParentKeyView)[0].ConfigVersion
++	assert.True(t, list.Items.([]ParentKeyView)[0].CanReclaim)
++	assertLedgerBalances(t, p, 42500000, 7500000, 0)
++
++	// Reclaim in active sudo window (no password retype needed after prior ledgerOrder).
++	reclaimQuote, err := PrepareParentOrder(p, ParentOrderInput{
++		RequestID: common.GetUUID(), RateVersion: ParentRateVersion(), Action: "reclaim",
++		Items: []ParentOrderLine{{TokenID: keyID, ConfigVersion: version}},
++	})
++	require.NoError(t, err)
++	assert.Equal(t, int64(7500000), reclaimQuote.TotalQuota)
++	assert.Equal(t, int64(50000000), reclaimQuote.AvailableAfter)
++	reclaimed, err := CommitParentOrder(p, reclaimQuote.OrderID, "")
++	require.NoError(t, err)
++	assert.Equal(t, "posted", reclaimed.Status)
++	assertLedgerBalances(t, p, 50000000, 0, 0)
++	closed := ledgerKey(t, keyID)
++	assert.Equal(t, "closed", closed.ManagedStatus)
++	assert.Equal(t, common.TokenStatusDisabled, closed.Status)
++	assert.Zero(t, closed.RemainQuota)
++	require.ErrorIs(t, RecordParentKeyUse(closed.UserId, keyID, closed.Key), ErrParentAsset)
++	require.NoError(t, DB.Create(&Redemption{Key: "post-close", Quota: 500, Status: common.RedemptionCodeStatusEnabled}).Error)
++	_, err = RedeemByToken("post-close", closed.UserId, keyID, closed.Key)
++	require.ErrorIs(t, err, ErrRedeemFailed)
++	assertLedgerBalances(t, p, 50000000, 0, 0)
++	require.NoError(t, ReconcileParentLedger(p.ParentID, 7))
++
++	// Closed key can no longer be extracted, copied, or reclaimed again.
++	_, err = ExtractParentOrder(p, ParentExtraction{OrderID: issued.OrderID, ItemIDs: []int{issued.Items[0].ID}, Password: ledgerPassword})
++	require.Error(t, err)
++	_, err = CopyParentKey(p, keyID, version, ledgerPassword)
++	require.Error(t, err)
++	_, err = PrepareParentOrder(p, ParentOrderInput{
++		RequestID: common.GetUUID(), RateVersion: ParentRateVersion(), Action: "reclaim",
++		Items: []ParentOrderLine{{TokenID: keyID, ConfigVersion: version}},
++	})
++	require.Error(t, err)
++
++	// 2. Key with any task record cannot be reclaimed.
++	withTask := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "600", Note: "有任务"})
++	taskKey := ledgerKey(t, withTask.Items[0].TokenID)
++	require.NoError(t, DB.Create(&Task{TaskID: GenerateTaskID(), UserId: taskKey.UserId, TokenId: taskKey.Id, Status: TaskStatusFailure, Quota: 0}).Error)
++	_, err = PrepareParentOrder(p, ParentOrderInput{
++		RequestID: common.GetUUID(), RateVersion: ParentRateVersion(), Action: "reclaim",
++		Items: []ParentOrderLine{{TokenID: taskKey.Id, ConfigVersion: withTask.Items[0].ConfigVersion}},
++	})
++	require.ErrorIs(t, err, ErrParentKeyUsed)
++
++	// 3. Key with any consume log cannot be reclaimed.
++	withLog := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "600", Note: "有日志"})
++	logKey := ledgerKey(t, withLog.Items[0].TokenID)
++	require.NoError(t, LOG_DB.Create(&Log{UserId: logKey.UserId, TokenId: logKey.Id, Type: LogTypeConsume, Quota: 10}).Error)
++	_, err = PrepareParentOrder(p, ParentOrderInput{
++		RequestID: common.GetUUID(), RateVersion: ParentRateVersion(), Action: "reclaim",
++		Items: []ParentOrderLine{{TokenID: logKey.Id, ConfigVersion: withLog.Items[0].ConfigVersion}},
++	})
++	require.ErrorIs(t, err, ErrParentKeyUsed)
++
++	// 4. Key with an external redemption code cannot be reclaimed.
++	withRedeem := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "600", Note: "外部兑入"})
++	redeemKey := ledgerKey(t, withRedeem.Items[0].TokenID)
++	require.NoError(t, DB.Create(&Redemption{Key: "ext-reclaim-test", Quota: 500000, Status: common.RedemptionCodeStatusEnabled}).Error)
++	_, err = RedeemByToken("ext-reclaim-test", redeemKey.UserId, redeemKey.Id, redeemKey.Key)
++	require.NoError(t, err)
++	list, err = (ParentListFilter{ParentID: p.ParentID, TokenID: redeemKey.Id, Page: 1, Limit: 1}).List("keys")
++	require.NoError(t, err)
++	assert.False(t, list.Items.([]ParentKeyView)[0].CanReclaim)
++	_, err = PrepareParentOrder(p, ParentOrderInput{
++		RequestID: common.GetUUID(), RateVersion: ParentRateVersion(), Action: "reclaim",
++		Items: []ParentOrderLine{{TokenID: redeemKey.Id, ConfigVersion: list.Items.([]ParentKeyView)[0].ConfigVersion}},
++	})
++	require.ErrorIs(t, err, ErrParentKeyUsed)
++	require.NoError(t, ReconcileParentLedger(p.ParentID, 7))
++}
++
++func TestParentReclaimChecksSharedWallet(t *testing.T) {
++	for _, batch := range []bool{false, true} {
++		t.Run(fmt.Sprintf("batch=%t", batch), func(t *testing.T) {
++			testParentSharedWalletShortfall(t, batch)
++		})
++	}
++}
++
++func testParentSharedWalletShortfall(t *testing.T, batch bool) {
++	p := setupParentLedger(t)
++	oldBatch := common.BatchUpdateEnabled
++	t.Cleanup(func() { common.BatchUpdateEnabled = oldBatch })
++	common.BatchUpdateEnabled = batch
++	t.Cleanup(batchUpdate)
++	depositLedger(t, p, "120")
++	issued := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"}, ParentOrderLine{Points: "60"})
++	key, other := issued.Items[0], issued.Items[1]
++	require.NoError(t, LockParentFunds(p))
++	in := ParentOrderInput{RequestID: common.GetUUID(), Action: "reclaim", RateVersion: ParentRateVersion(),
++		Items: []ParentOrderLine{{TokenID: key.TokenID, ConfigVersion: key.ConfigVersion}}}
++	quote, err := PrepareParentOrder(p, in)
++	require.NoError(t, err)
++
++	// 另一把 Key 在报价后结算产生欠费，本把仍未使用。
++	token := ledgerKey(t, other.TokenID)
++	require.NoError(t, DecreaseTokenQuota(token.Id, TokenQuotaKey(token.Id, token.Key, true), 600000))
++	require.NoError(t, DecreaseUserQuota(token.UserId, 600000, false))
++	list, err := (ParentListFilter{ParentID: p.ParentID, TokenID: key.TokenID, Page: 1, Limit: 1}).List("keys")
++	require.NoError(t, err)
++	view := list.Items.([]ParentKeyView)[0]
++	assert.False(t, view.CanReclaim)
++	assert.True(t, view.ReclaimWalletShortfall)
++	in.RequestID = common.GetUUID()
++	_, err = PrepareParentOrder(p, in)
++	require.ErrorIs(t, err, ErrParentWalletShortfall)
++	_, err = CommitParentOrder(p, quote.OrderID, ledgerPassword)
++	require.ErrorIs(t, err, ErrParentWalletShortfall)
++	batchUpdate()
++	assertLedgerBalances(t, p, 0, 400000, 0)
++	assert.Equal(t, 500000, ledgerKey(t, key.TokenID).RemainQuota)
++	assert.Equal(t, -100000, ledgerKey(t, other.TokenID).RemainQuota)
++	_, err = CopyParentKey(p, key.TokenID, key.ConfigVersion, "")
++	require.ErrorIs(t, err, ErrParentFundsDenied)
++}
++
++func TestParentReclaimRequiresTrackedIssue(t *testing.T) {
++	p := setupParentLedger(t)
++	depositLedger(t, p, "120")
++	key := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"}).Items[0]
++	in := ParentOrderInput{RequestID: common.GetUUID(), Action: "reclaim", RateVersion: ParentRateVersion(),
++		Items: []ParentOrderLine{{TokenID: key.TokenID, ConfigVersion: key.ConfigVersion}}}
++	quote, err := PrepareParentOrder(p, in)
++	require.NoError(t, err)
++
++	// 模拟升级前的开通单，免费直连可能没有消费日志或额度变化。
++	require.NoError(t, DB.Where("action = ?", "track_use").Delete(&ParentReceipt{}).Error)
++	list, err := (ParentListFilter{ParentID: p.ParentID, TokenID: key.TokenID, Page: 1, Limit: 1}).List("keys")
++	require.NoError(t, err)
++	view := list.Items.([]ParentKeyView)[0]
++	assert.False(t, view.CanReclaim)
++	assert.False(t, view.ReclaimWalletShortfall)
++	_, err = CommitParentOrder(p, quote.OrderID, "")
++	require.ErrorIs(t, err, ErrParentKeyUsed)
++	ledgerOrder(t, p, "add", ParentOrderLine{TokenID: key.TokenID, Points: "60"})
++	in.RequestID = common.GetUUID()
++	_, err = PrepareParentOrder(p, in)
++	require.ErrorIs(t, err, ErrParentKeyUsed)
++	assertLedgerBalances(t, p, 0, 1000000, 0)
++}
++
++func TestParentConcurrentFirstUse(t *testing.T) {
++	p := setupParentLedger(t)
++	depositLedger(t, p, "120")
++	order := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"}, ParentOrderLine{Points: "60"})
++	first := ledgerKey(t, order.Items[0].TokenID)
++	second := ledgerKey(t, order.Items[1].TokenID)
++	start := make(chan struct{})
++	results := make(chan error, 3)
++	for _, key := range []Token{first, second, first} {
++		go func() {
++			<-start
++			results <- RecordParentKeyUse(key.UserId, key.Id, key.Key)
++		}()
++	}
++	close(start)
++	for range 3 {
++		assert.NoError(t, <-results)
++	}
++	var count int64
++	require.NoError(t, DB.Model(&ParentReceipt{}).Where("action = ?", "first_use").Count(&count).Error)
++	assert.EqualValues(t, 2, count)
++	list, err := (ParentListFilter{ParentID: p.ParentID, Page: 1, Limit: 2}).List("keys")
++	require.NoError(t, err)
++	rows := list.Items.([]ParentKeyView)
++	require.Len(t, rows, 2)
++	for _, row := range rows {
++		assert.False(t, row.CanReclaim)
++	}
++}
++
++func TestParentReclaimBeforeBatchFlush(t *testing.T) {
++	p := setupParentLedger(t)
++	depositLedger(t, p, "120")
++	order := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"}, ParentOrderLine{Points: "60"})
++	oldBatch, oldLogs := common.BatchUpdateEnabled, common.LogConsumeEnabled
++	t.Cleanup(func() { common.BatchUpdateEnabled, common.LogConsumeEnabled = oldBatch, oldLogs })
++	common.BatchUpdateEnabled, common.LogConsumeEnabled = true, false
++	t.Cleanup(batchUpdate)
++	for i, item := range order.Items {
++		key := ledgerKey(t, item.TokenID)
++		reclaim := ParentOrderInput{RequestID: common.GetUUID(), Action: "reclaim", RateVersion: ParentRateVersion(), Items: []ParentOrderLine{{TokenID: key.Id, ConfigVersion: item.ConfigVersion}}}
++		quote, err := PrepareParentOrder(p, reclaim)
++		require.NoError(t, err)
++		if i == 0 {
++			// 信任免预扣时，连内存队列都可能还没有扣款。
++			require.NoError(t, RecordParentKeyUse(key.UserId, key.Id, key.Key))
++			require.NoError(t, RecordParentKeyUse(key.UserId, key.Id, key.Key))
++		} else {
++			require.NoError(t, DecreaseTokenQuota(key.Id, TokenQuotaKey(key.Id, key.Key, true), 12))
++			require.NoError(t, DecreaseUserQuota(key.UserId, 12, false))
++		}
++		_, err = CommitParentOrder(p, quote.OrderID, "")
++		require.ErrorIs(t, err, ErrParentKeyUsed)
++		reclaim.RequestID = common.GetUUID()
++		_, err = PrepareParentOrder(p, reclaim)
++		require.ErrorIs(t, err, ErrParentKeyUsed)
++	}
++	list, err := (ParentListFilter{ParentID: p.ParentID, Page: 1, Limit: 2}).List("keys")
++	require.NoError(t, err)
++	for _, row := range list.Items.([]ParentKeyView) {
++		assert.False(t, row.CanReclaim)
++	}
++	batchUpdate()
++	assertLedgerBalances(t, p, 0, 999988, 0)
++}
 diff --git a/model/parent_key.go b/model/parent_key.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..53e9d680aead69b1edc1a7cd1e85d1a806408f6e
+index 0000000000000000000000000000000000000000..1454deea2f55c163350eeca91b6e9582a351f819
 --- /dev/null
 +++ b/model/parent_key.go
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,97 @@
 +package model
 +
 +import (
@@ -6988,16 +7897,12 @@ index 0000000000000000000000000000000000000000..53e9d680aead69b1edc1a7cd1e85d1a8
 +		return nil, ErrParentRequest
 +	}
 +	target := fmt.Sprintf("key-copy/%d", tokenID)
-+	var proof string
-+	if p.rootID == 0 {
-+		var err error
-+		proof, err = AuthorizeParentFunds(p, target, version, password)
-+		if err != nil {
-+			return nil, err
-+		}
++	proof, err := p.authorizeFunds(target, version, password, parentFundsSession)
++	if err != nil {
++		return nil, err
 +	}
 +	var copy ParentKeyCopy
-+	err := parentDB().Transaction(func(tx *gorm.DB) error {
++	err = parentDB().Transaction(func(tx *gorm.DB) error {
 +		a, err := p.lockAction(tx, "key-copy")
 +		if err != nil {
 +			return err
@@ -7005,10 +7910,8 @@ index 0000000000000000000000000000000000000000..53e9d680aead69b1edc1a7cd1e85d1a8
 +		if a.TokensDisabled {
 +			return ErrParentAsset
 +		}
-+		if p.rootID == 0 {
-+			if err := ConsumeParentFunds(tx, p, target, version, proof); err != nil {
-+				return err
-+			}
++		if err := a.requireFunds(tx, p, target, version, proof, parentFundsSession); err != nil {
++			return err
 +		}
 +		keys, err := parentKeysTx(tx, a.ID, []int{tokenID})
 +		if err != nil {
@@ -7039,9 +7942,6 @@ index 0000000000000000000000000000000000000000..53e9d680aead69b1edc1a7cd1e85d1a8
 +}
 +
 +func resetParentKey(tx *gorm.DB, t *Token, item *ParentOrderItem) error {
-+	if err := item.checkKeyConfig(t); err != nil {
-+		return err
-+	}
 +	key, err := common.GenerateKey()
 +	if err != nil {
 +		return err
@@ -7075,10 +7975,10 @@ index 0000000000000000000000000000000000000000..53e9d680aead69b1edc1a7cd1e85d1a8
 +}
 diff --git a/model/parent_key_test.go b/model/parent_key_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..1b0630ca21fccd66266965c6c269ed40f49b099f
+index 0000000000000000000000000000000000000000..ba20c944e0e0429d7cc321b961bf64afab00ecb2
 --- /dev/null
 +++ b/model/parent_key_test.go
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,240 @@
 +package model
 +
 +import (
@@ -7167,9 +8067,12 @@ index 0000000000000000000000000000000000000000..1b0630ca21fccd66266965c6c269ed40
 +	assert.Empty(t, after.Items[1].ConfigVersion)
 +	assert.Zero(t, after.Items[1].DeliveryUntil)
 +	assert.NotEmpty(t, after.Items[0].ConfigVersion)
++	require.NoError(t, LockParentFunds(p))
 +	batch, err = ExtractParentOrder(p, getBatch)
 +	require.ErrorIs(t, err, ErrParentDelivery)
 +	assert.Empty(t, batch)
++	_, err = CopyParentKey(p, valid.TokenID, valid.ConfigVersion, "")
++	require.ErrorIs(t, err, ErrParentFundsDenied)
 +	_, err = ExtractParentOrder(p, ParentExtraction{OrderID: voucher.OrderID, ItemIDs: []int{voucher.Items[0].ID}, Password: ledgerPassword})
 +	require.ErrorIs(t, err, ErrParentDelivery)
 +	require.NoError(t, RecoverParentLedger(t.Context()))
@@ -7182,6 +8085,8 @@ index 0000000000000000000000000000000000000000..1b0630ca21fccd66266965c6c269ed40
 +	require.ErrorIs(t, err, ErrParentFundsDenied)
 +	_, err = CopyParentKey(p, item.TokenID, valid.ConfigVersion, ledgerPassword)
 +	require.ErrorIs(t, err, ErrParentAsset)
++	_, err = CopyParentKey(p, item.TokenID, item.ConfigVersion, "")
++	require.ErrorIs(t, err, ErrParentFundsDenied)
 +	secret, err := CopyParentKey(p, item.TokenID, item.ConfigVersion, ledgerPassword)
 +	require.NoError(t, err)
 +	assert.Equal(t, "sk-"+original.Key, secret.Key)
@@ -7316,10 +8221,10 @@ index 0000000000000000000000000000000000000000..1b0630ca21fccd66266965c6c269ed40
 +}
 diff --git a/model/parent_ledger.go b/model/parent_ledger.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..248f9bd2195d0e24f0ab948dbd17bef996e9d0b0
+index 0000000000000000000000000000000000000000..d7b2305499069122d635db2822487252fbfd77a6
 --- /dev/null
 +++ b/model/parent_ledger.go
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,293 @@
 +package model
 +
 +import (
@@ -7353,10 +8258,12 @@ index 0000000000000000000000000000000000000000..248f9bd2195d0e24f0ab948dbd17bef9
 +)
 +
 +var (
-+	ErrParentAsset     = errors.New("该资产不可用或已更改，请刷新后核对")
-+	ErrParentOrder     = errors.New("订单无效或已关闭，请核对原单")
-+	ErrParentAmount    = errors.New("请检查面额、数量和额度上限")
-+	ErrParentShortfall = errors.New("可用额度不足，请刷新余额")
++	ErrParentAsset           = errors.New("该资产不可用或已更改，请刷新后核对")
++	ErrParentKeyUsed         = errors.New("该 Key 已使用、使用记录不完整或包含外部入账，无法自助回收。如需退费请先停用并联系平台核账")
++	ErrParentWalletShortfall = errors.New("共享钱包余额不足，无法全额回收该 Key，余额未退回。请联系平台核账")
++	ErrParentOrder           = errors.New("订单无效或已关闭，请核对原单")
++	ErrParentAmount          = errors.New("请检查面额、数量和额度上限")
++	ErrParentShortfall       = errors.New("可用额度不足，请刷新余额")
 +
 +	ErrParentBlocked  = errors.New("账务正在核对，暂不能操作")
 +	ErrParentDelivery = errors.New("凭据已失效或暂时无法交付，请查询原单")
@@ -7467,7 +8374,7 @@ index 0000000000000000000000000000000000000000..248f9bd2195d0e24f0ab948dbd17bef9
 +	ID        int
 +	AttemptID string `gorm:"size:64;uniqueIndex"`
 +	CodeID    int    `gorm:"uniqueIndex"`
-+	TokenID   int
++	TokenID   int    `gorm:"index"`
 +	Version   int
 +	Quota     int64
 +	CreatedAt int64
@@ -8144,10 +9051,10 @@ index 0000000000000000000000000000000000000000..e6c42f77220a20ec19fe36b1d5b82d95
 +}
 diff --git a/model/parent_orders.go b/model/parent_orders.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..7bf04d64d6779c9fcd5ff08451a3bada30323488
+index 0000000000000000000000000000000000000000..b068b553600cc0fe456695e446d5643ad5df48c4
 --- /dev/null
 +++ b/model/parent_orders.go
-@@ -0,0 +1,436 @@
+@@ -0,0 +1,473 @@
 +package model
 +
 +import (
@@ -8160,6 +9067,20 @@ index 0000000000000000000000000000000000000000..7bf04d64d6779c9fcd5ff08451a3bada
 +
 +	"github.com/QuantumNous/new-api/common"
 +	"gorm.io/gorm"
++)
++
++const (
++	parentIssueKey     = "issue_key"
++	parentIssueCode    = "issue_code"
++	parentAddQuota     = "add"
++	parentVoidCode     = "void"
++	parentReclaimKey   = "reclaim"
++	parentPauseKey     = "pause"
++	parentResumeKey    = "resume"
++	parentResetKey     = "reset"
++	parentEditKey      = "edit"
++	parentArchiveKey   = "archive"
++	parentUnarchiveKey = "unarchive"
 +)
 +
 +type ParentOrderInput struct {
@@ -8193,34 +9114,23 @@ index 0000000000000000000000000000000000000000..7bf04d64d6779c9fcd5ff08451a3bada
 +		t.ModelLimitsEnabled, t.LowPoints, t.ExpiredTime})
 +}
 +
-+func (item *ParentOrderItem) checkKeyConfig(t *Token) error {
-+	version, err := parentKeyConfigVersion(t)
-+	if err != nil {
-+		return err
-+	}
-+	if item.ConfigVersion != version {
-+		return ErrParentAsset
-+	}
-+	return nil
++func parentOrderNeedsConfig(action string) bool {
++	return action == parentEditKey || action == parentResetKey || action == parentReclaimKey
++}
++
++func parentOrderSpendsBalance(action string) bool {
++	return action == parentIssueKey || action == parentIssueCode || action == parentAddQuota
 +}
 +
 +func parentOrderNeedsRate(action string) bool {
-+	switch action {
-+	case "pause", "resume", "reset", "archive", "unarchive":
-+		return false
-+	}
-+	return true
++	return !keyStateAction(action) || action == parentEditKey
 +}
 +
 +func validParentOrderRate(action, rate string) bool {
 +	if rate == "" || rate != ParentRateVersion() {
 +		return false
 +	}
-+	switch action {
-+	case "issue_key", "issue_code", "add":
-+		return rate == parentClientRateVersion
-+	}
-+	return true
++	return !parentOrderSpendsBalance(action) || rate == parentClientRateVersion
 +}
 +
 +func (in ParentOrderLine) prepare(action, rate string, now int64) (ParentOrderItem, error) {
@@ -8247,36 +9157,32 @@ index 0000000000000000000000000000000000000000..7bf04d64d6779c9fcd5ff08451a3bada
 +	if in.AllDirect || in.TargetTokenID != 0 {
 +		return item, ErrParentRequest
 +	}
-+	if (action == "edit" || action == "reset") != (in.ConfigVersion != "") {
++	if parentOrderNeedsConfig(action) != (in.ConfigVersion != "") {
 +		return item, ErrParentRequest
 +	}
 +	item.ConfigVersion = in.ConfigVersion
-+	switch action {
-+	case "issue_key", "issue_code", "add":
++	if parentOrderSpendsBalance(action) {
 +		q, err := quoteParentPoints(in.Points, rate)
 +		if err != nil {
 +			return item, err
 +		}
 +		item.Quota = q
 +		// 老看板响应 data 为 JSON number，单码不得越过安全整数范围。
-+		if action == "issue_code" && q > parentMaxLegacyQuota {
++		if action == parentIssueCode && q > parentMaxLegacyQuota {
 +			return item, ErrParentAmount
 +		}
-+	case "void", "pause", "resume", "reset", "edit", "archive", "unarchive":
-+		if in.Points != "" {
-+			return item, ErrParentRequest
-+		}
-+	default:
++	} else if !allowedParentAction(action) || in.Points != "" {
 +		return item, ErrParentRequest
 +	}
-+	if action != "issue_key" && action != "edit" && (len(in.Models) > 0 || in.LowPoints != "") {
++	configuresKey := action == parentIssueKey || action == parentEditKey
++	if !configuresKey && (len(in.Models) > 0 || in.LowPoints != "") {
 +		return item, ErrParentRequest
 +	}
-+	if action != "issue_key" && action != "edit" && action != "issue_code" && (in.ExpiresAt != 0 || in.Group != "") {
++	if !configuresKey && action != parentIssueCode && (in.ExpiresAt != 0 || in.Group != "") {
 +		return item, ErrParentRequest
 +	}
-+	key := action != "issue_key" && action != "issue_code" && action != "void"
-+	if in.TokenID < 0 || in.CodeID < 0 || key != (in.TokenID > 0) || (in.CodeID > 0) != (action == "void") {
++	key := action != parentIssueKey && action != parentIssueCode && action != parentVoidCode
++	if in.TokenID < 0 || in.CodeID < 0 || key != (in.TokenID > 0) || (in.CodeID > 0) != (action == parentVoidCode) {
 +		return item, ErrParentRequest
 +	}
 +	return item, nil
@@ -8284,24 +9190,20 @@ index 0000000000000000000000000000000000000000..7bf04d64d6779c9fcd5ff08451a3bada
 +
 +func keyStateAction(action string) bool {
 +	switch action {
-+	case "pause", "resume", "reset", "edit", "archive", "unarchive":
++	case parentPauseKey, parentResumeKey, parentResetKey, parentEditKey, parentArchiveKey, parentUnarchiveKey:
 +		return true
 +	}
 +	return false
 +}
 +
 +func allowedParentAction(action string) bool {
-+	switch action {
-+	case "issue_key", "issue_code", "add", "void":
-+		return true
-+	}
-+	return keyStateAction(action)
++	return parentOrderSpendsBalance(action) || keyStateAction(action) || action == parentVoidCode || action == parentReclaimKey
 +}
 +
 +func PrepareParentOrder(p ParentPrincipal, in ParentOrderInput) (*ParentOrder, error) {
 +	count := len(in.Items)
 +	if !allowedParentAction(in.Action) || !parentReference.MatchString(in.RequestID) || count == 0 || count > MaxParentBatch ||
-+		(in.Action == "reset" && count != 1) || (in.Force && (in.Action != "void" || count != 1)) {
++		((in.Action == parentResetKey || in.Action == parentReclaimKey) && count != 1) || (in.Force && (in.Action != parentVoidCode || count != 1)) {
 +		return nil, ErrParentRequest
 +	}
 +	intent, err := parentDigest(in)
@@ -8330,7 +9232,7 @@ index 0000000000000000000000000000000000000000..7bf04d64d6779c9fcd5ff08451a3bada
 +		} else if !validParentOrderRate(in.Action, in.RateVersion) {
 +			return ErrParentRate
 +		}
-+		if count > a.MaxBatch || (a.TokensDisabled && in.Action != "pause") {
++		if count > a.MaxBatch || (a.TokensDisabled && in.Action != parentPauseKey) {
 +			return ErrParentAsset
 +		}
 +		balance, err := parentBalanceTx(tx, a.ID)
@@ -8400,6 +9302,14 @@ index 0000000000000000000000000000000000000000..7bf04d64d6779c9fcd5ff08451a3bada
 +}
 +
 +func (o *ParentOrder) quote(tx *gorm.DB, b *ParentBalance, a *ParentAccount) error {
++	var walletQuota int
++	if o.Action == parentReclaimKey {
++		wallet, err := managedWalletTx(tx, a)
++		if err != nil {
++			return err
++		}
++		walletQuota = wallet.Quota
++	}
 +	keys, err := o.keys(tx)
 +	if err != nil {
 +		return err
@@ -8411,13 +9321,11 @@ index 0000000000000000000000000000000000000000..7bf04d64d6779c9fcd5ff08451a3bada
 +			item.CredentialVersion = key.CredentialVersion
 +			item.RemainQuota = int64(key.RemainQuota)
 +			item.Mask = key.ManagedMask
-+			if o.Action == "edit" || o.Action == "reset" {
-+				if err := item.checkKeyConfig(key); err != nil {
-+					return err
-+				}
-+			}
-+			if err := validateParentKeyAction(key, o.Action); err != nil {
++			if err := item.validateKeyAction(tx, key, o.Action, walletQuota); err != nil {
 +				return err
++			}
++			if o.Action == parentReclaimKey {
++				item.Quota = int64(key.RemainQuota)
 +			}
 +		}
 +		if item.CodeID > 0 {
@@ -8441,10 +9349,10 @@ index 0000000000000000000000000000000000000000..7bf04d64d6779c9fcd5ff08451a3bada
 +			return err
 +		}
 +	}
-+	if o.Action == "void" && o.TotalQuota == 0 {
++	if o.Action == parentVoidCode && o.TotalQuota == 0 {
 +		return ErrParentAsset
 +	}
-+	if a.MaxOrderQuota > 0 && o.TotalQuota > a.MaxOrderQuota {
++	if o.exceedsOrderLimit(a) {
 +		return ErrParentAmount
 +	}
 +	o.AvailableAfter = b.AvailableQuota
@@ -8452,38 +9360,74 @@ index 0000000000000000000000000000000000000000..7bf04d64d6779c9fcd5ff08451a3bada
 +}
 +
 +func (o *ParentOrder) availableDelta() int64 {
-+	switch o.Action {
-+	case "issue_key", "issue_code", "add":
++	if parentOrderSpendsBalance(o.Action) {
 +		return -o.TotalQuota
-+	case "void":
++	}
++	if o.Action == parentVoidCode || o.Action == parentReclaimKey {
 +		return o.TotalQuota
 +	}
 +	return 0
 +}
 +
-+func validateParentKeyAction(t *Token, action string) error {
++func (o *ParentOrder) exceedsOrderLimit(a *ParentAccount) bool {
++	// 未使用 Key 一次退回全部直拨额，可能包含多笔合规的追加。
++	return o.Action != parentReclaimKey && a.MaxOrderQuota > 0 && o.TotalQuota > a.MaxOrderQuota
++}
++
++func (item *ParentOrderItem) validateKeyAction(tx *gorm.DB, t *Token, action string, walletQuota int) error {
++	if parentOrderNeedsConfig(action) {
++		version, err := parentKeyConfigVersion(t)
++		if err != nil {
++			return err
++		}
++		if item.ConfigVersion != version {
++			return ErrParentAsset
++		}
++	}
 +	switch action {
-+	case "add":
++	case parentAddQuota:
 +		if !canReceiveQuota(t) {
 +			return ErrParentAsset
 +		}
-+	case "archive", "unarchive":
-+		if t.Archived == (action == "archive") {
++	case parentReclaimKey:
++		eligible, err := reclaimableParentKeys(tx, map[int]*Token{t.Id: t}, true)
++		if err != nil {
++			return err
++		}
++		if !eligible[t.Id] {
++			return ErrParentKeyUsed
++		}
++		logDB := LOG_DB
++		if LOG_DB == DB {
++			logDB = tx
++		}
++		var count int64
++		if err := logDB.Model(&Log{}).Where("token_id = ? AND user_id = ? AND type = ?", t.Id, t.UserId, LogTypeConsume).Count(&count).Error; err != nil {
++			return err
++		}
++		if count > 0 {
++			return ErrParentKeyUsed
++		}
++		if walletQuota < t.RemainQuota {
++			return ErrParentWalletShortfall
++		}
++	case parentArchiveKey, parentUnarchiveKey:
++		if t.Archived == (action == parentArchiveKey) {
 +			return ErrParentAsset
 +		}
-+	case "reset":
++	case parentResetKey:
 +		if t.ManagedStatus != "active" && t.ManagedStatus != "paused" && t.ManagedStatus != "lost" {
 +			return ErrParentAsset
 +		}
-+	case "pause":
++	case parentPauseKey:
 +		if t.ManagedStatus != "active" {
 +			return ErrParentAsset
 +		}
-+	case "edit":
++	case parentEditKey:
 +		if t.ManagedStatus == "lost" {
 +			return ErrParentAsset
 +		}
-+	case "resume":
++	case parentResumeKey:
 +		if t.ManagedStatus != "paused" {
 +			return ErrParentAsset
 +		}
@@ -8503,7 +9447,7 @@ index 0000000000000000000000000000000000000000..7bf04d64d6779c9fcd5ff08451a3bada
 +	for i := range o.Items {
 +		o.Items[i].Models = splitParentModels(o.Items[i].ModelLimits)
 +	}
-+	if o.Status == "posted" && (o.Action == "issue_key" || o.Action == "issue_code") {
++	if o.Status == "posted" && (o.Action == parentIssueKey || o.Action == parentIssueCode) {
 +		return o.refreshDelivery(tx)
 +	}
 +	return nil
@@ -8559,10 +9503,10 @@ index 0000000000000000000000000000000000000000..7bf04d64d6779c9fcd5ff08451a3bada
 +	if parentOrderNeedsRate(o.Action) && !validParentOrderRate(o.Action, o.RateVersion) {
 +		return ErrParentRate
 +	}
-+	if o.Count > a.MaxBatch || a.MaxOrderQuota > 0 && o.TotalQuota > a.MaxOrderQuota {
++	if o.Count > a.MaxBatch || o.exceedsOrderLimit(a) {
 +		return ErrParentAmount
 +	}
-+	if a.TokensDisabled && o.Action != "pause" {
++	if a.TokensDisabled && o.Action != parentPauseKey {
 +		return ErrParentAsset
 +	}
 +	if o.AvailableBefore != b.AvailableQuota {
@@ -8583,6 +9527,128 @@ index 0000000000000000000000000000000000000000..7bf04d64d6779c9fcd5ff08451a3bada
 +		}
 +	}
 +	return adjustParentQuota(&b.AvailableQuota, o.availableDelta())
++}
+diff --git a/model/parent_reclaim.go b/model/parent_reclaim.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b118ed65913e9de14e6cc81ab07216598e947e87
+--- /dev/null
++++ b/model/parent_reclaim.go
+@@ -0,0 +1,116 @@
++package model
++
++import (
++	"errors"
++	"fmt"
++	"strconv"
++
++	"github.com/QuantumNous/new-api/common"
++	"gorm.io/gorm"
++	"gorm.io/gorm/clause"
++)
++
++func parentFirstUseRef(id int) string {
++	return "first_use/" + strconv.Itoa(id)
++}
++
++func parentTrackUseRef(orderID string) string {
++	return "track_use/" + orderID
++}
++
++// 直连可能免预扣、延迟刷库或不写消费日志。首个请求和回收必须先争用同一把 Key 锁。
++func RecordParentKeyUse(userID, tokenID int, key string) (err error) {
++	stage := "read receipt"
++	defer func() {
++		if err != nil && !errors.Is(err, ErrParentAsset) {
++			common.SysError(fmt.Sprintf("parent first use token %d %s: %s", tokenID, stage, parentFailureKind(err)))
++		}
++	}()
++	ref := parentFirstUseRef(tokenID)
++	var count int64
++	db := parentDB()
++	if err := db.Model(&ParentReceipt{}).Where("reference = ?", ref).Count(&count).Error; err != nil || count > 0 {
++		return err
++	}
++	stage = "begin transaction"
++	return db.Transaction(func(tx *gorm.DB) error {
++		stage = "lock token"
++		var token Token
++		if err := lockForUpdate(tx).Where("id = ? AND user_id = ? AND parent_id > 0", tokenID, userID).Take(&token).Error; err != nil {
++			return err
++		}
++		if token.Key != key || !canReceiveQuota(&token) {
++			return ErrParentAsset
++		}
++		stage = "write receipt"
++		digest, err := parentDigest(tokenID)
++		if err != nil {
++			return err
++		}
++		// Token 行锁已串行化同一把 Key。避免在 MySQL 对尚不存在的回执先加间隙锁。
++		receipt := ParentReceipt{ParentID: token.ParentID, Reference: ref, ActorID: userID, Action: "first_use", Digest: digest}
++		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&receipt).Error; err != nil {
++			return err
++		}
++		stage = "commit transaction"
++		return nil
++	})
++}
++
++// 列表按页批查。准备和提交在锁住目标后重新判定，不依赖浏览器返回的资格。
++func reclaimableParentKeys(tx *gorm.DB, keys map[int]*Token, lockReceipts bool) (map[int]bool, error) {
++	eligible := make(map[int]bool)
++	var ids []int
++	var references []string
++	for _, key := range keys {
++		if !validManagedBalance(key) || (key.ManagedStatus != "active" && key.ManagedStatus != "paused") || key.RemainQuota <= 0 || key.UsedQuota != 0 {
++			continue
++		}
++		ids = append(ids, key.Id)
++		references = append(references, parentFirstUseRef(key.Id), parentTrackUseRef(key.ManagedOrder))
++	}
++	if len(ids) == 0 {
++		return eligible, nil
++	}
++	var direct []int
++	err := tx.Model(&Token{}).Where("tokens.id IN ?", ids).
++		Where("tokens.remain_quota = (SELECT SUM(-available_delta) FROM parent_entries WHERE parent_id = tokens.parent_id AND token_id = tokens.id AND action IN ?)", []string{parentIssueKey, parentAddQuota}).
++		Where("NOT EXISTS (SELECT 1 FROM tasks WHERE token_id = tokens.id AND user_id = tokens.user_id)").
++		Where("NOT EXISTS (SELECT 1 FROM parent_grants WHERE token_id = tokens.id AND parent_id = tokens.parent_id)").
++		Where("NOT EXISTS (SELECT 1 FROM redemptions WHERE target_token_id = tokens.id)").
++		Where("NOT EXISTS (SELECT 1 FROM parent_redemption_attempts WHERE token_id = tokens.id)").
++		Pluck("tokens.id", &direct).Error
++	if err != nil || len(direct) == 0 {
++		return eligible, err
++	}
++	// 准备和提交时需读到等待 Token 锁期间提交的首用回执，列表只做普通读取。
++	if lockReceipts {
++		tx = lockForUpdate(tx)
++	}
++	var receipts []ParentReceipt
++	if err := tx.Select("reference", "parent_id", "action").Where("reference IN ?", references).Find(&receipts).Error; err != nil {
++		return nil, err
++	}
++	byRef := make(map[string]ParentReceipt, len(receipts))
++	for _, receipt := range receipts {
++		byRef[receipt.Reference] = receipt
++	}
++	for _, id := range direct {
++		key := keys[id]
++		issue := byRef[parentTrackUseRef(key.ManagedOrder)]
++		_, used := byRef[parentFirstUseRef(id)]
++		if issue.ParentID == key.ParentID && issue.Action == "track_use" && !used {
++			eligible[id] = true
++		}
++	}
++	if common.BatchUpdateEnabled {
++		batchUpdateLocks[BatchUpdateTypeTokenQuota].Lock()
++		for id := range eligible {
++			if _, pending := batchUpdateStores[BatchUpdateTypeTokenQuota][id]; pending {
++				delete(eligible, id)
++			}
++		}
++		batchUpdateLocks[BatchUpdateTypeTokenQuota].Unlock()
++	}
++	return eligible, nil
 +}
 diff --git a/model/parent_recovery.go b/model/parent_recovery.go
 new file mode 100644
@@ -8998,13 +10064,14 @@ index 0000000000000000000000000000000000000000..8e4ec0b53094be645a2c6191409200a1
 +}
 diff --git a/model/parent_report_filters_test.go b/model/parent_report_filters_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..4bcc1b5ce2c0cd579b9e10d0062f90d0d7faed6b
+index 0000000000000000000000000000000000000000..a4a0f8dacb9f0642f3784edf63c759062db40b88
 --- /dev/null
 +++ b/model/parent_report_filters_test.go
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,379 @@
 +package model
 +
 +import (
++	"database/sql"
 +	"math"
 +	"strconv"
 +	"strings"
@@ -9261,6 +10328,67 @@ index 0000000000000000000000000000000000000000..4bcc1b5ce2c0cd579b9e10d0062f90d0
 +	list, err = filter.List("keys")
 +	require.NoError(t, err)
 +	assert.EqualValues(t, 120, list.Items.([]ParentKeyView)[0].LastUsedAt)
++}
++
++func TestParentReclaimListByActor(t *testing.T) {
++	p := setupParentLedger(t)
++	depositLedger(t, p, "60")
++	key := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"}).Items[0]
++	// 只读事务会拒绝列表查询中的 FOR UPDATE。
++	readOnly := DB.Begin(&sql.TxOptions{ReadOnly: true})
++	require.NoError(t, readOnly.Error)
++	t.Cleanup(func() { require.NoError(t, readOnly.Rollback().Error) })
++	DB, LOG_DB = readOnly, readOnly
++	filter := ParentListFilter{ParentID: p.ParentID, Page: 1, Limit: 1, TokenID: key.TokenID}
++	for _, root := range []bool{false, true} {
++		filter.Root = root
++		list, err := filter.List("keys")
++		require.NoError(t, err)
++		require.Len(t, list.Items, 1)
++		data, err := common.Marshal(list.Items)
++		require.NoError(t, err)
++		if root {
++			assert.NotContains(t, string(data), `"can_reclaim"`)
++			assert.NotContains(t, string(data), `"reclaim_wallet_shortfall"`)
++		} else {
++			assert.Contains(t, string(data), `"can_reclaim":true`)
++			assert.Contains(t, string(data), `"reclaim_wallet_shortfall":false`)
++		}
++	}
++}
++
++func TestParentReclaimListWithEarlierConsumeLog(t *testing.T) {
++	p := setupParentLedger(t)
++	setupSeparateParentLogs(t)
++	depositLedger(t, p, "60")
++	item := ledgerOrder(t, p, "issue_key", ParentOrderLine{Points: "60"}).Items[0]
++	key := ledgerKey(t, item.TokenID)
++	filter := ParentListFilter{ParentID: p.ParentID, Page: 1, Limit: 1, TokenID: key.Id}
++	require.NoError(t, LOG_DB.Create(&[]Log{
++		{TokenId: key.Id, UserId: key.UserId + 1, Type: LogTypeConsume, CreatedAt: key.CreatedTime},
++		{TokenId: key.Id, UserId: key.UserId, Type: LogTypeRefund, CreatedAt: key.CreatedTime},
++	}).Error)
++	list, err := filter.List("keys")
++	require.NoError(t, err)
++	require.True(t, list.Items.([]ParentKeyView)[0].CanReclaim)
++	in := ParentOrderInput{RequestID: common.GetUUID(), Action: "reclaim", RateVersion: ParentRateVersion(),
++		Items: []ParentOrderLine{{TokenID: key.Id, ConfigVersion: item.ConfigVersion}}}
++	quote, err := PrepareParentOrder(p, in)
++	require.NoError(t, err)
++
++	require.NoError(t, LOG_DB.Create(&Log{TokenId: key.Id, UserId: key.UserId, Type: LogTypeConsume, CreatedAt: key.CreatedTime - 1}).Error)
++	list, err = filter.List("keys")
++	require.NoError(t, err)
++	view := list.Items.([]ParentKeyView)[0]
++	assert.Zero(t, view.LastUsedAt)
++	assert.False(t, view.CanReclaim)
++	assert.False(t, view.ReclaimWalletShortfall)
++	in.RequestID = common.GetUUID()
++	_, err = PrepareParentOrder(p, in)
++	require.ErrorIs(t, err, ErrParentKeyUsed)
++	_, err = CommitParentOrder(p, quote.OrderID, "")
++	require.ErrorIs(t, err, ErrParentKeyUsed)
++	assertLedgerBalances(t, p, 0, 500000, 0)
 +}
 +
 +func TestParentReportLastUseTracksRequestsNotIssuanceOrRefund(t *testing.T) {
@@ -9965,10 +11093,10 @@ index 0000000000000000000000000000000000000000..5ffe1e12bf82074603b97ee7f51c9822
 +}
 diff --git a/model/parent_reports.go b/model/parent_reports.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..db872b8f17091ad68a6a2b264f7f7d9485a18810
+index 0000000000000000000000000000000000000000..7e1f51579417e10b97ba764921599bf7dfee859b
 --- /dev/null
 +++ b/model/parent_reports.go
-@@ -0,0 +1,389 @@
+@@ -0,0 +1,422 @@
 +package model
 +
 +import (
@@ -10089,6 +11217,12 @@ index 0000000000000000000000000000000000000000..db872b8f17091ad68a6a2b264f7f7d94
 +	Archived      bool     `json:"archived"`
 +	InFlight      bool     `json:"in_flight"`
 +	ConfigVersion string   `json:"config_version,omitempty"`
++	*ParentReclaimStatus
++}
++
++type ParentReclaimStatus struct {
++	CanReclaim             bool `json:"can_reclaim"`
++	ReclaimWalletShortfall bool `json:"reclaim_wallet_shortfall"`
 +}
 +
 +type ParentCodeView struct {
@@ -10104,6 +11238,7 @@ index 0000000000000000000000000000000000000000..db872b8f17091ad68a6a2b264f7f7d94
 +	ExpiresAt     int64  `json:"expires_at"`
 +	ExtractedAt   int64  `json:"extracted_at"`
 +	RedeemedAt    int64  `json:"redeemed_at"`
++	Refunded      bool   `json:"refunded"`
 +	TargetTokenID int    `json:"target_token_id,omitempty"`
 +	IssuerID      int    `json:"issuer_id,omitempty"`
 +}
@@ -10260,19 +11395,24 @@ index 0000000000000000000000000000000000000000..db872b8f17091ad68a6a2b264f7f7d94
 +		LastUsedAt    int64
 +		Held          *int64
 +		Queued        bool
++		WalletCovers  bool
 +	}
 +	// 最近消费取请求时间，排除充值、退款和补扣刷新 Token 时间的影响。
-+	db = db.Select(`tokens.*, ? AS display_status,
++	columns := `tokens.*, ? AS display_status,
 +		(SELECT COALESCE(MAX(created_at), 0) FROM tasks WHERE token_id = tokens.id AND user_id = tokens.user_id) AS last_used_at,
 +		(?) AS held, EXISTS (SELECT 1 FROM parent_grants WHERE token_id = tokens.id AND parent_id = tokens.parent_id
-+		AND (status IN ? OR (status = ? AND COALESCE(result, '') = '')) AND expires_at > ?) AS queued`,
-+		status, pendingTokenTasks(parentDB()).Select("SUM(tasks.quota)"), []string{grantRegistered, grantAccepted}, grantDispatched, now)
++		AND (status IN ? OR (status = ? AND COALESCE(result, '') = '')) AND expires_at > ?) AS queued`
++	if !f.Root {
++		columns += `, EXISTS (SELECT 1 FROM users WHERE id = tokens.user_id AND parent_id = tokens.parent_id AND quota >= tokens.remain_quota) AS wallet_covers`
++	}
++	db = db.Select(columns, status, pendingTokenTasks(parentDB()).Select("SUM(tasks.quota)"), []string{grantRegistered, grantAccepted}, grantDispatched, now)
 +	result, err := f.list(db, &keys)
 +	if err != nil {
 +		return nil, err
 +	}
 +	out := make([]ParentKeyView, 0, len(keys))
 +	var tokenIDs []int
++	candidates := make(map[int]*Token)
 +	tokenIndex := make(map[int]int)
 +	for i, k := range keys {
 +		view := ParentKeyView{ID: k.Id, ParentID: k.ParentID, OrderID: k.ManagedOrder, Mask: k.ManagedMask, Note: k.Name, Group: k.ManagedGroup, Models: splitParentModels(k.ModelLimits), LowPoints: k.LowPoints, CreatedAt: k.CreatedTime, ExpiresAt: max(k.ExpiredTime, 0), RemainQuota: int64(k.RemainQuota), UsedQuota: int64(k.UsedQuota), Archived: k.Archived}
@@ -10281,6 +11421,10 @@ index 0000000000000000000000000000000000000000..db872b8f17091ad68a6a2b264f7f7d94
 +		if k.ParentID == 0 {
 +			view.Mask = MaskTokenKey(k.Key)
 +		} else {
++			if !f.Root {
++				view.ParentReclaimStatus = &ParentReclaimStatus{}
++				candidates[k.Id] = &keys[i].Token
++			}
 +			view.LastUsedAt = k.LastUsedAt
 +			view.ConfigVersion, err = parentKeyConfigVersion(&k.Token)
 +			if err != nil {
@@ -10308,9 +11452,25 @@ index 0000000000000000000000000000000000000000..db872b8f17091ad68a6a2b264f7f7d94
 +		}
 +		for _, row := range usage {
 +			i, ok := tokenIndex[row.TokenID]
-+			if ok && keys[i].UserId == row.UserID && row.LastUsedAt >= keys[i].CreatedTime {
++			if !ok || keys[i].UserId != row.UserID {
++				continue
++			}
++			// 同一用户和 Key 的任何消费都阻止回收，创建时间只限制展示。
++			delete(candidates, row.TokenID)
++			if row.LastUsedAt >= keys[i].CreatedTime {
 +				out[i].LastUsedAt = max(out[i].LastUsedAt, row.LastUsedAt)
 +			}
++		}
++	}
++	if len(candidates) > 0 {
++		eligible, err := reclaimableParentKeys(parentDB(), candidates, false)
++		if err != nil {
++			return nil, err
++		}
++		for id := range eligible {
++			i := tokenIndex[id]
++			out[i].CanReclaim = keys[i].WalletCovers
++			out[i].ReclaimWalletShortfall = !keys[i].WalletCovers
 +		}
 +	}
 +	result.Items = out
@@ -10343,6 +11503,7 @@ index 0000000000000000000000000000000000000000..db872b8f17091ad68a6a2b264f7f7d94
 +			view.TargetTokenID = r.TargetTokenID
 +			view.IssuerID = r.UserId
 +		}
++		view.Refunded = r.Status == common.RedemptionCodeStatusDisabled && (r.ReleaseReason == "expired" || r.ReleaseReason == "void")
 +		switch {
 +		case r.Status == common.RedemptionCodeStatusUsed:
 +			view.Status = "redeemed"
@@ -11387,10 +12548,10 @@ index 0000000000000000000000000000000000000000..17c405b800b5dda2bbf21de21201fcb7
 +}
 diff --git a/model/parent_wallet.go b/model/parent_wallet.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..c990cf6b0b3f8da47da281d071f2ebe763a160fd
+index 0000000000000000000000000000000000000000..fb749ff3b22f65c9a717085ab551b95723d8ebee
 --- /dev/null
 +++ b/model/parent_wallet.go
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,134 @@
 +package model
 +
 +import (
@@ -11416,6 +12577,21 @@ index 0000000000000000000000000000000000000000..c990cf6b0b3f8da47da281d071f2ebe7
 +		return err
 +	}
 +	u.Quota += int(quota)
++	return nil
++}
++
++func debitWalletTx(tx *gorm.DB, u *User, quota int64) error {
++	if quota <= 0 || quota > math.MaxInt {
++		return ErrParentAmount
++	}
++	result := tx.Model(&User{}).Where("id = ? AND parent_id = ? AND quota >= ?", u.Id, u.ParentID, quota).
++		Update("quota", gorm.Expr("quota - ?", quota))
++	if result.Error != nil {
++		return result.Error
++	}
++	if result.RowsAffected != 1 {
++		return ErrParentAsset
++	}
 +	return nil
 +}
 +
@@ -11978,8 +13154,52 @@ index b77010e74734ea3581682c5c7e1b9a1a3a428d5d..9bc6ece61e5557cd7312e5ef3d43f56e
  	if err != nil {
  		return nil, err
  	}
+diff --git a/model/task_quota.go b/model/task_quota.go
+index 31aa4f5fd68082cd6d4efb6130b0fcb2400b99df..50507e1acc94baf3b8e0065edcd9180023bdaa9e 100644
+--- a/model/task_quota.go
++++ b/model/task_quota.go
+@@ -20,12 +20,28 @@ type TaskQuotaAccount struct {
+ 	TokenID        int
+ 	TokenKey       string
+ 	IsPlayground   bool
++	ManagedToken   bool
+ }
+ 
+ func (a TaskQuotaAccount) Adjust(delta int) error {
+ 	if delta == 0 {
+ 		return nil
+ 	}
++	var snapshot nativeCreditSnapshot
++	var managed *Token
++	if a.ManagedToken && a.SubscriptionID == 0 && common.RedisEnabled {
++		// 批写中的 Key 可能已在缓存扣款，主库余额仍然足够。
++		token, err := GetTokenForBilling(a.TokenID, a.TokenKey, true)
++		if err != nil {
++			return err
++		}
++		if delta > 0 && token.RemainQuota < delta {
++			return ErrTaskTokenQuota
++		}
++		managed = token
++		snapshot = captureNativeCredit(a.UserID, a.TokenKey)
++		defer snapshot.release()
++	}
+ 	err := DB.Transaction(func(tx *gorm.DB) error {
+ 		if a.SubscriptionID > 0 {
+ 			if err := postConsumeUserSubscriptionDeltaTx(tx, a.SubscriptionID, int64(delta)); err != nil {
+@@ -47,6 +63,10 @@ func (a TaskQuotaAccount) Adjust(delta int) error {
+ 		return a.adjustTokenTx(tx, delta)
+ 	})
+ 	if err == nil && common.RedisEnabled {
++		if managed != nil {
++			snapshot.sync(a.UserID, -int64(delta), managed)
++			return nil
++		}
+ 		if a.SubscriptionID == 0 {
+ 			if cacheErr := cacheDecrUserQuota(a.UserID, int64(delta)); cacheErr != nil {
+ 				common.SysError("failed to update task wallet quota cache: " + cacheErr.Error())
 diff --git a/model/token.go b/model/token.go
-index cb34b3ced0dfd40a44a6ddf9732ab0645c782715..9866a6774e89c10ccf707bb1d5acd857ba1a8387 100644
+index cb34b3ced0dfd40a44a6ddf9732ab0645c782715..6cac83cbfd88f23ba6fcbf6e09f4c1a3fac370e3 100644
 --- a/model/token.go
 +++ b/model/token.go
 @@ -20,15 +20,23 @@ type Token struct {
@@ -12070,7 +13290,7 @@ index cb34b3ced0dfd40a44a6ddf9732ab0645c782715..9866a6774e89c10ccf707bb1d5acd857
 +	if !common.RedisEnabled {
 +		return GetTokenByKeyUncached(key)
 +	}
-+	cacheKey := "token:" + common.GenerateHMAC(key)
++	cacheKey := getTokenCacheKey(key)
 +	revision := common.RedisCreditRevision(cacheKey)
 +	token, err = GetTokenByKeyUncached(key)
 +	if err == nil && token.ParentID > 0 && !fromDB {
@@ -12218,19 +13438,24 @@ index cb34b3ced0dfd40a44a6ddf9732ab0645c782715..9866a6774e89c10ccf707bb1d5acd857
  	return tokens, err
  }
 diff --git a/model/token_cache.go b/model/token_cache.go
-index 947f587d670c0cdfb0b52639f6ac33fa46328b46..ed268f916fc67fbfe681eed2a47bff2f69b90900 100644
+index 947f587d670c0cdfb0b52639f6ac33fa46328b46..e5d9d223a83d3f499592cec5af8f9ca5c969e8a2 100644
 --- a/model/token_cache.go
 +++ b/model/token_cache.go
-@@ -9,13 +9,15 @@ import (
+@@ -8,32 +8,28 @@ import (
+ 	"github.com/QuantumNous/new-api/constant"
  )
  
++func getTokenCacheKey(key string) string {
++	return "token:" + common.GenerateHMAC(key)
++}
++
  func cacheSetToken(token Token) error {
 -	key := common.GenerateHMAC(token.Key)
 -	token.Clean()
 -	err := common.RedisHSetObj(fmt.Sprintf("token:%s", key), &token, time.Duration(common.RedisKeyCacheSeconds())*time.Second)
 -	if err != nil {
 -		return err
-+	return cacheSetTokenAtRevision(token, "token:"+common.GenerateHMAC(token.Key), "*")
++	return cacheSetTokenAtRevision(token, getTokenCacheKey(token.Key), "*")
 +}
 +
 +func cacheSetTokenAtRevision(token Token, key, revision string) error {
@@ -12243,7 +13468,51 @@ index 947f587d670c0cdfb0b52639f6ac33fa46328b46..ed268f916fc67fbfe681eed2a47bff2f
  }
  
  func cacheDeleteToken(key string) error {
-@@ -63,3 +65,51 @@ func cacheGetTokenByKey(key string) (*Token, error) {
+-	key = common.GenerateHMAC(key)
+-	err := common.RedisDelKey(fmt.Sprintf("token:%s", key))
+-	if err != nil {
+-		return err
+-	}
+-	return nil
++	return common.RedisDelKey(getTokenCacheKey(key))
+ }
+ 
+ func cacheIncrTokenQuota(key string, increment int64) error {
+-	key = common.GenerateHMAC(key)
+-	err := common.RedisHIncrBy(fmt.Sprintf("token:%s", key), constant.TokenFiledRemainQuota, increment)
+-	if err != nil {
+-		return err
+-	}
+-	return nil
++	return common.RedisHIncrBy(getTokenCacheKey(key), constant.TokenFiledRemainQuota, increment)
+ }
+ 
+ func cacheDecrTokenQuota(key string, decrement int64) error {
+@@ -41,25 +37,67 @@ func cacheDecrTokenQuota(key string, decrement int64) error {
+ }
+ 
+ func cacheSetTokenField(key string, field string, value string) error {
+-	key = common.GenerateHMAC(key)
+-	err := common.RedisHSetField(fmt.Sprintf("token:%s", key), field, value)
+-	if err != nil {
+-		return err
+-	}
+-	return nil
++	return common.RedisHSetField(getTokenCacheKey(key), field, value)
+ }
+ 
+ // CacheGetTokenByKey 从缓存中获取 token，如果缓存中不存在，则从数据库中获取
+ func cacheGetTokenByKey(key string) (*Token, error) {
+-	hmacKey := common.GenerateHMAC(key)
+ 	if !common.RedisEnabled {
+ 		return nil, fmt.Errorf("redis is not enabled")
+ 	}
+ 	var token Token
+-	err := common.RedisHGetObj(fmt.Sprintf("token:%s", hmacKey), &token)
++	err := common.RedisHGetObj(getTokenCacheKey(key), &token)
+ 	if err != nil {
+ 		return nil, err
+ 	}
  	token.Key = key
  	return &token, nil
  }
@@ -12274,7 +13543,7 @@ index 947f587d670c0cdfb0b52639f6ac33fa46328b46..ed268f916fc67fbfe681eed2a47bff2f
 +	if !common.RedisEnabled {
 +		return token, nil
 +	}
-+	key := "token:" + common.GenerateHMAC(TokenQuotaKey(token.Id, "", true))
++	key := getTokenCacheKey(TokenQuotaKey(token.Id, "", true))
 +	var balance struct {
 +		Id, ParentID, RemainQuota int
 +		ManagedOrder              string
@@ -12296,7 +13565,7 @@ index 947f587d670c0cdfb0b52639f6ac33fa46328b46..ed268f916fc67fbfe681eed2a47bff2f
 +	return token, nil
 +}
 diff --git a/model/user.go b/model/user.go
-index 08ffabccd65cca1d2d1ec97860c26292bb0b7f45..a4206f7c7bd1be571d30def3d6afab74cc8c30d2 100644
+index 08ffabccd65cca1d2d1ec97860c26292bb0b7f45..029fde350312309a0509ef736cde5e6edfef1b5c 100644
 --- a/model/user.go
 +++ b/model/user.go
 @@ -22,6 +22,7 @@ const UserNameMaxLength = 20
@@ -12473,13 +13742,12 @@ index 08ffabccd65cca1d2d1ec97860c26292bb0b7f45..a4206f7c7bd1be571d30def3d6afab74
  	return quota, nil
  }
  
-@@ -1054,16 +1079,21 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
+@@ -1054,16 +1079,20 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
  	if quota < 0 {
  		return errors.New("quota 不能为负数！")
  	}
 +	if !db && common.BatchUpdateEnabled {
-+		queueNativeQuota(BatchUpdateTypeUserQuota, id, "", quota)
-+		return nil
++		return batchWalletQuota(id, quota)
 +	}
 +	if db {
 +		if err := CheckNativeUser(DB, id); err != nil {
@@ -12499,13 +13767,12 @@ index 08ffabccd65cca1d2d1ec97860c26292bb0b7f45..a4206f7c7bd1be571d30def3d6afab74
  	return increaseUserQuota(id, quota)
  }
  
-@@ -1079,16 +1109,21 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
+@@ -1079,16 +1108,20 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
  	if quota < 0 {
  		return errors.New("quota 不能为负数！")
  	}
 +	if !db && common.BatchUpdateEnabled {
-+		queueNativeQuota(BatchUpdateTypeUserQuota, id, "", -quota)
-+		return nil
++		return batchWalletQuota(id, -quota)
 +	}
 +	if db {
 +		if err := CheckNativeUser(DB, id); err != nil {
@@ -12619,7 +13886,7 @@ index 34cd56ff66c6cef3f0e9b8e2a6427f6b8b4da758..4027eee1a49e385b8553a487bd966e17
  // 由 service.BillingSession 实现，存储在 RelayInfo 上以避免循环引用。
  type BillingSettler interface {
 diff --git a/relay/common/relay_info.go b/relay/common/relay_info.go
-index ed05b364e5b30da3c80b4412de6a77189964a8d3..92bce86dbbefdfd06723df2296aecba3e8073518 100644
+index c82592604064e4e80faa9d81bc5bf09a5da676bc..3ed20b861719d773945aa345faf5c210a09e5638 100644
 --- a/relay/common/relay_info.go
 +++ b/relay/common/relay_info.go
 @@ -89,6 +89,8 @@ type TokenCountMeta struct {
@@ -12891,7 +14158,7 @@ index 0000000000000000000000000000000000000000..83b4e64f4508337ea16479e57821c219
 +	}
 +}
 diff --git a/relay/relay_task.go b/relay/relay_task.go
-index 90a87937c1a48963812db5572bc1ddd9472b3a36..09925f8a92fe5fde5f9190e2e023ac9bf84b91e9 100644
+index 88a8abd4bc24515875d39187458b9dea0519caf5..453199d47bb277f78553cb91f76f05eab99a3125 100644
 --- a/relay/relay_task.go
 +++ b/relay/relay_task.go
 @@ -70,7 +70,7 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
@@ -12903,7 +14170,17 @@ index 90a87937c1a48963812db5572bc1ddd9472b3a36..09925f8a92fe5fde5f9190e2e023ac9b
  	if err != nil {
  		return service.TaskErrorWrapper(err, "get_origin_task_failed", http.StatusInternalServerError)
  	}
-@@ -462,7 +462,7 @@ func sunoFetchRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *dto.Ta
+@@ -242,6 +242,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
+ 	}
+ 
+ 	// 7. 重试切组可能提高报价，必须在发送上游前补足差额。
++	if apiErr := service.RecordManagedRelay(info); apiErr != nil {
++		return nil, service.TaskErrorFromAPIError(apiErr)
++	}
+ 	if !info.PriceData.FreeModel {
+ 		info.ForcePreConsume = true
+ 		if apiErr := service.PreConsumeBilling(c, info.PriceData.Quota, info); apiErr != nil {
+@@ -472,7 +475,7 @@ func sunoFetchRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *dto.Ta
  	}
  	var tasks []any
  	if len(condition.IDs) > 0 {
@@ -12912,7 +14189,7 @@ index 90a87937c1a48963812db5572bc1ddd9472b3a36..09925f8a92fe5fde5f9190e2e023ac9b
  		if err != nil {
  			taskResp = service.TaskErrorWrapper(err, "get_tasks_failed", http.StatusInternalServerError)
  			return
-@@ -484,7 +484,7 @@ func sunoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *dt
+@@ -494,7 +497,7 @@ func sunoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *dt
  	taskId := c.Param("id")
  	userId := c.GetInt("id")
  
@@ -12921,7 +14198,7 @@ index 90a87937c1a48963812db5572bc1ddd9472b3a36..09925f8a92fe5fde5f9190e2e023ac9b
  	if err != nil {
  		taskResp = service.TaskErrorWrapper(err, "get_task_failed", http.StatusInternalServerError)
  		return
-@@ -508,7 +508,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
+@@ -518,7 +521,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
  	}
  	userId := c.GetInt("id")
  
@@ -12931,7 +14208,7 @@ index 90a87937c1a48963812db5572bc1ddd9472b3a36..09925f8a92fe5fde5f9190e2e023ac9b
  		taskResp = service.TaskErrorWrapper(err, "get_task_failed", http.StatusInternalServerError)
  		return
 diff --git a/router/api-router.go b/router/api-router.go
-index 42f2fbf427d1194decfdd2c302a3fccbe396b873..72c9c304c9d7b5ea762c42265a5abd515c5f1c59 100644
+index f41c89608517a5c09498c6fb5a9b34d91911541f..04c971540fbf33092897a64be1313815262a1313 100644
 --- a/router/api-router.go
 +++ b/router/api-router.go
 @@ -16,7 +16,10 @@ func SetApiRouter(router *gin.Engine) {
@@ -12945,7 +14222,7 @@ index 42f2fbf427d1194decfdd2c302a3fccbe396b873..72c9c304c9d7b5ea762c42265a5abd51
  	anonymousRequestBodyLimit := middleware.AnonymousRequestBodyLimit()
  	{
  		apiRouter.GET("/setup", controller.GetSetup)
-@@ -254,7 +257,7 @@ func SetApiRouter(router *gin.Engine) {
+@@ -255,7 +258,7 @@ func SetApiRouter(router *gin.Engine) {
  		}
  
  		// 通过 API Key (sk-xxx) 免登录兑换，供外部工具（如 neko-api-key-tool）使用
@@ -12956,10 +14233,10 @@ index 42f2fbf427d1194decfdd2c302a3fccbe396b873..72c9c304c9d7b5ea762c42265a5abd51
  		redemptionRoute.Use(middleware.AdminAuth())
 diff --git a/router/parent_access.go b/router/parent_access.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..00c6d994be8eee6bbab784a6e8de22fe7a9029ff
+index 0000000000000000000000000000000000000000..42036a46dcddf0f7e375a1d76edb39b9b93ea537
 --- /dev/null
 +++ b/router/parent_access.go
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,32 @@
 +package router
 +
 +import (
@@ -12974,6 +14251,7 @@ index 0000000000000000000000000000000000000000..00c6d994be8eee6bbab784a6e8de22fe
 +	portal.POST("/check", controller.ParentSession)
 +	portal.POST("/logout", controller.ParentLogout)
 +	portal.POST("/password", controller.ParentPassword)
++	portal.POST("/funds-lock", controller.ParentLockFunds)
 +
 +	root := api.Group("/root/parent", middleware.RootAuth(), controller.ParentRootSession)
 +	root.POST("/authorize", middleware.CriticalRateLimit(), controller.ParentRootAuthorize)
@@ -13116,10 +14394,45 @@ index d3fe0954a90f02856208fcb29cfc6bed4c21d2b5..c04a126858fbd1b319de3ddec16d1cc8
  test_pids=()
  run_replay_check "验证 001/008/020/021/023/024 API Key 自助、任务、日志与渠道取钥" \
 diff --git a/service/billing.go b/service/billing.go
-index e4685dc7ce33f897622307dbcd7ba7e67f27f8e0..61913256912f264d14515d159e5e672d207f3f91 100644
+index e4685dc7ce33f897622307dbcd7ba7e67f27f8e0..5a8d24ae4acb2b714d3cf32e93c1e5c8733fb627 100644
 --- a/service/billing.go
 +++ b/service/billing.go
-@@ -96,3 +96,22 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
+@@ -1,10 +1,12 @@
+ package service
+ 
+ import (
++	"errors"
+ 	"fmt"
+ 	"net/http"
+ 
+ 	"github.com/QuantumNous/new-api/logger"
++	"github.com/QuantumNous/new-api/model"
+ 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+ 	"github.com/QuantumNous/new-api/types"
+ 	"github.com/gin-gonic/gin"
+@@ -15,6 +17,21 @@ const (
+ 	BillingSourceSubscription = "subscription"
+ )
+ 
++// 网关已有派发授权。直连在免费、信任免预扣和普通扣款分流之前登记首用。
++func RecordManagedRelay(info *relaycommon.RelayInfo) *types.NewAPIError {
++	if !info.ManagedToken || info.ManagedGrantID != "" {
++		return nil
++	}
++	err := model.RecordParentKeyUse(info.UserId, info.TokenId, info.TokenKey)
++	if err == nil {
++		return nil
++	}
++	if errors.Is(err, model.ErrParentAsset) {
++		return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusForbidden, types.ErrOptionWithSkipRetry())
++	}
++	return types.NewErrorWithStatusCode(errors.New("暂时无法核验 Key 使用状态"), types.ErrorCodeUpdateDataError, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
++}
++
+ // PreConsumeBilling 根据用户计费偏好创建 BillingSession 并执行预扣费。
+ // 会话存储在 relayInfo.Billing 上，供后续 Settle / Refund 使用。
+ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
+@@ -96,3 +113,22 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
  	}
  	return nil
  }
@@ -13143,10 +14456,33 @@ index e4685dc7ce33f897622307dbcd7ba7e67f27f8e0..61913256912f264d14515d159e5e672d
 +	return charged
 +}
 diff --git a/service/billing_session.go b/service/billing_session.go
-index 635c01208e513c87ba9e269a0a00d618872a7904..fa5c4c09df914d3d81f7192cbb5ea5690d8938ca 100644
+index 635c01208e513c87ba9e269a0a00d618872a7904..20c8b1b32c7e53da0591ead2c4ff971e283f7cc2 100644
 --- a/service/billing_session.go
 +++ b/service/billing_session.go
-@@ -74,9 +74,9 @@ func (s *BillingSession) Settle(actualQuota int) error {
+@@ -40,7 +40,7 @@ type BillingSession struct {
+ }
+ 
+ // Settle 根据实际消耗额度进行结算。
+-// 资金来源和令牌额度分两步提交：若资金来源已提交但令牌调整失败，
++// 普通中转的资金来源和令牌额度分两步提交：若资金来源已提交但令牌调整失败，
+ // 会标记 fundingSettled 防止 Refund 对已提交的资金来源执行退款。
+ func (s *BillingSession) Settle(actualQuota int) error {
+ 	s.mu.Lock()
+@@ -63,6 +63,13 @@ func (s *BillingSession) Settle(actualQuota int) error {
+ 		s.settled = true
+ 		return nil
+ 	}
++	if s.relayInfo.ManagedToken && s.funding.Source() == BillingSourceWallet && !s.relayInfo.IsPlayground {
++		if err := model.SettleParentRelay(s.relayInfo.UserId, s.relayInfo.TokenId, delta); err != nil {
++			return err
++		}
++		s.settled = true
++		return nil
++	}
+ 	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
+ 	if !s.fundingSettled {
+ 		if err := s.funding.Settle(delta); err != nil {
+@@ -74,9 +81,9 @@ func (s *BillingSession) Settle(actualQuota int) error {
  	var tokenErr error
  	if !s.relayInfo.IsPlayground {
  		if delta > 0 {
@@ -13158,7 +14494,35 @@ index 635c01208e513c87ba9e269a0a00d618872a7904..fa5c4c09df914d3d81f7192cbb5ea569
  		}
  		if tokenErr != nil {
  			// 资金来源已提交，令牌调整失败只能记录日志；标记 settled 防止 Refund 误退资金
-@@ -110,7 +110,7 @@ func (s *BillingSession) Refund(c *gin.Context) {
+@@ -92,13 +99,26 @@ func (s *BillingSession) Settle(actualQuota int) error {
+ 	return tokenErr
+ }
+ 
+-// Refund 退还所有预扣费，幂等安全，异步执行。
++// 受管钱包在双边退款提交后才标记完成，其他资金来源沿用异步退款。
+ func (s *BillingSession) Refund(c *gin.Context) {
+ 	s.mu.Lock()
+ 	if s.settled || s.refunded || !s.needsRefundLocked() {
+ 		s.mu.Unlock()
+ 		return
+ 	}
++	if s.relayInfo.ManagedToken && s.funding.Source() == BillingSourceWallet {
++		defer s.mu.Unlock()
++		info := s.relayInfo
++		err := refundWithRetry(func() error {
++			return model.RefundParentRelayOnce(info.RequestId, info.UserId, info.TokenId, s.preConsumedQuota)
++		})
++		if err != nil {
++			logger.LogError(c, fmt.Sprintf("managed wallet refund failed (userId=%d, tokenId=%d): %T", info.UserId, info.TokenId, err))
++			return
++		}
++		s.refunded = true
++		return
++	}
+ 	s.refunded = true
+ 	s.mu.Unlock()
+ 
+@@ -110,7 +130,7 @@ func (s *BillingSession) Refund(c *gin.Context) {
  
  	// 复制需要的值到闭包中
  	tokenId := s.relayInfo.TokenId
@@ -13167,7 +14531,16 @@ index 635c01208e513c87ba9e269a0a00d618872a7904..fa5c4c09df914d3d81f7192cbb5ea569
  	isPlayground := s.relayInfo.IsPlayground
  	tokenConsumed := s.tokenConsumed
  	extraReserved := s.extraReserved
-@@ -239,7 +239,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
+@@ -205,7 +225,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
+ 		logger.LogInfo(c, fmt.Sprintf("用户 %d 需要预扣费 %s (funding=%s)", s.relayInfo.UserId, logger.FormatQuota(effectiveQuota), s.funding.Source()))
+ 	}
+ 
+-	if s.relayInfo.ForcePreConsume {
++	if s.relayInfo.ForcePreConsume || (s.relayInfo.ManagedToken && s.funding.Source() == BillingSourceWallet) {
+ 		account := s.taskQuotaAccount()
+ 		switch funding := s.funding.(type) {
+ 		case *WalletFunding:
+@@ -239,7 +259,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
  	if err := s.funding.PreConsume(effectiveQuota); err != nil {
  		// 预扣费失败，回滚令牌额度
  		if s.tokenConsumed > 0 && !s.relayInfo.IsPlayground {
@@ -13176,7 +14549,7 @@ index 635c01208e513c87ba9e269a0a00d618872a7904..fa5c4c09df914d3d81f7192cbb5ea569
  				common.SysLog(fmt.Sprintf("error rolling back token quota (userId=%d, tokenId=%d, amount=%d, fundingErr=%s): %s",
  					s.relayInfo.UserId, s.relayInfo.TokenId, s.tokenConsumed, err.Error(), rollbackErr.Error()))
  			}
-@@ -261,9 +261,13 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
+@@ -261,10 +281,14 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
  	return nil
  }
  
@@ -13187,11 +14560,13 @@ index 635c01208e513c87ba9e269a0a00d618872a7904..fa5c4c09df914d3d81f7192cbb5ea569
  func (s *BillingSession) taskQuotaAccount() model.TaskQuotaAccount {
  	return model.TaskQuotaAccount{
 -		UserID: s.relayInfo.UserId, TokenID: s.relayInfo.TokenId, TokenKey: s.relayInfo.TokenKey,
+-		IsPlayground: s.relayInfo.IsPlayground, SubscriptionID: s.relayInfo.SubscriptionId,
 +		UserID: s.relayInfo.UserId, TokenID: s.relayInfo.TokenId, TokenKey: billingTokenKey(s.relayInfo),
- 		IsPlayground: s.relayInfo.IsPlayground, SubscriptionID: s.relayInfo.SubscriptionId,
++		IsPlayground: s.relayInfo.IsPlayground, SubscriptionID: s.relayInfo.SubscriptionId, ManagedToken: s.relayInfo.ManagedToken,
  	}
  }
-@@ -285,6 +289,13 @@ func preConsumeTokenQuotaError(err error) *types.NewAPIError {
+ 
+@@ -285,6 +309,13 @@ func preConsumeTokenQuotaError(err error) *types.NewAPIError {
  	return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
  }
  
@@ -13205,6 +14580,59 @@ index 635c01208e513c87ba9e269a0a00d618872a7904..fa5c4c09df914d3d81f7192cbb5ea569
  // shouldTrust 统一信任额度检查，适用于钱包和订阅。
  func (s *BillingSession) shouldTrust(c *gin.Context) bool {
  	// 异步任务（ForcePreConsume=true）必须预扣全额，不允许信任旁路
+@@ -375,7 +406,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
+ 
+ 		session := &BillingSession{
+ 			relayInfo: relayInfo,
+-			funding:   &WalletFunding{userId: relayInfo.UserId},
++			funding:   &WalletFunding{userId: relayInfo.UserId, managed: relayInfo.ManagedToken},
+ 		}
+ 		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
+ 			return nil, apiErr
+diff --git a/service/funding_source.go b/service/funding_source.go
+index ed3e7ed9602f2a1f8ec14dd512341d0596b694d4..a01a426152c4cfe52f5231e56a0757d9e355a06e 100644
+--- a/service/funding_source.go
++++ b/service/funding_source.go
+@@ -28,6 +28,7 @@ type FundingSource interface {
+ 
+ type WalletFunding struct {
+ 	userId   int
++	managed  bool
+ 	consumed int // 实际预扣的用户额度
+ }
+ 
+@@ -37,7 +38,7 @@ func (w *WalletFunding) PreConsume(amount int) error {
+ 	if amount <= 0 {
+ 		return nil
+ 	}
+-	if err := model.DecreaseUserQuota(w.userId, amount, false); err != nil {
++	if err := w.Settle(amount); err != nil {
+ 		return err
+ 	}
+ 	w.consumed = amount
+@@ -48,19 +49,16 @@ func (w *WalletFunding) Settle(delta int) error {
+ 	if delta == 0 {
+ 		return nil
+ 	}
+-	if delta > 0 {
+-		return model.DecreaseUserQuota(w.userId, delta, false)
+-	}
+-	return model.IncreaseUserQuota(w.userId, -delta, false)
++	return model.SettleRelayWallet(w.userId, delta, w.managed)
+ }
+ 
+ func (w *WalletFunding) Refund() error {
+ 	if w.consumed <= 0 {
+ 		return nil
+ 	}
+-	// IncreaseUserQuota 是 quota += N 的非幂等操作，不能重试，否则会多退额度。
++	// 钱包退款是 quota += N 的非幂等操作，不能重试，否则会多退额度。
+ 	// 订阅的 RefundSubscriptionPreConsume 有 requestId 幂等保护所以可以重试。
+-	return model.IncreaseUserQuota(w.userId, w.consumed, false)
++	return w.Settle(-w.consumed)
+ }
+ 
+ // ---------------------------------------------------------------------------
 diff --git a/service/log_info_generate.go b/service/log_info_generate.go
 index 207b0af5bfefcbf339547a4dff28cbf8f7b3c4ba..1e68ae14b3675a8690ac0cfcdc7d783785c591c4 100644
 --- a/service/log_info_generate.go
@@ -13679,13 +15107,16 @@ index 0000000000000000000000000000000000000000..65341e8d725f4b5f8453aca75a0c4427
 +}
 diff --git a/service/parent_billing_test.go b/service/parent_billing_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..945bc530623f4c55ef12ac616575f31d405de271
+index 0000000000000000000000000000000000000000..aa2937761d26eb37de312885ef58e9cd64447e87
 --- /dev/null
 +++ b/service/parent_billing_test.go
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,326 @@
 +package service
 +
 +import (
++	"bytes"
++	"errors"
++	"net/http"
 +	"net/http/httptest"
 +	"testing"
 +	"time"
@@ -13715,6 +15146,35 @@ index 0000000000000000000000000000000000000000..945bc530623f4c55ef12ac616575f31d
 +	require.NoError(t, model.DB.Create(&model.ParentAccount{ID: 1, BillingUserID: 1, Email: "billing@example.test", Version: 1, MaxBatch: 100}).Error)
 +	require.NoError(t, model.DB.Create(&model.User{Id: 1, Username: "managed-owner", Quota: initial, ParentID: 1, Status: common.UserStatusEnabled}).Error)
 +	require.NoError(t, model.DB.Create(&model.Token{Id: 1, UserId: 1, ParentID: 1, Key: "session-secret", CredentialVersion: 1, ManagedStatus: "active", Status: common.TokenStatusEnabled, RemainQuota: initial, ExpiredTime: -1}).Error)
++}
++
++func TestManagedFirstUseFailureKeepsCredentialsPrivate(t *testing.T) {
++	seedManagedBilling(t, 100)
++	info := &relaycommon.RelayInfo{ManagedToken: true, UserId: 1, TokenId: 1, TokenKey: "session-secret"}
++	var diagnostic bytes.Buffer
++	common.LogWriterMu.Lock()
++	previous := gin.DefaultErrorWriter
++	gin.DefaultErrorWriter = &diagnostic
++	common.LogWriterMu.Unlock()
++	t.Cleanup(func() {
++		common.LogWriterMu.Lock()
++		gin.DefaultErrorWriter = previous
++		common.LogWriterMu.Unlock()
++	})
++	const callback = "test:first_use_failure"
++	require.NoError(t, model.DB.Callback().Create().Before("gorm:create").Register(callback, func(tx *gorm.DB) {
++		if tx.Statement.Table == "parent_receipts" {
++			tx.AddError(errors.New("driver failed writing " + info.TokenKey))
++		}
++	}))
++	failure := RecordManagedRelay(info)
++	require.NoError(t, model.DB.Callback().Create().Remove(callback))
++	require.NotNil(t, failure)
++	assert.Equal(t, http.StatusServiceUnavailable, failure.StatusCode)
++	assert.NotContains(t, failure.Error(), info.TokenKey)
++	assert.NotContains(t, diagnostic.String(), info.TokenKey)
++	assert.Contains(t, diagnostic.String(), "write receipt")
++	require.Nil(t, RecordManagedRelay(info))
 +}
 +
 +func TestManagedSynchronousClampUsesNativeSettlement(t *testing.T) {
@@ -13782,7 +15242,7 @@ index 0000000000000000000000000000000000000000..945bc530623f4c55ef12ac616575f31d
 +		{"ordinary wallet", "quota ON users", false, 100},
 +		{"managed wallet", "quota ON users", true, 100},
 +		{"ordinary token", "remain_quota ON tokens", false, 60},
-+		{"managed token", "remain_quota ON tokens", true, 60},
++		{"managed token", "remain_quota ON tokens", true, 100},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			ctx, info := chatBillingFixture(t, tc.managed)
@@ -13837,6 +15297,89 @@ index 0000000000000000000000000000000000000000..945bc530623f4c55ef12ac616575f31d
 +	assert.Equal(t, 90, getUserQuota(t, 1))
 +	assert.Equal(t, -10, getTokenRemainQuota(t, 1))
 +	assert.Equal(t, 100, getTokenRemainQuota(t, 2))
++}
++
++func TestManagedReservationChecksWalletAfterReclaim(t *testing.T) {
++	ctx, info := chatBillingFixture(t, true)
++	// 读完钱包后，另一把 Key 的回收先提交，余额已不足以预扣。
++	const callback = "test:reclaim_after_wallet_read"
++	reclaimed := false
++	require.NoError(t, model.DB.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
++		if !reclaimed && tx.Statement.Table == "users" {
++			reclaimed = true
++			tx.AddError(model.DB.Model(&model.User{}).Where("id = ?", info.UserId).Update("quota", 90).Error)
++		}
++	}))
++	failure := PreConsumeBilling(ctx, 95, info)
++	require.NoError(t, model.DB.Callback().Query().Remove(callback))
++	require.True(t, reclaimed)
++	require.NotNil(t, failure)
++	assert.Equal(t, types.ErrorCodeInsufficientUserQuota, failure.GetErrorCode())
++	assert.Nil(t, info.Billing)
++	assert.Equal(t, 90, getUserQuota(t, 1))
++	assert.Equal(t, 10000, getTokenRemainQuota(t, 1))
++	assert.Zero(t, getTokenUsedQuota(t, 1))
++}
++
++func TestManagedBatchSettlementAvailableForNextReservation(t *testing.T) {
++	ctx, info := chatBillingFixture(t, true)
++	oldBatch := common.BatchUpdateEnabled
++	common.BatchUpdateEnabled = true
++	t.Cleanup(func() { common.BatchUpdateEnabled = oldBatch })
++
++	next := &relaycommon.RelayInfo{
++		UserId: info.UserId, TokenId: info.TokenId, TokenKey: info.TokenKey, ManagedToken: true,
++		UserSetting: info.UserSetting, RequestId: "next-request",
++	}
++	require.Nil(t, PreConsumeBilling(ctx, 9000, info))
++	require.NoError(t, SettleBilling(ctx, info, 1000))
++	require.Equal(t, 9000, getTokenRemainQuota(t, 1))
++	require.Nil(t, PreConsumeBilling(ctx, 8000, next))
++	require.Equal(t, 1000, getUserQuota(t, 1))
++	require.Equal(t, 1000, getTokenRemainQuota(t, 1))
++	require.NoError(t, SettleBilling(ctx, next, 9500))
++	assert.Equal(t, -500, getUserQuota(t, 1))
++	assert.Equal(t, -500, getTokenRemainQuota(t, 1))
++	assert.Equal(t, 10500, getTokenUsedQuota(t, 1))
++}
++
++func TestManagedPostConsumeQuotaCommitsTogether(t *testing.T) {
++	_, info := chatBillingFixture(t, true)
++	oldBatch := common.BatchUpdateEnabled
++	common.BatchUpdateEnabled = true
++	t.Cleanup(func() { common.BatchUpdateEnabled = oldBatch })
++
++	require.NoError(t, PostConsumeQuota(info, 120, 0, false))
++	require.NoError(t, PostConsumeQuota(info, -20, 120, false))
++	assert.Equal(t, 9900, getTokenRemainQuota(t, 1))
++	assert.Equal(t, 100, getTokenUsedQuota(t, 1))
++	info.TokenId++
++	require.Error(t, PostConsumeQuota(info, 10, 0, false))
++	assert.Equal(t, 9900, getUserQuota(t, 1))
++}
++
++func TestManagedBatchRefundRollsBackAndRetries(t *testing.T) {
++	ctx, info := chatBillingFixture(t, true)
++	oldBatch := common.BatchUpdateEnabled
++	common.BatchUpdateEnabled = true
++	t.Cleanup(func() { common.BatchUpdateEnabled = oldBatch })
++	require.Nil(t, PreConsumeBilling(ctx, 100, info))
++	require.Equal(t, 9900, getUserQuota(t, 1))
++	require.Equal(t, 9900, getTokenRemainQuota(t, 1))
++	require.NoError(t, model.DB.Exec(`CREATE TRIGGER reject_refund BEFORE UPDATE OF remain_quota ON tokens
++		BEGIN SELECT RAISE(ABORT, 'refund failed'); END`).Error)
++	t.Cleanup(func() { require.NoError(t, model.DB.Exec("DROP TRIGGER IF EXISTS reject_refund").Error) })
++	info.Billing.Refund(ctx)
++	require.True(t, info.Billing.NeedsRefund())
++	assert.Equal(t, 9900, getUserQuota(t, 1))
++	assert.Equal(t, 9900, getTokenRemainQuota(t, 1))
++	require.NoError(t, model.DB.Exec("DROP TRIGGER reject_refund").Error)
++	info.Billing.Refund(ctx)
++	info.Billing.Refund(ctx)
++	assert.False(t, info.Billing.NeedsRefund())
++	assert.Equal(t, 10000, getUserQuota(t, 1))
++	assert.Equal(t, 10000, getTokenRemainQuota(t, 1))
++	assert.Zero(t, getTokenUsedQuota(t, 1))
 +}
 +
 +func TestManagedTaskUsageKeepsOriginalHTTPReference(t *testing.T) {
@@ -14063,7 +15606,7 @@ index 0000000000000000000000000000000000000000..746fcfe12e1dc3866434d1c346676f90
 +	assert.EqualValues(t, 1, countLogs(t))
 +}
 diff --git a/service/quota.go b/service/quota.go
-index e5d4ec7e2330825d8d542e0b09c9b5a1559290d5..a2126a7f3ccf8f9c6c398d38a58c321df6ea21c2 100644
+index e5d4ec7e2330825d8d542e0b09c9b5a1559290d5..6d9f59aa8e08b4ef5730107ed8459e908bbe79e5 100644
 --- a/service/quota.go
 +++ b/service/quota.go
 @@ -346,13 +346,12 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
@@ -14109,17 +15652,42 @@ index e5d4ec7e2330825d8d542e0b09c9b5a1559290d5..a2126a7f3ccf8f9c6c398d38a58c321d
  	if err != nil {
  		return err
  	}
-@@ -409,7 +409,6 @@ func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
+@@ -409,9 +409,12 @@ func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
  }
  
  func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQuota int, sendEmail bool) (err error) {
 -
- 	// 1) Consume from wallet quota OR subscription item
- 	if relayInfo != nil && relayInfo.BillingSource == BillingSourceSubscription {
+-	// 1) Consume from wallet quota OR subscription item
+-	if relayInfo != nil && relayInfo.BillingSource == BillingSourceSubscription {
++	managedWallet := relayInfo.ManagedToken && !relayInfo.IsPlayground && relayInfo.BillingSource != BillingSourceSubscription
++	if managedWallet {
++		if err := model.SettleParentRelay(relayInfo.UserId, relayInfo.TokenId, quota); err != nil {
++			return err
++		}
++	} else if relayInfo.BillingSource == BillingSourceSubscription {
  		if relayInfo.SubscriptionId == 0 {
-@@ -436,9 +435,9 @@ func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQu
+ 			return errors.New("subscription id is missing")
+ 		}
+@@ -422,23 +425,15 @@ func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQu
+ 			}
+ 			relayInfo.SubscriptionPostDelta += delta
+ 		}
+-	} else {
+-		// Wallet
+-		if quota > 0 {
+-			err = model.DecreaseUserQuota(relayInfo.UserId, quota, false)
+-		} else {
+-			err = model.IncreaseUserQuota(relayInfo.UserId, -quota, false)
+-		}
+-		if err != nil {
+-			return err
+-		}
++	} else if err := model.SettleRelayWallet(relayInfo.UserId, quota, relayInfo.ManagedToken); err != nil {
++		return err
+ 	}
  
- 	if !relayInfo.IsPlayground {
+-	if !relayInfo.IsPlayground {
++	if !relayInfo.IsPlayground && !managedWallet {
  		if quota > 0 {
 -			err = model.DecreaseTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, quota)
 +			err = model.DecreaseTokenQuota(relayInfo.TokenId, billingTokenKey(relayInfo), quota)
@@ -14130,7 +15698,7 @@ index e5d4ec7e2330825d8d542e0b09c9b5a1559290d5..a2126a7f3ccf8f9c6c398d38a58c321d
  		if err != nil {
  			return err
 diff --git a/service/task_billing.go b/service/task_billing.go
-index e200223753d4b686603171cd6c44aea45b242a28..fc107a5806e4c9e6cb419014e36be901c15caa93 100644
+index 23eeab7e4090903c84796c91956847185b100389..9856c57d0019391ce8112707e14836816698aa91 100644
 --- a/service/task_billing.go
 +++ b/service/task_billing.go
 @@ -38,6 +38,9 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
@@ -14143,7 +15711,7 @@ index e200223753d4b686603171cd6c44aea45b242a28..fc107a5806e4c9e6cb419014e36be901
  	if info.TaskRelayInfo != nil && info.VideoSeconds != nil {
  		other["video_seconds"] = info.VideoSeconds
  		video := info.VideoSeconds
-@@ -58,14 +61,15 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
+@@ -66,14 +69,15 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
  	}
  	attachQuotaSaturation(c, info, other)
  	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
@@ -14501,7 +16069,7 @@ index d841afed78426d8ed521dcabd3da2ff5da518ce2..46dfa42f2475b4c6653834a5dbed32ec
 +
  export { PrivateRoute };
 diff --git a/web/classic/src/i18n/locales/en.json b/web/classic/src/i18n/locales/en.json
-index c58939ecd0162f76fbd454163b424fb9466c2420..6bf64a6021afe0fe7b7f1dd4c13a16e3acd8ccdf 100644
+index 15a6665617e5af73a46741971cfa1427740764ee..0a7aac607214cfb87f5ffd9ffca8a16f4227e642 100644
 --- a/web/classic/src/i18n/locales/en.json
 +++ b/web/classic/src/i18n/locales/en.json
 @@ -1,5 +1,238 @@
@@ -14744,7 +16312,7 @@ index c58939ecd0162f76fbd454163b424fb9466c2420..6bf64a6021afe0fe7b7f1dd4c13a16e3
      "Header probe succeeded ({{seconds}} s)": "Header probe succeeded ({{seconds}} s)",
      "Reference video #{{index}}": "Reference video #{{index}}",
 diff --git a/web/classic/src/i18n/locales/fr.json b/web/classic/src/i18n/locales/fr.json
-index 70ebb16024ab1eba531728e17362d76d8c8b3834..ae84f13ebc226aae8851ef10e67291b0647bcf25 100644
+index 3fdad68ce90f357daee8b525609bf76650d936bf..a62f2b2b535e70f1c80cb36efec38895a06fe37a 100644
 --- a/web/classic/src/i18n/locales/fr.json
 +++ b/web/classic/src/i18n/locales/fr.json
 @@ -1,5 +1,238 @@
@@ -14987,7 +16555,7 @@ index 70ebb16024ab1eba531728e17362d76d8c8b3834..ae84f13ebc226aae8851ef10e67291b0
      "Header probe succeeded ({{seconds}} s)": "Durée lue dans l’en-tête ({{seconds}} s)",
      "Reference video #{{index}}": "Vidéo de référence n° {{index}}",
 diff --git a/web/classic/src/i18n/locales/ja.json b/web/classic/src/i18n/locales/ja.json
-index b301824e3d34256800ba10f174e4c0ffa490de4e..3682d7654c2386666b8e6d5bab720a17cd2bde0d 100644
+index 784996aff8de4ca0d43e7bde59dfe3886284e86d..9baecae209b1af77bb8dc4ad82e2eb770c5db619 100644
 --- a/web/classic/src/i18n/locales/ja.json
 +++ b/web/classic/src/i18n/locales/ja.json
 @@ -1,5 +1,238 @@
@@ -15230,7 +16798,7 @@ index b301824e3d34256800ba10f174e4c0ffa490de4e..3682d7654c2386666b8e6d5bab720a17
      "Header probe succeeded ({{seconds}} s)": "ヘッダーから取得（{{seconds}} 秒）",
      "Reference video #{{index}}": "参照動画 #{{index}}",
 diff --git a/web/classic/src/i18n/locales/ru.json b/web/classic/src/i18n/locales/ru.json
-index a1873034af32f6b8fa627d08c36e281635aee9aa..821abf9760cb805a38c7406400e31b801e625278 100644
+index 07b5df9abfdb8bb0208acc7a8141ecf2cad8d96a..b06918513b3051c979369f4ced837c51675b499d 100644
 --- a/web/classic/src/i18n/locales/ru.json
 +++ b/web/classic/src/i18n/locales/ru.json
 @@ -1,5 +1,238 @@
@@ -15473,7 +17041,7 @@ index a1873034af32f6b8fa627d08c36e281635aee9aa..821abf9760cb805a38c7406400e31b80
      "Header probe succeeded ({{seconds}} s)": "Длительность прочитана из заголовка ({{seconds}} с)",
      "Reference video #{{index}}": "Референсное видео № {{index}}",
 diff --git a/web/classic/src/i18n/locales/vi.json b/web/classic/src/i18n/locales/vi.json
-index 5391d02902939940aeb125cc27091d0baa9da7c3..005e5a305b4648cd4c92ab274a4bf86a18513cac 100644
+index 3e9e3428c6aac7b83bf612766361a599feb3e4f2..406c7ab361bd5c9de6c5f6073f20d7b172f533b7 100644
 --- a/web/classic/src/i18n/locales/vi.json
 +++ b/web/classic/src/i18n/locales/vi.json
 @@ -1,5 +1,238 @@
@@ -15716,7 +17284,7 @@ index 5391d02902939940aeb125cc27091d0baa9da7c3..005e5a305b4648cd4c92ab274a4bf86a
      "Header probe succeeded ({{seconds}} s)": "Đã đọc thời lượng từ đầu tệp ({{seconds}} giây)",
      "Reference video #{{index}}": "Video tham chiếu #{{index}}",
 diff --git a/web/classic/src/i18n/locales/zh-CN.json b/web/classic/src/i18n/locales/zh-CN.json
-index d4bc8193d10cf90bba6c6f47e0656eceb1f4f24e..bfc31f5d93b6376528da8ccabd283c13fba6bf5a 100644
+index 28b4276bc9f7270441cb4745f4a00b19523f1161..e10a2c963b3118a49238f62a225a9b0fe4302c50 100644
 --- a/web/classic/src/i18n/locales/zh-CN.json
 +++ b/web/classic/src/i18n/locales/zh-CN.json
 @@ -1,5 +1,238 @@
@@ -15959,7 +17527,7 @@ index d4bc8193d10cf90bba6c6f47e0656eceb1f4f24e..bfc31f5d93b6376528da8ccabd283c13
      "Header probe succeeded ({{seconds}} s)": "文件头探测成功（{{seconds}} 秒）",
      "Reference video #{{index}}": "参考视频 #{{index}}",
 diff --git a/web/classic/src/i18n/locales/zh-TW.json b/web/classic/src/i18n/locales/zh-TW.json
-index 5cdf8fbf022b202c1695994fa58073555a798ca8..e1a4b543329b54777e1ff9856a851094edcfbb3c 100644
+index bd9b085718346b7a1b626f235108d926c6ed9b8d..a5014de15471f66840ed4dd56e56d404f4be66e1 100644
 --- a/web/classic/src/i18n/locales/zh-TW.json
 +++ b/web/classic/src/i18n/locales/zh-TW.json
 @@ -1,5 +1,238 @@
@@ -16202,7 +17770,7 @@ index 5cdf8fbf022b202c1695994fa58073555a798ca8..e1a4b543329b54777e1ff9856a851094
      "Header probe succeeded ({{seconds}} s)": "檔頭探測成功（{{seconds}} 秒）",
      "Reference video #{{index}}": "參考影片 #{{index}}",
 diff --git a/web/classic/src/i18n/locales/zh.json b/web/classic/src/i18n/locales/zh.json
-index 3a390bfc3b7aab0683319802c686046e3cb669b1..15800c22a0752755cf036407d73cf98058a251fe 100644
+index 278bd356cfaefae0fad619dcfb82b05e9d12b047..d515870d47f48436a74bd298cb08001f20db2eaf 100644
 --- a/web/classic/src/i18n/locales/zh.json
 +++ b/web/classic/src/i18n/locales/zh.json
 @@ -1,5 +1,238 @@
@@ -16616,7 +18184,7 @@ index 40a0615aa34745b73aac0ffa16311829c9613c1b..001aa6bdc5bd7d214f51ea50389b37fd
              title: t('Redemption Codes'),
              url: '/redemption-codes',
 diff --git a/web/default/src/i18n/locales/en.json b/web/default/src/i18n/locales/en.json
-index 1d2b0026b51474ce7e6a09983fc3b3a8584d31a6..8dc7285d1e2fc55a4faa22df985dbc0f6363fc4d 100644
+index 7d9d072a8d9148df0472dbfb44d05e9e3dad429f..1b13a0d5bdbb2abedfbe78dcd5e97e17ca5b2df0 100644
 --- a/web/default/src/i18n/locales/en.json
 +++ b/web/default/src/i18n/locales/en.json
 @@ -3,6 +3,187 @@
@@ -16808,7 +18376,7 @@ index 1d2b0026b51474ce7e6a09983fc3b3a8584d31a6..8dc7285d1e2fc55a4faa22df985dbc0f
      "，": ", ",
      ", and": ", and",
 diff --git a/web/default/src/i18n/locales/fr.json b/web/default/src/i18n/locales/fr.json
-index 6eb153730f7c7130f8825cc45a9a9ed383fe8fa4..fe649b8056568827b45b3fd5a350045f1624b671 100644
+index f7e4f62cf5d6bd73c674ed54588684fe9caab3e3..8be5a908a185ec3a5d12ef0dc0c691eb6dab6f74 100644
 --- a/web/default/src/i18n/locales/fr.json
 +++ b/web/default/src/i18n/locales/fr.json
 @@ -3,6 +3,187 @@
@@ -17000,7 +18568,7 @@ index 6eb153730f7c7130f8825cc45a9a9ed383fe8fa4..fe649b8056568827b45b3fd5a350045f
      "，": ", ",
      ", and": ", et",
 diff --git a/web/default/src/i18n/locales/ja.json b/web/default/src/i18n/locales/ja.json
-index fd5b5e8b090815b1c5f2e0ceea752d3a66e8d524..329d6d031b3c00c08e454b344c64421c02629333 100644
+index b286472caab5575e946b5ace6fd7dcea123f862f..91e701f2f969f92cd6a497b3c51d42eb451548ae 100644
 --- a/web/default/src/i18n/locales/ja.json
 +++ b/web/default/src/i18n/locales/ja.json
 @@ -3,6 +3,187 @@
@@ -17192,7 +18760,7 @@ index fd5b5e8b090815b1c5f2e0ceea752d3a66e8d524..329d6d031b3c00c08e454b344c64421c
      "，": "、",
      ", and": "、および",
 diff --git a/web/default/src/i18n/locales/ru.json b/web/default/src/i18n/locales/ru.json
-index 93e4a827e95f25fc86aada4d75531c46d8166c08..42b1d436b008bf649a5a98489eb7db8e011903b9 100644
+index 185b925dff1f9d77875f0781c2c2305564e81db2..f4f71d0d931b693e50a13788b8c54824120e2f7e 100644
 --- a/web/default/src/i18n/locales/ru.json
 +++ b/web/default/src/i18n/locales/ru.json
 @@ -3,6 +3,187 @@
@@ -17384,7 +18952,7 @@ index 93e4a827e95f25fc86aada4d75531c46d8166c08..42b1d436b008bf649a5a98489eb7db8e
      "，": ", ",
      ", and": ", и",
 diff --git a/web/default/src/i18n/locales/vi.json b/web/default/src/i18n/locales/vi.json
-index 8d50bed9ba57fecd33bac9f3cbd67019d03e94ef..2defca889cae1d52e5f5c0c604d5ebb2770aac98 100644
+index 06b838c8bb5067eb764dd77adde56a1590449be8..ab29c907dfb56e0d8cda1a3de4094c87e507602a 100644
 --- a/web/default/src/i18n/locales/vi.json
 +++ b/web/default/src/i18n/locales/vi.json
 @@ -3,6 +3,187 @@
@@ -17576,7 +19144,7 @@ index 8d50bed9ba57fecd33bac9f3cbd67019d03e94ef..2defca889cae1d52e5f5c0c604d5ebb2
      "，": ", ",
      ", and": ", và",
 diff --git a/web/default/src/i18n/locales/zh-TW.json b/web/default/src/i18n/locales/zh-TW.json
-index 2a3d45e9a00b366fbfd4baf5eef2e84d9c30725c..012befdaf857d972310092afe548557fb2a24bc6 100644
+index bffc941cc91e3bb022b8efa8522c2fb3886a1c15..2aeec92271d688d4886da674bea7bce2cef40f86 100644
 --- a/web/default/src/i18n/locales/zh-TW.json
 +++ b/web/default/src/i18n/locales/zh-TW.json
 @@ -3,6 +3,187 @@
@@ -17768,7 +19336,7 @@ index 2a3d45e9a00b366fbfd4baf5eef2e84d9c30725c..012befdaf857d972310092afe548557f
      "，": "，",
      ", and": "，和",
 diff --git a/web/default/src/i18n/locales/zh.json b/web/default/src/i18n/locales/zh.json
-index 6c43e5d46458a5305d800e186f1acc64545cfd0e..f0e5368e910360b9151ce06505b76214cdade189 100644
+index 9836bd1415aa804e72902b6ad6f46adeb244f248..f80da6665eb94a1aaf4dea830ecc95462b78b46e 100644
 --- a/web/default/src/i18n/locales/zh.json
 +++ b/web/default/src/i18n/locales/zh.json
 @@ -3,6 +3,187 @@

@@ -31,10 +31,12 @@ const (
 )
 
 var (
-	ErrParentAsset     = errors.New("该资产不可用或已更改，请刷新后核对")
-	ErrParentOrder     = errors.New("订单无效或已关闭，请核对原单")
-	ErrParentAmount    = errors.New("请检查面额、数量和额度上限")
-	ErrParentShortfall = errors.New("可用额度不足，请刷新余额")
+	ErrParentAsset           = errors.New("该资产不可用或已更改，请刷新后核对")
+	ErrParentKeyUsed         = errors.New("该 Key 已使用、使用记录不完整或包含外部入账，无法自助回收。如需退费请先停用并联系平台核账")
+	ErrParentWalletShortfall = errors.New("共享钱包余额不足，无法全额回收该 Key，余额未退回。请联系平台核账")
+	ErrParentOrder           = errors.New("订单无效或已关闭，请核对原单")
+	ErrParentAmount          = errors.New("请检查面额、数量和额度上限")
+	ErrParentShortfall       = errors.New("可用额度不足，请刷新余额")
 
 	ErrParentBlocked  = errors.New("账务正在核对，暂不能操作")
 	ErrParentDelivery = errors.New("凭据已失效或暂时无法交付，请查询原单")
@@ -145,7 +147,7 @@ type ParentRedemptionAttempt struct {
 	ID        int
 	AttemptID string `gorm:"size:64;uniqueIndex"`
 	CodeID    int    `gorm:"uniqueIndex"`
-	TokenID   int
+	TokenID   int    `gorm:"index"`
 	Version   int
 	Quota     int64
 	CreatedAt int64

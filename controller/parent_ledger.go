@@ -35,7 +35,7 @@ func parentLedgerResult(c *gin.Context, result any, err error) {
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		err = model.ErrParentAsset
 	}
-	for _, reason := range []error{model.ErrParentRequest, model.ErrParentAsset, model.ErrParentAmount, model.ErrParentDelivery, model.ErrParentOrder, model.ErrParentShortfall, model.ErrParentRate, model.ErrParentBlocked} {
+	for _, reason := range []error{model.ErrParentRequest, model.ErrParentAsset, model.ErrParentKeyUsed, model.ErrParentWalletShortfall, model.ErrParentAmount, model.ErrParentDelivery, model.ErrParentOrder, model.ErrParentShortfall, model.ErrParentRate, model.ErrParentBlocked} {
 		if errors.Is(err, reason) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"success": false, "message": reason.Error()})
 			return
