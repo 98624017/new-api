@@ -44,8 +44,14 @@ export const accountSchema = z.object({
   channel_conflict: z.boolean().optional(),
 })
 export type Account = z.infer<typeof accountSchema>
+export const accountRowSchema = accountSchema.extend({
+  available_quota: quota.optional(),
+  funds_ready: z.boolean().optional(),
+})
+export type AccountRow = z.infer<typeof accountRowSchema>
 export const summarySchema = z
   .object({
+    parent_id: z.number().int().positive().optional(),
     available_quota: quota,
     wallet_quota: balance,
     key_quota: balance,
@@ -53,6 +59,7 @@ export const summarySchema = z
     pending_quota: quota,
     held_quota: quota,
     used_quota: quota,
+    today_used_quota: balance.optional(),
     blocked: z.boolean(),
     rate_version: z.string(),
     quota_per_unit: z.string().regex(/^(?:[1-9]\d{0,15})?$/),
@@ -97,10 +104,114 @@ export const entrancePageSchema = pageSchema
       page.items.every((item) => item.origin === page.configured_origin)
   )
 
+export class ParentWriteError extends Error {
+  stage: 'authorize' | 'submit'
+  kind: 'rejected' | 'conflict' | 'uncertain'
+  status?: number
+
+  constructor(
+    message: string,
+    stage: 'authorize' | 'submit',
+    kind: 'rejected' | 'conflict' | 'uncertain',
+    status?: number
+  ) {
+    super(message)
+    this.name = 'ParentWriteError'
+    this.stage = stage
+    this.kind = kind
+    this.status = status
+  }
+}
+
+class ParentApiRejection extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ParentApiRejection'
+  }
+}
+
 export function unwrap(raw: unknown): unknown {
   const result = envelope.parse(raw)
-  if (!result.success) throw new Error(result.message || 'Request failed')
+  if (!result.success) {
+    throw new ParentApiRejection(result.message || 'Request failed')
+  }
   return result.data
+}
+
+function classifyWriteError(
+  err: unknown,
+  stage: 'authorize' | 'submit'
+): ParentWriteError {
+  if (err instanceof ParentWriteError) return err
+  if (err instanceof ParentApiRejection) {
+    return new ParentWriteError(err.message, stage, 'rejected', 200)
+  }
+  if (
+    err &&
+    typeof err === 'object' &&
+    'response' in err &&
+    err.response &&
+    typeof err.response === 'object'
+  ) {
+    const response = err.response as { status?: unknown; data?: unknown }
+    const status =
+      typeof response.status === 'number' ? response.status : undefined
+    let message = err instanceof Error ? err.message : 'Request failed'
+    if (
+      response.data &&
+      typeof response.data === 'object' &&
+      'message' in response.data &&
+      typeof (response.data as { message?: unknown }).message === 'string' &&
+      (response.data as { message: string }).message.trim()
+    ) {
+      message = (response.data as { message: string }).message.trim()
+    }
+    if (status === 409) {
+      return new ParentWriteError(message, stage, 'conflict', status)
+    }
+    if (status && status >= 400 && status < 500) {
+      return new ParentWriteError(message, stage, 'rejected', status)
+    }
+    return new ParentWriteError(message, stage, 'uncertain', status)
+  }
+  const message = err instanceof Error ? err.message : 'Request failed'
+  return new ParentWriteError(message, stage, 'uncertain')
+}
+
+// 跨母账号查询固定限定 source=parent，不暴露平台普通资产。
+export function buildParentReportQuery(
+  list: string,
+  params: Body,
+  page: number,
+  parentID?: number
+): Body {
+  const query: Body = { ...params, page, limit: pageSize }
+  delete query.source
+  if (parentID && list !== 'channels') {
+    query.parent_id = parentID
+  } else if (!parentID && (list === 'keys' || list === 'codes')) {
+    query.source = 'parent'
+  }
+  return query
+}
+
+export function generateAdjustmentReference(nowMs = Date.now()): string {
+  const bj = new Date(nowMs + 8 * 3600 * 1000)
+  const mm = String(bj.getUTCMonth() + 1).padStart(2, '0')
+  const dd = String(bj.getUTCDate()).padStart(2, '0')
+  const bytes = new Uint8Array(4)
+  crypto.getRandomValues(bytes)
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0'))
+    .join('')
+    .toUpperCase()
+  return `A${mm}${dd}-${hex}`
+}
+
+export function entryDeltaQuota(row: RecordRow): string {
+  if (typeof row.available_delta === 'string' && row.available_delta !== '') {
+    return row.available_delta
+  }
+  return typeof row.quota === 'string' ? row.quota : '0'
 }
 
 // 开户和全局资产列表没有选定母账号，按站点提供的美元单位换算。
@@ -154,28 +265,38 @@ export async function verifiedRequest(
   const digest = Array.from(new Uint8Array(bytes), (n) =>
     n.toString(16).padStart(2, '0')
   ).join('')
-  const response = await api.post<unknown>(
-    `${rootPath}authorize`,
-    { path, digest },
-    { skipErrorHandler: true, signal }
-  )
-  const { proof } = z
-    .object({ proof: z.string().min(1) })
-    .parse(unwrap(response.data))
-  const result = await api.post<unknown>(path, body, {
-    headers: { 'X-Parent-Proof': proof, 'Content-Type': 'application/json' },
-    skipErrorHandler: true,
-    signal,
-  })
-  return unwrap(result.data)
+  let proof: string
+  try {
+    const response = await api.post<unknown>(
+      `${rootPath}authorize`,
+      { path, digest },
+      { skipErrorHandler: true, signal }
+    )
+    proof = z
+      .object({ proof: z.string().min(1) })
+      .parse(unwrap(response.data)).proof
+  } catch (err) {
+    throw classifyWriteError(err, 'authorize')
+  }
+  try {
+    const result = await api.post<unknown>(path, body, {
+      headers: { 'X-Parent-Proof': proof, 'Content-Type': 'application/json' },
+      skipErrorHandler: true,
+      signal,
+    })
+    return unwrap(result.data)
+  } catch (err) {
+    throw classifyWriteError(err, 'submit')
+  }
 }
 
 export async function writeParent(
   api: AxiosInstance,
   action: string,
-  payload: Body
+  payload: Body,
+  signal?: AbortSignal
 ): Promise<RecordRow> {
-  const data = await verifiedRequest(api, action, payload)
+  const data = await verifiedRequest(api, action, payload, signal)
   return data == null
     ? {}
     : safeRow(z.record(z.string(), z.unknown()).parse(data))

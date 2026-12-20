@@ -1,0 +1,34 @@
+diff --git a/web/classic/src/hooks/redemptions/useRedemptionsData.jsx b/web/classic/src/hooks/redemptions/useRedemptionsData.jsx
+index 26b0f3a1097bd4bfd492324b9f5a1a7482b1a19e..8f84fe6a3428768a7e08593250f2a693ee8d2005 100644
+--- a/web/classic/src/hooks/redemptions/useRedemptionsData.jsx
++++ b/web/classic/src/hooks/redemptions/useRedemptionsData.jsx
+@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
+ */
+ 
+ import { useState, useEffect } from 'react';
+-import { API, showError, showSuccess, copy } from '../../helpers';
++import { API, showError, showSuccess, copy, renderQuota } from '../../helpers';
+ import { ITEMS_PER_PAGE } from '../../constants';
+ import {
+   REDEMPTION_ACTIONS,
+@@ -245,11 +245,15 @@ export const useRedemptionsData = () => {
+       return;
+     }
+ 
+-    let keys = '';
+-    for (let i = 0; i < selectedKeys.length; i++) {
+-      keys += selectedKeys[i].name + '    ' + selectedKeys[i].key + '\n';
+-    }
+-    await copyText(keys);
++    const text = selectedKeys
++      .map(({ id, quota, key }) => {
++        const amount = String(renderQuota(quota))
++          .replaceAll('+', '＋')
++          .replace(/[\r\n\u2028\u2029]+/g, ' ');
++        return `${id}+${amount}+${key}`;
++      })
++      .join('\n');
++    await copyText(text);
+   };
+ 
+   // Batch delete redemption codes (clear invalid)

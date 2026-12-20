@@ -26,6 +26,12 @@ func parentPage(c *gin.Context) (int, int) {
 	return (page - 1) * limit, limit
 }
 
+type parentAccountListItem struct {
+	model.ParentAccount
+	AvailableQuota int64 `json:"available_quota,string"`
+	FundsReady     bool  `json:"funds_ready"`
+}
+
 func ParentAccounts(c *gin.Context) {
 	var accounts []model.ParentAccount
 	var total int64
@@ -48,7 +54,30 @@ func ParentAccounts(c *gin.Context) {
 		parentAccessFailure(c, err)
 		return
 	}
-	common.ApiSuccess(c, gin.H{"items": accounts, "total": total})
+	availableByID := make(map[int]int64, len(accounts))
+	if len(accounts) > 0 {
+		ids := make([]int, len(accounts))
+		for i, a := range accounts {
+			ids[i] = a.ID
+		}
+		var balances []model.ParentBalance
+		if err := model.DB.Select("parent_id", "available_quota").Where("parent_id IN ?", ids).Find(&balances).Error; err != nil {
+			parentAccessFailure(c, err)
+			return
+		}
+		for _, b := range balances {
+			availableByID[b.ParentID] = b.AvailableQuota
+		}
+	}
+	items := make([]parentAccountListItem, len(accounts))
+	for i, a := range accounts {
+		items[i] = parentAccountListItem{
+			ParentAccount:  a,
+			AvailableQuota: availableByID[a.ID],
+			FundsReady:     a.PasswordHash != "",
+		}
+	}
+	common.ApiSuccess(c, gin.H{"items": items, "total": total})
 }
 
 func ParentAuditLog(c *gin.Context) {

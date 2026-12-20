@@ -162,6 +162,7 @@ run_replay_check "验证 024 Default 逐渠道取钥" bun test web/default/src/f
 run_replay_check "验证 024 Classic 逐渠道取钥" bun test web/classic/src/services/secureVerification.test.js
 run_replay_check "验证 026 母账号超管授权与接口" bun test \
   web/shared/parent-accounts/api.test.ts \
+  web/shared/parent-accounts/cancellation.test.js \
   web/shared/parent-accounts/key-orders.test.ts
 
 run_replay_check "编译 default 前端" bun run --cwd web/default build:check

@@ -35,5 +35,9 @@ export function useFunding(rate: Rate) {
       setInput({ usd, value, edited: true })
       setFinished(false)
     },
+    reset(): void {
+      setInput({ usd: true, value: '', edited: false })
+      setFinished(false)
+    },
   }
 }

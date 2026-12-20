@@ -19,10 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router-dom';
-import { Typography } from '@douyinfe/semi-ui';
 
 import { ParentAccounts } from '../../../../shared/parent-accounts';
 import SecureVerificationModal from '../../components/common/modals/SecureVerificationModal';
+import { UserContext } from '../../context/User';
 import { useSecureVerification } from '../../hooks/common/useSecureVerification';
 import { API } from '../../helpers';
 
@@ -30,13 +30,14 @@ export default function ParentAdminPage() {
   const { t } = useTranslation();
   const [params, setParams] = useSearchParams();
   const verification = useSecureVerification();
+  const [{ user }] = React.useContext(UserContext);
   const id = Number(params.get('id'));
+  if (!user?.id) return null;
   return (
-    <>
-      <Typography.Title heading={5} className='px-4'>
-        {t('Parent accounts')}
-      </Typography.Title>
+    <div className='mt-[60px] px-2'>
       <ParentAccounts
+        key={user.id}
+        operatorID={user.id}
         api={API}
         t={t}
         classic
@@ -55,6 +56,6 @@ export default function ParentAdminPage() {
         onCodeChange={verification.setVerificationCode}
         onMethodSwitch={verification.switchVerificationMethod}
       />
-    </>
+    </div>
   );
 }

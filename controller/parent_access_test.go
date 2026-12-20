@@ -115,6 +115,7 @@ func TestParentRootCreateRequiresCurrentRoleAndExactBody(t *testing.T) {
 	t.Setenv("PARENT_CONSOLE_ORIGIN", "")
 	engine, root := channelKeyTwoFactorFixture(t)
 	require.NoError(t, model.DB.AutoMigrate(model.ParentAccessModels()...))
+	require.NoError(t, model.DB.AutoMigrate(model.ParentLedgerModels()...))
 	group := engine.Group("/api/root/parent", middleware.RootAuth(), ParentRootSession)
 	group.POST("/authorize", ParentRootAuthorize)
 	group.Use(RequireParentRootAction)
@@ -191,4 +192,110 @@ func TestParentRootCreateRequiresCurrentRoleAndExactBody(t *testing.T) {
 	}
 	require.NoError(t, model.DB.Model(root).Update("role", common.RoleAdminUser).Error)
 	assert.Equal(t, http.StatusForbidden, request("GET", "/api/root/parent/accounts", nil).Code)
+}
+
+func TestParentAccountsListProjectionAndIsolation(t *testing.T) {
+	t.Setenv("PARENT_CF_ACCOUNT_ID", "")
+	t.Setenv("PARENT_CONSOLE_ORIGIN", "")
+	engine, root := channelKeyTwoFactorFixture(t)
+	require.NoError(t, model.DB.AutoMigrate(model.ParentAccessModels()...))
+	require.NoError(t, model.DB.AutoMigrate(model.ParentLedgerModels()...))
+	group := engine.Group("/api/root/parent", middleware.RootAuth(), ParentRootSession)
+	group.GET("/accounts", ParentAccounts)
+	browser := newChannelKeyTestBrowser(t, engine, root.Id)
+	require.True(t, browser.post("/old-login", nil, "").Success)
+
+	// Create 3 accounts:
+	// 1. No balance row, no password, funds_version=2 (must report funds_ready=false, available_quota="0")
+	// 2. Large int64 balance (> 2^53), password set (must report funds_ready=true, exact decimal string)
+	// 3. Positive balance, setup code issued but password unset (must report funds_ready=false, no digest leak)
+	a1, err := model.CreateParentAccount(root.Id, model.ParentProfile{Name: "Zero Account", Email: "zero@example.test", MaxBatch: 100})
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Model(a1).Updates(map[string]any{"funds_version": 2, "password_hash": ""}).Error)
+
+	a2, err := model.CreateParentAccount(root.Id, model.ParentProfile{Name: "Large Balance", Email: "large@example.test", MaxBatch: 100})
+	require.NoError(t, err)
+	hash, err := common.Password2Hash("secret-funds-pass")
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Model(a2).Updates(map[string]any{"password_hash": hash, "funds_version": 1}).Error)
+	require.NoError(t, model.DB.Create(&model.ParentBalance{ParentID: a2.ID, AvailableQuota: 9007199254740993}).Error)
+
+	a3, err := model.CreateParentAccount(root.Id, model.ParentProfile{Name: "Setup Pending", Email: "setup@example.test", MaxBatch: 100})
+	require.NoError(t, err)
+	_, _, err = model.IssueParentSetupCode(a3.ID, a3.Version, root.Id)
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Create(&model.ParentBalance{ParentID: a3.ID, AvailableQuota: 45000000}).Error)
+
+	get := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://new-api.test"+path, nil)
+		req.Header.Set("New-Api-User", strconv.Itoa(root.Id))
+		for _, cookie := range browser.cookies.Cookies(req.URL) {
+			req.AddCookie(cookie)
+		}
+		out := httptest.NewRecorder()
+		engine.ServeHTTP(out, req)
+		return out
+	}
+
+	type accountRow struct {
+		ID             int    `json:"id"`
+		Name           string `json:"name"`
+		AvailableQuota string `json:"available_quota"`
+		FundsReady     bool   `json:"funds_ready"`
+	}
+	type listResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items []accountRow `json:"items"`
+			Total int64        `json:"total"`
+		} `json:"data"`
+	}
+
+	// Full list (ordered DESC by id)
+	res := get("/api/root/parent/accounts?page=1&limit=25")
+	require.Equal(t, http.StatusOK, res.Code)
+	body := res.Body.String()
+	assert.NotContains(t, body, "password_hash")
+	assert.NotContains(t, body, "setup_digest")
+	assert.NotContains(t, body, hash)
+	var parsed listResp
+	require.NoError(t, common.Unmarshal(res.Body.Bytes(), &parsed))
+	require.True(t, parsed.Success)
+	require.Equal(t, int64(3), parsed.Data.Total)
+	require.Len(t, parsed.Data.Items, 3)
+
+	byID := map[int]accountRow{}
+	for _, item := range parsed.Data.Items {
+		byID[item.ID] = item
+	}
+	assert.Equal(t, "0", byID[a1.ID].AvailableQuota)
+	assert.False(t, byID[a1.ID].FundsReady)
+	assert.Equal(t, "9007199254740993", byID[a2.ID].AvailableQuota)
+	assert.True(t, byID[a2.ID].FundsReady)
+	assert.Equal(t, "45000000", byID[a3.ID].AvailableQuota)
+	assert.False(t, byID[a3.ID].FundsReady)
+
+	// Single-account query by parent_id
+	singleRes := get("/api/root/parent/accounts?parent_id=" + strconv.Itoa(a2.ID))
+	require.Equal(t, http.StatusOK, singleRes.Code)
+	var singleParsed listResp
+	require.NoError(t, common.Unmarshal(singleRes.Body.Bytes(), &singleParsed))
+	require.Len(t, singleParsed.Data.Items, 1)
+	assert.Equal(t, "9007199254740993", singleParsed.Data.Items[0].AvailableQuota)
+	assert.True(t, singleParsed.Data.Items[0].FundsReady)
+
+	// Non-matching query returns empty array without touching balances
+	emptyRes := get("/api/root/parent/accounts?q=nonexistent-name")
+	require.Equal(t, http.StatusOK, emptyRes.Code)
+	assert.Contains(t, emptyRes.Body.String(), `"items":[]`)
+
+	// Balance read failure returns error instead of silently reporting 0
+	require.NoError(t, model.DB.Migrator().DropTable(&model.ParentBalance{}))
+	failRes := get("/api/root/parent/accounts")
+	assert.Equal(t, http.StatusInternalServerError, failRes.Code)
+	assert.NotContains(t, failRes.Body.String(), `"available_quota"`)
+
+	// Regular admin is rejected
+	require.NoError(t, model.DB.Model(root).Update("role", common.RoleAdminUser).Error)
+	assert.Equal(t, http.StatusForbidden, get("/api/root/parent/accounts").Code)
 }

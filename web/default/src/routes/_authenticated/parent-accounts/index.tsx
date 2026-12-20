@@ -20,7 +20,7 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 import z from 'zod'
 
-import { SectionPageLayout } from '@/components/layout'
+import { Main, SectionPageLayout } from '@/components/layout'
 import {
   SecureVerificationDialog,
   useSecureVerification,
@@ -46,24 +46,38 @@ export const Route = createFileRoute('/_authenticated/parent-accounts/')({
 function ParentAdminPage() {
   const { t } = useTranslation()
   const { id } = Route.useSearch()
+  const operatorID = useAuthStore((s) => s.auth.user?.id)
   const navigate = Route.useNavigate()
   const verification = useSecureVerification<void>()
+  if (!operatorID) return null
   return (
     <>
-      <SectionPageLayout>
-        <SectionPageLayout.Title>
-          {t('Parent accounts')}
-        </SectionPageLayout.Title>
-        <SectionPageLayout.Content>
-          <ParentAccounts
-            api={api}
-            t={t}
-            initialID={id}
-            onSelect={(parentID) => void navigate({ search: { id: parentID } })}
-            verify={verification.startVerification}
-          />
-        </SectionPageLayout.Content>
-      </SectionPageLayout>
+      <ParentAccounts
+        key={operatorID}
+        operatorID={operatorID}
+        api={api}
+        t={t}
+        initialID={id}
+        onSelect={(parentID) => void navigate({ search: { id: parentID } })}
+        verify={verification.startVerification}
+        renderShell={({ single, title, actions, content }) =>
+          single ? (
+            <Main>
+              <div className='min-h-0 flex-1 overflow-auto px-3 pt-3 pb-4 sm:px-4 sm:pt-4'>
+                {content}
+              </div>
+            </Main>
+          ) : (
+            <SectionPageLayout>
+              <SectionPageLayout.Title>{title}</SectionPageLayout.Title>
+              {actions && (
+                <SectionPageLayout.Actions>{actions}</SectionPageLayout.Actions>
+              )}
+              <SectionPageLayout.Content>{content}</SectionPageLayout.Content>
+            </SectionPageLayout>
+          )
+        }
+      />
       <SecureVerificationDialog
         open={verification.open}
         onOpenChange={verification.setOpen}

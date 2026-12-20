@@ -2,17 +2,30 @@ import { expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 
 import axios from 'axios'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 
+import { Adjustment } from './adjustment'
 import {
+  accountRowSchema,
+  buildParentReportQuery,
   canRetrySync,
+  entryDeltaQuota,
   entrancePageSchema,
+  generateAdjustmentReference,
   parentCSV,
+  ParentWriteError,
   summarySchema,
   writeParent,
   type Account,
 } from './api'
 import { recordLabel, syncLabel } from './labels'
 import { reportParams } from './report-filters'
+import {
+  matchesAdjustment,
+  useAdjustment,
+  type AdjustmentOrder,
+} from './use-adjustment'
 
 test('management entry requires the current server origin and its matching version', () => {
   const origin = 'https://partners.example.test'
@@ -74,7 +87,10 @@ test('frozen management remains distinct from an unconfirmed or completed channe
   ).toBe(false)
   const revoked = { ...account, brand_version: 2 }
   expect(syncLabel(revoked, t, 'channel')).toBe('translated Synced')
-  expect(syncLabel(revoked, t)).toBe('translated Pending')
+  expect(syncLabel(revoked, t)).toBe(
+    'translated Management frozen. Email access revocation pending.'
+  )
+  expect(canRetrySync(revoked)).toBe(true)
   expect(syncLabel({ ...revoked, email_version: 2 }, t)).toBe(
     'translated Synced'
   )
@@ -86,6 +102,9 @@ test('account records translate states, audit actions and safe failure reasons',
   expect(recordLabel('unarchive', t)).toBe('translated Unarchive key')
   expect(recordLabel('recover', t)).toBe('translated Recover assigned quota')
   expect(recordLabel('queued', t)).toBe('translated Queued')
+  expect(recordLabel('in_flight', t, 'tasks')).toBe(
+    'translated In-flight tasks'
+  )
   expect(recordLabel('parent.binding', t)).toBe('translated Channel binding')
   expect(recordLabel('parent.session', t)).toBe('translated Verify session')
   expect(recordLabel('wallet_mismatch', t)).toBe(
@@ -263,4 +282,263 @@ test('key filters use signed dollar bounds and keep zero distinct from no limit'
     reportParams({ min_usd: '1.002', max_usd: '1.001' }, rate)
   ).toBeUndefined()
   expect(reportParams({ min_usd: '48' })).toBeUndefined()
+})
+
+const sampleAccount: Account = {
+  id: 5,
+  name: 'Partner A',
+  email: 'a@example.test',
+  frozen: false,
+  tokens_disabled: false,
+  billing_user_id: 10,
+  version: 1,
+  email_version: 1,
+  brand_version: 1,
+  max_batch: 100,
+  max_order_quota: '0',
+  daily_quota: '0',
+  funds_version: 2,
+}
+
+test('account row projection distinguishes unknown fields from zero balance or unset password', () => {
+  const legacy = accountRowSchema.parse(sampleAccount)
+  expect(legacy.available_quota).toBeUndefined()
+  expect(legacy.funds_ready).toBeUndefined()
+
+  const projected = accountRowSchema.parse({
+    ...sampleAccount,
+    available_quota: '9007199254740993',
+    funds_ready: false,
+  })
+  expect(projected.available_quota).toBe('9007199254740993')
+  expect(projected.funds_ready).toBe(false)
+})
+
+const sampleSummary = {
+  available_quota: '500000',
+  wallet_quota: '500000',
+  key_quota: '500000',
+  usable_quota: '500000',
+  pending_quota: '0',
+  held_quota: '0',
+  used_quota: '0',
+  today_used_quota: '-250000',
+  blocked: false,
+  rate_version: '500000',
+  quota_per_unit: '500000',
+  points_per_unit: 60,
+}
+
+test('summary accepts signed today_used_quota including negative net refund days', () => {
+  expect(summarySchema.parse(sampleSummary).today_used_quota).toBe('-250000')
+  expect(
+    summarySchema.safeParse({ ...sampleSummary, today_used_quota: '1.5' })
+      .success
+  ).toBe(false)
+})
+
+function Payment(props: {
+  memoryOnly?: boolean
+  pending?: ReturnType<typeof useAdjustment>['pending']
+}) {
+  const t = (key: string) => key
+  const onRefresh = () => {}
+  const adjustment = useAdjustment(axios, 1, sampleAccount.id, t, onRefresh)
+  return createElement(Adjustment, {
+    account: sampleAccount,
+    t,
+    verify: async () => false,
+    adjustment: { ...adjustment, ...props },
+    summary: sampleSummary,
+    summaryLoading: false,
+    onRefresh,
+  })
+}
+
+test('only a non-persistent adjustment requires keeping a copy of the displayed reference', () => {
+  const stored = renderToStaticMarkup(
+    createElement(Payment, { memoryOnly: false })
+  )
+  expect(stored).not.toContain('I have saved this reference.')
+  const local = renderToStaticMarkup(
+    createElement(Payment, { memoryOnly: true })
+  )
+  const reference = local.match(/<code>([^<]+)<\/code>/)?.[1]
+  expect(reference).toBeDefined()
+  expect(local).toContain(`>${reference}</span>`)
+  expect(local).toContain('Copy order ID')
+  expect(local).toMatch(
+    /<input[^>]*type="checkbox"[^>]*required[^>]*\/>I have saved this reference\./
+  )
+})
+
+test('an empty ledger lookup never releases an unresolved adjustment for a new reference', () => {
+  const reference = 'PAY-0001'
+  const order: AdjustmentOrder = {
+    body: {
+      parent_id: sampleAccount.id,
+      reference,
+      action: 'deposit',
+      reason: 'Payment',
+      rate_version: sampleSummary.rate_version,
+      points: '60',
+    },
+    delta: '500000',
+    changeText: '+$1.000',
+  }
+  const renderPending = (
+    pending: ReturnType<typeof useAdjustment>['pending']
+  ) => renderToStaticMarkup(createElement(Payment, { pending }))
+  const check = 'I have checked the original transaction'
+  const retry = 'Retry with same reference'
+  expect(renderPending({ reference, order })).not.toContain(retry)
+  for (const original of [order, undefined]) {
+    const html = renderPending({ reference, order: original, missing: true })
+    expect(html).toContain(reference)
+    expect(html).toContain('Check ledger by reference')
+    expect(html).not.toContain(check)
+    expect(html).not.toContain('Auto-generated')
+    expect(html.includes(retry)).toBe(!!original)
+  }
+  const conflict = renderPending({
+    reference,
+    order,
+    entry: {
+      parent_id: sampleAccount.id,
+      order_id: reference,
+      action: 'credit',
+      available_delta: '250000',
+      note: 'Other',
+    },
+  })
+  expect(conflict).toContain(check)
+  expect(conflict).not.toContain(retry)
+  expect(conflict).toContain('Other')
+})
+
+test('cross-account asset queries always enforce source=parent and never leak platform assets', () => {
+  expect(
+    buildParentReportQuery('keys', { q: 'note', source: 'platform' }, 2)
+  ).toEqual({
+    q: 'note',
+    source: 'parent',
+    page: 2,
+    limit: 25,
+  })
+  expect(buildParentReportQuery('codes', { source: '' }, 1)).toEqual({
+    source: 'parent',
+    page: 1,
+    limit: 25,
+  })
+  expect(
+    buildParentReportQuery('keys', { source: 'platform', q: 'k' }, 1, 7)
+  ).toEqual({
+    q: 'k',
+    parent_id: 7,
+    page: 1,
+    limit: 25,
+  })
+  expect(buildParentReportQuery('accounts', { q: 'abc' }, 1)).toEqual({
+    q: 'abc',
+    page: 1,
+    limit: 25,
+  })
+})
+
+test('auto adjustment reference format and ledger delta selection', () => {
+  const refA = generateAdjustmentReference(Date.UTC(2026, 11, 20, 1, 0, 0))
+  const refB = generateAdjustmentReference(Date.UTC(2026, 11, 20, 1, 0, 0))
+  expect(refA).toMatch(/^A1220-[0-9A-F]{8}$/)
+  expect(refA).not.toBe(refB)
+  expect(entryDeltaQuota({ quota: '500000', available_delta: '-500000' })).toBe(
+    '-500000'
+  )
+  expect(entryDeltaQuota({ quota: '500000' })).toBe('500000')
+})
+
+test('adjustment recovery requires the same account, reference, action, signed quota and reason', () => {
+  const order: AdjustmentOrder = {
+    body: {
+      parent_id: 7,
+      reference: 'debit-123',
+      action: 'debit',
+      reason: 'Correction',
+      rate_version: '500000',
+      points: '0.011',
+    },
+    delta: '-92',
+    changeText: '−$0.001',
+  }
+  const row = {
+    parent_id: 7,
+    order_id: 'debit-123',
+    action: 'debit',
+    available_delta: '-92',
+    note: 'Correction',
+  }
+  expect(matchesAdjustment(row, order)).toBe(true)
+  for (const difference of [
+    { parent_id: 8 },
+    { order_id: 'debit-124' },
+    { action: 'credit' },
+    { available_delta: '92' },
+    { available_delta: '-91' },
+    { note: 'Other reason' },
+  ]) {
+    expect(matchesAdjustment({ ...row, ...difference }, order)).toBe(false)
+  }
+})
+
+test('write error classification separates definite 4xx rejection from uncertain network failure', async () => {
+  const rejectApi = axios.create({
+    adapter: async (config) => {
+      if ((config.url ?? '').endsWith('/authorize')) {
+        return {
+          config,
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          data: { success: true, data: { proof: 'p' } },
+        }
+      }
+      const error = Object.assign(new Error('Request failed'), {
+        response: { status: 400, data: { message: 'duplicate mismatch' } },
+      })
+      throw error
+    },
+  })
+  try {
+    await writeParent(rejectApi, 'adjust', { parent_id: 1 })
+    expect.unreachable()
+  } catch (err) {
+    expect(err).toBeInstanceOf(ParentWriteError)
+    const writeErr = err as ParentWriteError
+    expect(writeErr.stage).toBe('submit')
+    expect(writeErr.kind).toBe('rejected')
+    expect(writeErr.message).toBe('duplicate mismatch')
+  }
+
+  const timeoutApi = axios.create({
+    adapter: async (config) => {
+      if ((config.url ?? '').endsWith('/authorize')) {
+        return {
+          config,
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          data: { success: true, data: { proof: 'p' } },
+        }
+      }
+      throw new Error('timeout of 10000ms exceeded')
+    },
+  })
+  try {
+    await writeParent(timeoutApi, 'adjust', { parent_id: 1 })
+    expect.unreachable()
+  } catch (err) {
+    expect(err).toBeInstanceOf(ParentWriteError)
+    const writeErr = err as ParentWriteError
+    expect(writeErr.stage).toBe('submit')
+    expect(writeErr.kind).toBe('uncertain')
+  }
 })

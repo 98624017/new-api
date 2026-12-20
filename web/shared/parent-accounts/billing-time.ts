@@ -13,6 +13,11 @@ export function beijingTime(seconds: unknown): string {
     .replace('T', ' ')
 }
 
+export function beijingShortTime(seconds: unknown): string {
+  const full = beijingTime(seconds)
+  return full ? full.slice(5, 16) : ''
+}
+
 export function billingTimestamp(
   value: string,
   end: boolean

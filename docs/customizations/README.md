@@ -171,6 +171,10 @@
 
 - [异步任务终态结算](028-async-task-settlement.md)将普通任务终态、资金来源和对应 Key 的变动同事务提交，隔离不同渠道复用的上游任务号，保留受管任务已知结果的恢复能力。
 
+### 029-classic-redemption-copy
+
+- Classic 兑换码管理页[批量复制所选兑换码](029-classic-redemption-copy.md)时，每行输出 `ID+金额+兑换码`。
+
 ## 上游同步标准流程
 
 1. 拉取并合并上游 `new-api`

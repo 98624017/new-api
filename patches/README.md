@@ -847,6 +847,10 @@ OpenAI 图片生成请求在关闭请求体透传时也支持显式 `aspect_rati
 
 在 027 后重放。恢复 `model/task_settlement.go`、`model/task.go`、订阅金额更新及缓存增量，再恢复 `service/task_billing.go`、`service/task_polling.go` 和 026 的已知终态重试修正。同步测试及 `scripts/verify_patches.sh`，按[结算验证](../docs/customizations/028-async-task-settlement.md)核对开关、PostgreSQL 与 SQLite 事务、同名任务和缓存。
 
+## 029-classic-redemption-copy.patch
+
+在 028 后重放。手动恢复时，在 `web/classic/src/hooks/redemptions/useRedemptionsData.jsx` 中用 `renderQuota` 格式化面额，按[批量复制格式](../docs/customizations/029-classic-redemption-copy.md)拼接选中记录，保留行内复制逻辑。
+
 ## 补丁维护规范
 
 1. **文件命名**：`NNN-简短描述.patch`，按序号排列
