@@ -14726,10 +14726,10 @@ index c6397b7f081587909eac6c569bb3e80a586e7d70..4838cec0d64b9a0d827be1c9105cb650
  			}
 diff --git a/service/parent_access.go b/service/parent_access.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..4b9fa3102240dafdf200edc40adbfbb7ea6c1bcf
+index 0000000000000000000000000000000000000000..9fbd7c0c4ee11675132de3241cf0088c90c18130
 --- /dev/null
 +++ b/service/parent_access.go
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,256 @@
 +package service
 +
 +import (
@@ -14842,6 +14842,10 @@ index 0000000000000000000000000000000000000000..4b9fa3102240dafdf200edc40adbfbb7
 +		return actual, nil
 +	}
 +	want := slices.Clone(emails)
++	// Cloudflare 拒绝空 Include（12130）。此不可投递地址同时由管理应用策略排除。
++	if len(want) == 0 {
++		want = []string{"no-agents@xinbao.invalid"}
++	}
 +	slices.Sort(want)
 +	current, err := groupRequest(http.MethodGet, nil)
 +	if err != nil {
@@ -14984,10 +14988,10 @@ index 0000000000000000000000000000000000000000..4b9fa3102240dafdf200edc40adbfbb7
 +}
 diff --git a/service/parent_access_test.go b/service/parent_access_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..65341e8d725f4b5f8453aca75a0c44274695c870
+index 0000000000000000000000000000000000000000..dd24552f159d8e772e6db024d1c4f73a8e43bccc
 --- /dev/null
 +++ b/service/parent_access_test.go
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,144 @@
 +package service
 +
 +import (
@@ -15059,6 +15063,33 @@ index 0000000000000000000000000000000000000000..65341e8d725f4b5f8453aca75a0c4427
 +			assert.Equal(t, tc.requests, calls)
 +		})
 +	}
++}
++
++func TestParentSyncLastEmailRemoved(t *testing.T) {
++	t.Setenv("PARENT_CF_ACCOUNT_ID", "isolated")
++	t.Setenv("PARENT_CF_GROUP_ID", "testgroup")
++	t.Setenv("PARENT_CF_GROUP_NAME", "test")
++	t.Setenv("PARENT_CF_ACCESS_TOKEN", "synthetic")
++	client := NewParentAccessClient()
++	current := "old@example.com"
++	writes := 0
++	client.httpClient.Transport = parentTransport(func(r *http.Request) (*http.Response, error) {
++		if r.Method == http.MethodPut {
++			writes++
++			var group parentGroup
++			require.NoError(t, common.DecodeJson(r.Body, &group))
++			require.Len(t, group.Include, 1)
++			current = group.Include[0]["email"]["email"]
++		}
++		return parentServiceResponse(`{"success":true,"result":{"id":"testgroup","name":"test","include":[{"email":{"email":"` + current + `"}}]}}`)
++	})
++	require.NoError(t, client.replaceEmails(context.Background(), nil))
++	assert.Equal(t, "no-agents@xinbao.invalid", current)
++	require.NoError(t, client.replaceEmails(context.Background(), nil))
++	assert.Equal(t, 1, writes)
++	require.NoError(t, client.replaceEmails(context.Background(), []string{"new@example.com"}))
++	assert.Equal(t, "new@example.com", current)
++	assert.Equal(t, 2, writes)
 +}
 +
 +func TestParentSyncConsoleSignedChannels(t *testing.T) {

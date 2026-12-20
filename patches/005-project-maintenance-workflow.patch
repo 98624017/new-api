@@ -3,10 +3,13 @@ new file mode 100644
 index 000000000..81af21cd0
 --- /dev/null
 +++ b/.github/workflows/docker-image-manual-ghcr.yml
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,188 @@
 +name: Publish Docker image (manual GHCR)
 +
 +on:
++  push:
++    branches:
++      - main
 +  workflow_dispatch:
 +    inputs:
 +      reason:

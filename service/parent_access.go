@@ -110,6 +110,10 @@ func (s *ParentAccessClient) replaceEmails(ctx context.Context, emails []string)
 		return actual, nil
 	}
 	want := slices.Clone(emails)
+	// Cloudflare 拒绝空 Include（12130）。此不可投递地址同时由管理应用策略排除。
+	if len(want) == 0 {
+		want = []string{"no-agents@xinbao.invalid"}
+	}
 	slices.Sort(want)
 	current, err := groupRequest(http.MethodGet, nil)
 	if err != nil {

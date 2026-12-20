@@ -83,10 +83,10 @@
 | `PARENT_SERVICE_ID`, `PARENT_SERVICE_SECRET` | 超管入口精确匹配的服务标识和 Worker 正向 HMAC 密钥，原始长度至少 32 字节 |
 | `PARENT_CONSOLE_ORIGIN`, `PARENT_CONSOLE_SECRET` | 固定 `https://console.xinbao-ai.com` 的反向渠道授权服务，密钥独立于正向密钥 |
 | `PARENT_CONSOLE_CLIENT_ID`, `PARENT_CONSOLE_CLIENT_SECRET` | 上述路径独立的 Access 服务令牌 |
-| `PARENT_CF_ACCOUNT_ID`, `PARENT_CF_GROUP_ID`, `PARENT_CF_GROUP_NAME`, `PARENT_CF_ACCESS_TOKEN` | 专用、非默认、只由管理邮箱同步维护的 Access Group。应用另设 OTP Require 条件。不得指向运营或共用组 |
+| `PARENT_CF_ACCOUNT_ID`, `PARENT_CF_GROUP_ID`, `PARENT_CF_GROUP_NAME`, `PARENT_CF_ACCESS_TOKEN` | 专用非默认组，令牌只授本账号 Access: Groups Write。组中只放精确邮箱，应用策略要求 OTP 并排除 `no-agents@xinbao.invalid`。Cloudflare 不接受空组（12130），零名启用代理商时只保留该占位地址，恢复首名代理商时移除。不得指向运营或共用组 |
 | `PARENT_DELIVERY_KEY` | 32 随机字节的标准 Base64。跨副本一致，在未结束的交付窗口内保留。丢失会使加密副本不可恢复 |
 | `TASK_REFUND_RESTORE_TOKEN_QUOTA` | 生产计划在执行轮询、超时清扫和实时详情的所有副本显式设置 `true`。默认值及关闭配置保留 |
-| `NEWAPI_TASK_SECRET` | 与受管网关配对的独立密钥，至少 32 字符。网关同时显式设置 `MANAGED_TASKS_ENABLED=true` |
+| `NEWAPI_TASK_SECRET` | 与受管网关配对的独立密钥，至少 32 字符。采用网关 `deploy/compose.task-auth.yaml` 时自动生成并注入，分机部署则由两端配置同一密钥 |
 | `NEWAPI_TASK_RATE_LIMIT` | 任务控制接口每来源 IP 每秒请求上限，默认 512。非正值回退到默认值，不与公网 IP 配额共用 |
 
 管理来源须使用小写 DNS 域名和 `https://`，总长度不超过 191 字符。禁止通配符、凭据、端口、IP、路径、尾斜杠、查询或片段。单独保留运营后台和 Worker 访问 New API 的 `PARENT_API_ORIGIN`。普通 API、New API 的多个访问域名及原生会话设置保持原状。

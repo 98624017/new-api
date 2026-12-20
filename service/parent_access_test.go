@@ -71,6 +71,33 @@ func TestParentSyncDedicatedEmailGroup(t *testing.T) {
 	}
 }
 
+func TestParentSyncLastEmailRemoved(t *testing.T) {
+	t.Setenv("PARENT_CF_ACCOUNT_ID", "isolated")
+	t.Setenv("PARENT_CF_GROUP_ID", "testgroup")
+	t.Setenv("PARENT_CF_GROUP_NAME", "test")
+	t.Setenv("PARENT_CF_ACCESS_TOKEN", "synthetic")
+	client := NewParentAccessClient()
+	current := "old@example.com"
+	writes := 0
+	client.httpClient.Transport = parentTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPut {
+			writes++
+			var group parentGroup
+			require.NoError(t, common.DecodeJson(r.Body, &group))
+			require.Len(t, group.Include, 1)
+			current = group.Include[0]["email"]["email"]
+		}
+		return parentServiceResponse(`{"success":true,"result":{"id":"testgroup","name":"test","include":[{"email":{"email":"` + current + `"}}]}}`)
+	})
+	require.NoError(t, client.replaceEmails(context.Background(), nil))
+	assert.Equal(t, "no-agents@xinbao.invalid", current)
+	require.NoError(t, client.replaceEmails(context.Background(), nil))
+	assert.Equal(t, 1, writes)
+	require.NoError(t, client.replaceEmails(context.Background(), []string{"new@example.com"}))
+	assert.Equal(t, "new@example.com", current)
+	assert.Equal(t, 2, writes)
+}
+
 func TestParentSyncConsoleSignedChannels(t *testing.T) {
 	secret := strings.Repeat("x", 32)
 	t.Setenv("PARENT_CONSOLE_ORIGIN", "https://console.xinbao-ai.com")

@@ -343,7 +343,7 @@ Sora 适配器测试文件由后续共享该文件的 `007` 补丁首次创建�
 
 ### 1. `.github/workflows/docker-image-manual-ghcr.yml`
 
-保留手动 GHCR Docker 构建流程。该流程不接受分支、标签或提交输入，只允许从当前仓库 `main` 构建；准备阶段固定完整提交 SHA，各架构复用同一 SHA，发布前运行 API Key 自助兑换回归，并串行更新版本标签与 `latest`，防止上游标签或并发任务误覆盖生产镜像。
+在当前仓库 `main` 更新时自动构建并发布 GHCR Docker 镜像，同时保留手动触发。该流程不接受分支、标签或提交输入，只从当前仓库 `main` 构建；准备阶段固定完整提交 SHA，各架构复用同一 SHA，发布前运行 API Key 自助兑换回归，并串行更新版本标签与 `latest`，防止其他提交或并发任务误覆盖生产镜像。
 
 ### 2. `.github/workflows/sync-upstream.yml`
 

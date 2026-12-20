@@ -28,9 +28,9 @@
 ## 3. 影响范围
 
 - `.github/workflows/docker-image-manual-ghcr.yml`
-  - 保留手动 GHCR Docker 构建流程，并固定只从当前仓库 `main` 的完整提交 SHA 构建与更新 `latest`。
+  - 在当前仓库 `main` 更新时自动构建 GHCR Docker 镜像，同时保留手动触发；固定从完整提交 SHA 构建并更新 `latest`。
   - 非 `main` workflow 上下文直接失败；发布前运行 API Key 自助兑换回归，避免上游标签或缺失核心定制的提交覆盖生产镜像。
-  - 多次手动发布串行执行，避免两个多架构 manifest 交错覆盖 `latest`。
+  - 发布串行执行，避免多个多架构 manifest 交错覆盖 `latest`。
 - `.github/workflows/sync-upstream.yml`
   - 保留上游同步 workflow。
   - workflow 运行时先暂存 `patches/` 和 `docs/customizations/`，再从 `upstream/<branch>` 创建同步分支、应用补丁并恢复登记文件。
