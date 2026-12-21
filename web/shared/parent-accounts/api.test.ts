@@ -12,7 +12,6 @@ import {
   canRetrySync,
   entryDeltaQuota,
   entrancePageSchema,
-  generateAdjustmentReference,
   parentCSV,
   ParentWriteError,
   summarySchema,
@@ -22,7 +21,9 @@ import {
 import { recordLabel, syncLabel } from './labels'
 import { reportParams } from './report-filters'
 import {
+  adjustmentRejection,
   matchesAdjustment,
+  referencePattern,
   useAdjustment,
   type AdjustmentOrder,
 } from './use-adjustment'
@@ -182,14 +183,18 @@ test('a root proof authorizes only the exact body that was shown', async () => {
       }
     },
   })
-  expect(await writeParent(api, 'adjust', payload)).toEqual({ id: 1 })
+  const result = await writeParent(api, 'adjust', payload, undefined, () => {
+    calls.push('remember reference')
+  })
+  expect(result).toEqual({ id: 1 })
   expect(calls).toEqual([
     '/api/root/parent/authorize',
+    'remember reference',
     '/api/root/parent/adjust',
   ])
 })
 
-test('an unavailable proof prevents the write and never retries automatically', async () => {
+test('failed authorization leaves no pending reference and never writes', async () => {
   const calls: string[] = []
   const api = axios.create({
     adapter: async (config) => {
@@ -204,8 +209,32 @@ test('an unavailable proof prevents the write and never retries automatically', 
     },
   })
   await expect(
-    writeParent(api, 'setup-code', { parent_id: 4, version: 2, verified: true })
+    writeParent(api, 'adjust', { parent_id: 4 }, undefined, () => {
+      calls.push('remember reference')
+    })
   ).rejects.toThrow('requires verification')
+  expect(calls).toEqual(['/api/root/parent/authorize'])
+})
+
+test('a reference storage failure stops the authorized adjustment', async () => {
+  const calls: string[] = []
+  const api = axios.create({
+    adapter: async (config) => {
+      calls.push(config.url ?? '')
+      return {
+        config,
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        data: { success: true, data: { proof: 'synthetic' } },
+      }
+    },
+  })
+  await expect(
+    writeParent(api, 'adjust', { parent_id: 4 }, undefined, () => {
+      throw new Error('storage unavailable')
+    })
+  ).rejects.toThrow('storage unavailable')
   expect(calls).toEqual(['/api/root/parent/authorize'])
 })
 
@@ -364,7 +393,10 @@ test('only a non-persistent adjustment requires keeping a copy of the displayed 
     createElement(Payment, { memoryOnly: true })
   )
   const reference = local.match(/<code>([^<]+)<\/code>/)?.[1]
-  expect(reference).toBeDefined()
+  expect(reference).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+  )
+  expect(reference).toMatch(referencePattern)
   expect(local).toContain(`>${reference}</span>`)
   expect(local).toContain('Copy order ID')
   expect(local).toMatch(
@@ -445,15 +477,48 @@ test('cross-account asset queries always enforce source=parent and never leak pl
   })
 })
 
-test('auto adjustment reference format and ledger delta selection', () => {
-  const refA = generateAdjustmentReference(Date.UTC(2026, 11, 20, 1, 0, 0))
-  const refB = generateAdjustmentReference(Date.UTC(2026, 11, 20, 1, 0, 0))
-  expect(refA).toMatch(/^A1220-[0-9A-F]{8}$/)
-  expect(refA).not.toBe(refB)
+test('legacy adjustment references are still valid for recovery', () => {
+  expect('A1220-0123ABCD').toMatch(referencePattern)
+  expect('PAY-0001').toMatch(referencePattern)
+  expect('invalid').not.toMatch(referencePattern)
+  expect('a'.repeat(65)).not.toMatch(referencePattern)
+})
+
+test('ledger uses the signed available delta when present', () => {
   expect(entryDeltaQuota({ quota: '500000', available_delta: '-500000' })).toBe(
     '-500000'
   )
   expect(entryDeltaQuota({ quota: '500000' })).toBe('500000')
+})
+
+test('adjustment refusals use translated messages instead of API text', () => {
+  const t = (key: string) => `translated ${key}`
+  for (const [message, key] of [
+    [
+      '订单无效或已关闭，请核对原单',
+      'This reference has different ledger details. Check the original transaction.',
+    ],
+    [
+      '可用额度不足，请刷新余额',
+      'Available quota is insufficient for this debit.',
+    ],
+    [
+      '积分换算已更改，请刷新后重新核对',
+      'The conversion rate changed. Refresh and check the amount again.',
+    ],
+    ['unknown error', 'Check the original transaction before retrying.'],
+  ]) {
+    const error = new ParentWriteError(message, 'submit', 'rejected', 400)
+    expect(adjustmentRejection(error, t)).toBe(t(key))
+  }
+  const offline = new ParentWriteError(
+    'Network Error',
+    'authorize',
+    'uncertain'
+  )
+  expect(adjustmentRejection(offline, t)).toBe(
+    t('Authorization failed. Verify again to submit this transaction.')
+  )
 })
 
 test('adjustment recovery requires the same account, reference, action, signed quota and reason', () => {

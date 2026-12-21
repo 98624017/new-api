@@ -4048,6 +4048,9 @@
     "Saving revokes current management sessions and invalidates unused setup codes.": "Enregistrer met fin aux sessions de gestion en cours et invalide les codes de configuration inutilisés.",
     "Could not load the account summary.": "Impossible de charger le récapitulatif du compte.",
     "In-flight tasks": "Tâches en cours",
-    "Management frozen. Email access revocation pending.": "Gestion gelée. Révocation de l’accès par e-mail en attente."
+    "Management frozen. Email access revocation pending.": "Gestion gelée. Révocation de l’accès par e-mail en attente.",
+    "Authorization failed. Verify again to submit this transaction.": "Échec de l’autorisation. Vérifiez à nouveau votre identité pour envoyer cette transaction.",
+    "The conversion rate changed. Refresh and check the amount again.": "Le taux de conversion a changé. Actualisez la page et vérifiez le montant.",
+    "Check the amount and quota limits.": "Vérifiez le montant et les limites de quota."
   }
 }

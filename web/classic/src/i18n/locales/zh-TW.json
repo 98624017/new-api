@@ -4041,6 +4041,9 @@
     "Saving revokes current management sessions and invalidates unused setup codes.": "儲存後將登出目前的管理工作階段，並使未使用的設定碼失效。",
     "Could not load the account summary.": "無法載入帳戶概覽。",
     "In-flight tasks": "處理中的任務",
-    "Management frozen. Email access revocation pending.": "管理已凍結，正在同步撤銷信箱存取權"
+    "Management frozen. Email access revocation pending.": "管理已凍結，正在同步撤銷信箱存取權",
+    "Authorization failed. Verify again to submit this transaction.": "授權失敗，請重新驗證後再送出這筆交易。",
+    "The conversion rate changed. Refresh and check the amount again.": "積分換算比例已變更，請重新整理後再核對金額。",
+    "Check the amount and quota limits.": "請檢查金額和額度上限。"
   }
 }

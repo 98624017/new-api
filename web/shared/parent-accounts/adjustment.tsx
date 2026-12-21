@@ -13,7 +13,6 @@ import { useEffect, useRef, useState, type ReactElement } from 'react'
 import { Amount, FundingFields } from './amount'
 import {
   balance,
-  generateAdjustmentReference,
   type AccountRow,
   type ParentAPI,
   type Summary,
@@ -259,7 +258,7 @@ function AdjustmentForm(props: {
   autoFocusAmount?: boolean
   onFocusedAmount?: () => void
 }): ReactElement {
-  const { account: a, t, summary, submitting } = props
+  const { t, summary, submitting } = props
   const perUnit = summary.points_per_unit
   const unavailable = summary.blocked || !unitOf(summary) || !perUnit
   const defaultDepositReason = t('Agent payment received')
@@ -272,11 +271,16 @@ function AdjustmentForm(props: {
   const [action, setAction] = useState<'deposit' | 'credit' | 'debit'>(
     'deposit'
   )
-  const [autoRef] = useState<string>(() => generateAdjustmentReference())
+  const [autoRef] = useState(() => {
+    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+    // 部分浏览器在普通 HTTP 下只提供 getRandomValues。
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+      byte.toString(16).padStart(2, '0')
+    ).join('')
+  })
   const [manualRefMode, setManualRefMode] = useState(false)
   const [manualRef, setManualRef] = useState('')
   const [reason, setReason] = useState(defaultDepositReason)
-  const [reasonTouched, setReasonTouched] = useState(false)
   const [error, setError] = useState('')
   const amountInputRef = useRef<HTMLInputElement | null>(null)
   const funding = useFunding(summary)
@@ -293,15 +297,7 @@ function AdjustmentForm(props: {
     if (submitting || next === action) return
     setAction(next)
     setError('')
-    if (next === 'deposit') {
-      if (!reason.trim()) {
-        setReason(defaultDepositReason)
-        setReasonTouched(false)
-      }
-    } else if (!reasonTouched || reason === defaultDepositReason) {
-      setReason('')
-      setReasonTouched(false)
-    }
+    setReason(next === 'deposit' ? defaultDepositReason : '')
   }
 
   const amount = funding.amount
@@ -342,7 +338,7 @@ function AdjustmentForm(props: {
     }
     props.onSubmit({
       body: {
-        parent_id: a.id,
+        parent_id: props.account.id,
         action,
         points: validated.points,
         reference: activeReference,
@@ -451,7 +447,6 @@ function AdjustmentForm(props: {
             }
             onChange={(e) => {
               setReason(e.target.value)
-              setReasonTouched(true)
               setError('')
             }}
           />

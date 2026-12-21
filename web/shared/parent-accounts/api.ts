@@ -195,18 +195,6 @@ export function buildParentReportQuery(
   return query
 }
 
-export function generateAdjustmentReference(nowMs = Date.now()): string {
-  const bj = new Date(nowMs + 8 * 3600 * 1000)
-  const mm = String(bj.getUTCMonth() + 1).padStart(2, '0')
-  const dd = String(bj.getUTCDate()).padStart(2, '0')
-  const bytes = new Uint8Array(4)
-  crypto.getRandomValues(bytes)
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0'))
-    .join('')
-    .toUpperCase()
-  return `A${mm}${dd}-${hex}`
-}
-
 export function entryDeltaQuota(row: RecordRow): string {
   if (typeof row.available_delta === 'string' && row.available_delta !== '') {
     return row.available_delta
@@ -254,19 +242,20 @@ export async function verifiedRequest(
   api: AxiosInstance,
   action: string,
   payload: Body,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  beforeSubmit?: () => void
 ): Promise<unknown> {
   const path = rootPath + action
   const body = JSON.stringify(payload)
-  const bytes = await crypto.subtle.digest(
-    'SHA-256',
-    new TextEncoder().encode(body)
-  )
-  const digest = Array.from(new Uint8Array(bytes), (n) =>
-    n.toString(16).padStart(2, '0')
-  ).join('')
   let proof: string
   try {
+    const bytes = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(body)
+    )
+    const digest = Array.from(new Uint8Array(bytes), (n) =>
+      n.toString(16).padStart(2, '0')
+    ).join('')
     const response = await api.post<unknown>(
       `${rootPath}authorize`,
       { path, digest },
@@ -278,6 +267,8 @@ export async function verifiedRequest(
   } catch (err) {
     throw classifyWriteError(err, 'authorize')
   }
+  signal?.throwIfAborted()
+  beforeSubmit?.()
   try {
     const result = await api.post<unknown>(path, body, {
       headers: { 'X-Parent-Proof': proof, 'Content-Type': 'application/json' },
@@ -294,9 +285,10 @@ export async function writeParent(
   api: AxiosInstance,
   action: string,
   payload: Body,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  beforeSubmit?: () => void
 ): Promise<RecordRow> {
-  const data = await verifiedRequest(api, action, payload, signal)
+  const data = await verifiedRequest(api, action, payload, signal, beforeSubmit)
   return data == null
     ? {}
     : safeRow(z.record(z.string(), z.unknown()).parse(data))

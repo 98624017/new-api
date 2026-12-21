@@ -4068,6 +4068,9 @@
     "Saving revokes current management sessions and invalidates unused setup codes.": "При сохранении завершатся текущие сеансы управления, а неиспользованные коды настройки станут недействительными.",
     "Could not load the account summary.": "Не удалось загрузить сводку по аккаунту.",
     "In-flight tasks": "Задачи в работе",
-    "Management frozen. Email access revocation pending.": "Управление заморожено. Ожидается отзыв доступа по электронной почте."
+    "Management frozen. Email access revocation pending.": "Управление заморожено. Ожидается отзыв доступа по электронной почте.",
+    "Authorization failed. Verify again to submit this transaction.": "Не удалось получить разрешение. Чтобы отправить операцию, пройдите проверку ещё раз.",
+    "The conversion rate changed. Refresh and check the amount again.": "Курс пересчёта изменился. Обновите страницу и проверьте сумму ещё раз.",
+    "Check the amount and quota limits.": "Проверьте сумму и лимиты квоты."
   }
 }

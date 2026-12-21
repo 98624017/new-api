@@ -4017,6 +4017,9 @@
     "Saving revokes current management sessions and invalidates unused setup codes.": "保存すると現在の管理セッションが終了し、未使用の設定コードが無効になります。",
     "Could not load the account summary.": "アカウントの概要を読み込めませんでした。",
     "In-flight tasks": "処理中のタスク",
-    "Management frozen. Email access revocation pending.": "管理を停止しました。メールによるアクセス権の取り消しを同期中です。"
+    "Management frozen. Email access revocation pending.": "管理を停止しました。メールによるアクセス権の取り消しを同期中です。",
+    "Authorization failed. Verify again to submit this transaction.": "承認に失敗しました。再度本人確認を行ってから、この取引を送信してください。",
+    "The conversion rate changed. Refresh and check the amount again.": "換算レートが変更されました。ページを更新し、金額を再確認してください。",
+    "Check the amount and quota limits.": "金額と利用上限を確認してください。"
   }
 }

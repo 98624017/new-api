@@ -47,6 +47,35 @@ export function matchesAdjustment(
   )
 }
 
+// 账务接口仅返回中文 message，未知错误不直接展示服务端原文。
+export function adjustmentRejection(error: ParentWriteError, t: Text): string {
+  if (error.status === 403) return t('Operation expired. Please verify again.')
+  if (error.status === 429) return t('Rate limited')
+  if (error.stage === 'authorize') {
+    return t('Authorization failed. Verify again to submit this transaction.')
+  }
+  switch (error.message) {
+    case '订单无效或已关闭，请核对原单':
+      return t(
+        'This reference has different ledger details. Check the original transaction.'
+      )
+    case '可用额度不足，请刷新余额':
+      return t('Available quota is insufficient for this debit.')
+    case '账务正在核对，暂不能操作':
+      return t('Balance discrepancy. Funding operations are suspended.')
+    case '积分换算已更改，请刷新后重新核对':
+      return t(
+        'The conversion rate changed. Refresh and check the amount again.'
+      )
+    case '请检查面额、数量和额度上限':
+      return t('Check the amount and quota limits.')
+    case '请求内容有误，请核对填写的资料':
+      return t('Invalid request')
+    default:
+      return t('Check the original transaction before retrying.')
+  }
+}
+
 export function useAdjustment(
   api: ParentAPI['api'],
   operatorID: number,
@@ -121,30 +150,33 @@ export function useAdjustment(
     if (pending && (!pending.missing || pending.order !== order)) return
     const reference = order.body.reference
     setError('')
-    // 发送前只留单号。切户或刷新后只能查单，不能重建原请求。
-    try {
-      sessionStorage.setItem(key, reference)
-      unsaved.current.delete(key)
-      setMemoryOnly(false)
-    } catch {
-      // 验证期间存储也可能变为不可写，先让操作人留存原单号。
-      setMemoryOnly(true)
-      if (!memoryOnly) return
-      unsaved.current.set(key, reference)
-    }
     setBusy('submit')
+    let submitStarted = false
     try {
-      await writeParent(api, 'adjust', order.body, signal)
+      await writeParent(api, 'adjust', order.body, signal, () => {
+        // 授权中断不会产生流水。拿到凭证后、发送入账请求前才留存单号。
+        try {
+          sessionStorage.setItem(key, reference)
+          unsaved.current.delete(key)
+          setMemoryOnly(false)
+        } catch (err) {
+          setMemoryOnly(true)
+          if (!memoryOnly) throw err
+          unsaved.current.set(key, reference)
+        }
+        submitStarted = true
+      })
     } catch (err) {
       if (signal.aborted) return
-      if (
-        err instanceof ParentWriteError &&
-        (err.stage === 'authorize' || err.kind === 'rejected')
-      ) {
+      if (!submitStarted) {
+        if (err instanceof ParentWriteError) {
+          setError(adjustmentRejection(err, t))
+        }
+        return
+      }
+      if (err instanceof ParentWriteError && err.kind === 'rejected') {
         if (!pending) forgetReference()
-        setError(
-          err.message || t('Check the original transaction before retrying.')
-        )
+        setError(adjustmentRejection(err, t))
       } else {
         setReceipt(undefined)
         setPending({ reference, order })

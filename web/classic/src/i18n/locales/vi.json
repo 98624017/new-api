@@ -4582,6 +4582,9 @@
     "Saving revokes current management sessions and invalidates unused setup codes.": "Khi lưu, các phiên quản lý hiện tại sẽ kết thúc và các mã thiết lập chưa sử dụng sẽ hết hiệu lực.",
     "Could not load the account summary.": "Không thể tải tổng quan tài khoản.",
     "In-flight tasks": "Tác vụ đang xử lý",
-    "Management frozen. Email access revocation pending.": "Đã đóng băng quyền quản lý. Đang chờ thu hồi quyền truy cập qua email."
+    "Management frozen. Email access revocation pending.": "Đã đóng băng quyền quản lý. Đang chờ thu hồi quyền truy cập qua email.",
+    "Authorization failed. Verify again to submit this transaction.": "Ủy quyền không thành công. Hãy xác minh lại để gửi giao dịch này.",
+    "The conversion rate changed. Refresh and check the amount again.": "Tỷ lệ quy đổi đã thay đổi. Hãy tải lại trang và kiểm tra lại số tiền.",
+    "Check the amount and quota limits.": "Kiểm tra số tiền và hạn mức cho phép."
   }
 }

@@ -4194,6 +4194,9 @@
     "Saving revokes current management sessions and invalidates unused setup codes.": "Saving revokes current management sessions and invalidates unused setup codes.",
     "Could not load the account summary.": "Could not load the account summary.",
     "In-flight tasks": "In-flight tasks",
-    "Management frozen. Email access revocation pending.": "Management frozen. Email access revocation pending."
+    "Management frozen. Email access revocation pending.": "Management frozen. Email access revocation pending.",
+    "Authorization failed. Verify again to submit this transaction.": "Authorization failed. Verify again to submit this transaction.",
+    "The conversion rate changed. Refresh and check the amount again.": "The conversion rate changed. Refresh and check the amount again.",
+    "Check the amount and quota limits.": "Check the amount and quota limits."
   }
 }
